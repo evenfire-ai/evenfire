@@ -11,6 +11,7 @@ import {
   stubProfileOriginFetch,
 } from '../../testSupport/profileOriginAppService.js'
 import { desktopEnvironmentBody, jsonResponse } from '../../testSupport/profileOriginTestEnv.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import type { SessionMe } from '../types.js'
 
 const REST_A = 'https://api.alpha.example.test'
@@ -25,7 +26,7 @@ const ORIGIN = {
 }
 const GFS_URI = 'gfs://main/0123456789abcdef0123456789abcdef'
 const USER: SessionMe = {
-  id: 'user-1',
+  id: sessionUuid('user-1'),
   email: 'user@example.test',
   name: 'User One',
   picture: null,
@@ -80,7 +81,7 @@ function gfsLink(origin: string): string {
 
 async function copiedGfsLink(service: Service): Promise<string> {
   if (!service.sessionToken) {
-    service.sessionToken = 'synthetic-session-copy'
+    service.sessionToken = testSessionToken('synthetic-session-copy', { userId: 'user-1' })
     service.me = { id: USER.id, email: USER.email }
   }
   return (await service.createGfsResourceDeepLink(GFS_URI)).url
@@ -108,7 +109,10 @@ async function withGuard<T>(promise: Promise<T>, label: string): Promise<T> {
 }
 
 function useLogin(service: Service): void {
-  const result = { token: 'synthetic-login-session', me: USER }
+  const result = {
+    token: testSessionToken('synthetic-login-session', { userId: 'user-1' }),
+    me: USER,
+  }
   service.authClient.passwordLogin = vi.fn().mockResolvedValue(result)
 }
 
@@ -154,7 +158,9 @@ describe('ESC-12: every trigger refreshes the active REST after its commit', () 
     useLogin(service)
     stubProfileOriginFetch({ [REST_A]: ORIGIN[REST_A] })
     await service.passwordLogin(USER.email, 'synthetic-password')
-    expect(service.sessionToken).toBe('synthetic-login-session')
+    expect(service.sessionToken).toBe(
+      testSessionToken('synthetic-login-session', { userId: 'user-1' })
+    )
     await expectCopiedLinkEventually(service, ORIGIN[REST_A])
   })
 
@@ -374,7 +380,7 @@ describe('onboarding and unusable RESTs (ESC-10, ESC-13)', () => {
       const service = new AppService({
         tokenStore: {
           getSessionToken: vi.fn().mockResolvedValue(null),
-          clearSessionToken: vi.fn().mockResolvedValue(undefined),
+          clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
           setSessionToken: vi.fn().mockResolvedValue(undefined),
         } as never,
       })
@@ -415,7 +421,7 @@ describe('retain only runs when every saved profile was read (K7, R-16b)', () =>
     const service = new AppService({
       tokenStore: {
         getSessionToken: vi.fn().mockResolvedValue(null),
-        clearSessionToken: vi.fn().mockResolvedValue(undefined),
+        clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
         setSessionToken: vi.fn().mockResolvedValue(undefined),
       } as never,
     }) as unknown as Service

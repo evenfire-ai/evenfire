@@ -1,0 +1,23 @@
+{
+  "header": {
+    "alg": "RS256",
+    "typ": "JWT"
+  },
+  "claims": {
+    "sub": "00000000-0000-4000-8000-000000000001",
+    "sid": "00000000-0000-4000-8000-000000000002",
+    "jti": "00000000-0000-4000-8000-000000000003",
+    "sv": 1,
+    "ver": 2,
+    "typ": "user_session",
+    "email": "member@example.test",
+    "auth_time": 1767225600,
+    "amr": [
+      "pwd"
+    ],
+    "iat": 1767225600,
+    "exp": 1767229200,
+    "aud": "evenfire-user-session",
+    "iss": "control-api"
+  }
+}

@@ -69,7 +69,9 @@ import {
 } from '../../../src/gfsResourceDeepLinkQueue'
 import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../src/sandboxUiDeepLinks'
+import { SESSION_UNCONFIRMED_TEXT, SessionUnconfirmedError } from '../../../src/sessionUnconfirmed'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../src/types'
+import { sessionUuid, testSessionToken } from '../../../testSupport/sessionTokens'
 import { installAppControllerClerum } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './__fixtures__/sandboxUiMainFake'
@@ -669,6 +671,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     agentLastActiveByAgent: {},
     dependencyHealth: null,
     hasDependencyOutage: false,
+    sessionRenewal: 'ok',
     desktopEnvironmentSetupComplete: false,
     pendingDesktopEnvironmentSetup: null,
     desktopReleaseStatus: null,
@@ -946,7 +949,7 @@ describe('App deep-link orchestration', () => {
         currentTeamId: String(me.teamId ?? 'team-a'),
       },
     })
-    handle.getSessionState.mockImplementation(() => sessionAuthority.getSessionState())
+    handle.getSessionState.mockImplementation(options => sessionAuthority.getSessionState(options))
     handle.getSessionGeneration.mockImplementation(async () =>
       sessionAuthority.getSessionGeneration()
     )
@@ -983,7 +986,7 @@ describe('App deep-link orchestration', () => {
 
   function installSameIdentityLoginFixture() {
     const userA: NonNullable<AppController['me']> = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'a@example.test',
       name: 'User A',
       picture: null,
@@ -1001,8 +1004,14 @@ describe('App deep-link orchestration', () => {
     }
     transportBoundaries.authClient.passwordLogin = vi
       .fn()
-      .mockResolvedValueOnce({ token: 'synthetic-session-permission-A', me: userA })
-      .mockResolvedValueOnce({ token: 'synthetic-session-permission-B', me: userA })
+      .mockResolvedValueOnce({
+        token: testSessionToken('synthetic-session-permission-A'),
+        me: userA,
+      })
+      .mockResolvedValueOnce({
+        token: testSessionToken('synthetic-session-permission-B'),
+        me: userA,
+      })
     // Keep public login, generation publication and the production controller real.
     transportBoundaries.bindCurrentChatStore = vi.fn(async () => undefined)
     transportBoundaries.updateDesktopGfsUploadState = vi.fn(async () => undefined)
@@ -1354,28 +1363,22 @@ describe('App deep-link orchestration', () => {
   // A mounted real controller defers its menu data to a post-paint task
   // (refreshAuthenticatedData → scheduleAfterFirstPaintForSession). Unmounting does
   // not retire it: it later resolves `window.clerum` and reaches the next test's
-  // bridge. End the session the way main does, so the controller's own identity
-  // guard drops every post-paint task this test scheduled.
-  function retireRealControllerSession(): void {
+  // bridge. A signed-out load makes the controller's own identity guard drop every
+  // post-paint task this test scheduled.
+  async function retireRealControllerSession(): Promise<void> {
     if (!realController) return
-    // A bridge without auth reaches the throw below, not a bare TypeError.
-    const onExternalLogout = window.clerum.auth?.onExternalLogout
-    const listeners = onExternalLogout
-      ? vi.mocked(onExternalLogout).mock.calls.map(([listener]) => listener)
-      : []
-    if (listeners.length === 0) {
-      throw new Error('a real App controller mounted without an external-logout listener')
-    }
-    act(() => {
-      for (const listener of listeners) listener()
-    })
+    const { loadSession } = realController
+    // A bridge without auth reaches this throw, not a bare TypeError.
+    if (!window.clerum.auth) throw new Error('a real App controller mounted without a session')
+    window.clerum.auth.getSessionState = async () => ({ authenticated: false, me: null })
+    await act(async () => loadSession())
   }
 
   async function cleanupAppDeepLinkSuite(): Promise<void> {
     let bodyChildElementCount = 0
     try {
       try {
-        retireRealControllerSession()
+        await retireRealControllerSession()
       } finally {
         // Unmount even when retirement throws, so its error is the one reported.
         cleanup()
@@ -2425,11 +2428,11 @@ describe('App deep-link orchestration', () => {
         sessionGeneration: number
         sessionToken: string | null
         me: NonNullable<AppController['me']> | null
-        getSessionState(): ReturnType<typeof main.service.getSessionState>
+        getSessionState: typeof main.service.getSessionState
         getSessionGeneration(): number
       }
       sessionAuthority.sessionGeneration = 1
-      sessionAuthority.sessionToken = 'session-a'
+      sessionAuthority.sessionToken = testSessionToken('session-a', { userId: 'user-1' })
       sessionAuthority.me = {
         id: 'user-1',
         email: 'test@clerum.io',
@@ -2439,7 +2442,9 @@ describe('App deep-link orchestration', () => {
         teamName: 'Team A',
         role: 'member',
       }
-      handle.getSessionState.mockImplementation(() => sessionAuthority.getSessionState())
+      handle.getSessionState.mockImplementation(options =>
+        sessionAuthority.getSessionState(options)
+      )
       handle.getSessionGeneration.mockImplementation(async () =>
         sessionAuthority.getSessionGeneration()
       )
@@ -3553,7 +3558,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 1
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     listApps.mockResolvedValue({
       apps: [
@@ -3631,7 +3636,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 1
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
     const appQueue = new SandboxUiDeepLinkQueue()
@@ -3700,7 +3705,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 1
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     listApps.mockResolvedValue({
       apps: [
@@ -5240,7 +5245,7 @@ describe('App deep-link orchestration', () => {
       }>
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     listApps.mockResolvedValue({
       apps: [
@@ -5298,7 +5303,7 @@ describe('App deep-link orchestration', () => {
     // callback. The renderer remains published as A until loadSession runs.
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const navGeneration = window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
     const link = appQueue.enqueue(appTarget, navGeneration)
@@ -5372,7 +5377,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
@@ -5449,7 +5454,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const navigationGeneration = window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
     const firstLink = appQueue.enqueue(appTarget, navigationGeneration)
@@ -5501,7 +5506,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
@@ -5543,7 +5548,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const link = appQueue.enqueue(target, window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
     act(() => emitDeepLink?.(link))
@@ -5597,7 +5602,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
@@ -5637,7 +5642,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const link = appQueue.enqueue(target, window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
     act(() => emitDeepLink?.(link))
@@ -5679,7 +5684,7 @@ describe('App deep-link orchestration', () => {
     'R6-M4 rejects an old published Move owner while main replacement publication is held (%s)',
     async surface => {
       const userA: NonNullable<AppController['me']> = {
-        id: 'user-a',
+        id: sessionUuid('user-a'),
         email: 'a@example.test',
         name: 'User A',
         picture: null,
@@ -5697,8 +5702,8 @@ describe('App deep-link orchestration', () => {
       }
       transports.authClient.passwordLogin = vi
         .fn()
-        .mockResolvedValueOnce({ token: 'synthetic-lag-session-A', me: userA })
-        .mockResolvedValueOnce({ token: 'synthetic-lag-session-B', me: userA })
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-lag-session-A'), me: userA })
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-lag-session-B'), me: userA })
       transports.bindCurrentChatStore = vi.fn(async () => undefined)
       transports.updateDesktopGfsUploadState = vi.fn(async () => undefined)
       transports.migrateLegacyDesktopGfsUploadScopes = vi.fn(async () => undefined)
@@ -5860,7 +5865,7 @@ describe('App deep-link orchestration', () => {
         await gesture(true)
         await waitFor(() => expect(patches).toHaveLength(1))
         expect(patches[0]).toEqual({
-          token: 'synthetic-lag-session-B',
+          token: testSessionToken('synthetic-lag-session-B'),
           path: `/api/v1/me/gfs/resources/${sourceId}`,
           body: { newParentId: destinationId, ifMatch: source.version },
         })
@@ -5928,7 +5933,7 @@ describe('App deep-link orchestration', () => {
     })
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(3))
     const generation = service.getSessionGeneration()
-    const scope = getController().runtimeConfigState!.envKey + ':user-a:team-a'
+    const scope = getController().runtimeConfigState!.envKey + `:${userA.id}:team-a`
     const key = desktopQueryKeys.gfsAffordances(scope, 'c'.repeat(32), 'main', generation)
     queryClient.setQueryData(key, { held: ['read'] })
     const remove = vi.spyOn(queryClient, 'removeQueries')
@@ -5982,7 +5987,8 @@ describe('App deep-link orchestration', () => {
           if (url.pathname.endsWith('/affordances')) {
             if (url.pathname.includes('/' + parentId + '/')) {
               sourceParentTokens.push(options?.token ?? '')
-              if (options?.token === 'synthetic-session-permission-A') return oldPermission
+              if (options?.token === testSessionToken('synthetic-session-permission-A'))
+                return oldPermission
               if (failCurrentPermission) throw new Error(oldFailure)
             }
             return heldAffordances(['read', 'write', 'delete'])
@@ -6038,7 +6044,9 @@ describe('App deep-link orchestration', () => {
       queryClient.setQueryData(otherKey, { marker: 'unrelated retained cache' })
       let replacementPublication: Promise<void> | null = null
       try {
-        await waitFor(() => expect(sourceParentTokens).toEqual(['synthetic-session-permission-A']))
+        await waitFor(() =>
+          expect(sourceParentTokens).toEqual([testSessionToken('synthetic-session-permission-A')])
+        )
         expect(view.getByTestId('gfs-session-access').textContent).toBe('active')
         const replacement = await service.passwordLogin('user-b@example.test', 'synthetic-password')
         expect(replacement.me).toBe(userA)
@@ -6050,15 +6058,15 @@ describe('App deep-link orchestration', () => {
         })
         await waitFor(() =>
           expect(sourceParentTokens).toEqual([
-            'synthetic-session-permission-A',
-            'synthetic-session-permission-B',
+            testSessionToken('synthetic-session-permission-A'),
+            testSessionToken('synthetic-session-permission-B'),
           ])
         )
         await act(async () => {
           await replacementPublication
         })
         expect(getController().sessionGeneration).toBe(generationNext)
-        const scope = getController().runtimeConfigState!.envKey + ':user-a:team-a'
+        const scope = getController().runtimeConfigState!.envKey + `:${userA.id}:team-a`
         const currentPermissionKey = desktopQueryKeys.gfsAffordances(
           scope,
           parentId,
@@ -6136,10 +6144,10 @@ describe('App deep-link orchestration', () => {
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     sessionAuthority.authClient.switchTeam = vi.fn(async (_token, _teamId) => ({
-      token: 'synthetic-session-b-team-b',
+      token: testSessionToken('synthetic-session-b-team-b'),
     }))
     sessionAuthority.authClient.getMe = vi.fn(async () => userInTeamB)
     sessionAuthority.tokenStore.setSessionToken = vi.fn(async () => undefined)
@@ -6192,7 +6200,7 @@ describe('App deep-link orchestration', () => {
     if (!target) throw new Error('production parser rejected fixture')
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const link = appQueue.enqueue(target, window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
     act(() => emitDeepLink?.(link))
@@ -6272,10 +6280,10 @@ describe('App deep-link orchestration', () => {
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     sessionAuthority.authClient.switchTeam = vi.fn(async (_token, _teamId) => ({
-      token: 'synthetic-session-b-team-b',
+      token: testSessionToken('synthetic-session-b-team-b'),
     }))
     sessionAuthority.authClient.getMe = vi.fn(async () => userInTeamB)
     sessionAuthority.tokenStore.setSessionToken = vi.fn(async () => undefined)
@@ -6327,7 +6335,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const link = appQueue.enqueue(target, window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
     act(() => emitDeepLink?.(link))
@@ -6394,7 +6402,7 @@ describe('App deep-link orchestration', () => {
         me: typeof userA | null
       }
       sessionAuthority.sessionGeneration = 7
-      sessionAuthority.sessionToken = 'session-a'
+      sessionAuthority.sessionToken = testSessionToken('session-a')
       sessionAuthority.me = userA
 
       const appQueue = new SandboxUiDeepLinkQueue()
@@ -6427,7 +6435,7 @@ describe('App deep-link orchestration', () => {
 
       main.endSession(8)
       await main.settle()
-      sessionAuthority.sessionToken = 'session-b'
+      sessionAuthority.sessionToken = testSessionToken('session-b', { userId: 'user-b' })
       sessionAuthority.me = userB
       const link = appQueue.enqueue(
         appTarget,
@@ -6478,7 +6486,7 @@ describe('App deep-link orchestration', () => {
     }
   )
 
-  it('cancels post-invalidation links on logout and lets the newest invalidation own the queue', async () => {
+  it('keeps for whoever signs in next the link that came after the session ended, also through another logout', async () => {
     const userA: NonNullable<AppController['me']> = {
       id: 'user-a',
       email: 'a@example.test',
@@ -6496,7 +6504,7 @@ describe('App deep-link orchestration', () => {
       restoreSavedSession(): ReturnType<typeof main.service.getSessionState>
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     sessionAuthority.restoreSavedSession = async () => ({
       authenticated: false,
@@ -6535,50 +6543,96 @@ describe('App deep-link orchestration', () => {
     const firstInvalidation = invalidationEvents.at(-1)
     if (!firstInvalidation) throw new Error('the logout did not publish main session invalidation')
     expect(firstInvalidation.sessionGeneration).toBe(sessionAuthority.sessionGeneration)
-    const staleLink = appQueue.enqueue(
-      target,
-      window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
-    )
-    act(() => emitDeepLink?.(staleLink))
+    const link = appQueue.enqueue(target, window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
+    act(() => emitDeepLink?.(link))
     await act(async () => {
       await new Promise<void>(resolve => setImmediate(resolve))
     })
-    expectNoAppAcknowledgment(staleLink.id)
-    expect(appQueue.list()).toEqual([staleLink])
+    expectNoAppAcknowledgment(link.id)
 
+    // Nobody is signed in, so the link belongs to nobody who leaves.
     await sessionAuthority.logout()
     await main.settle()
-    const secondInvalidation = (
-      main.reported('sandboxUi:sessionInvalidated') as Array<{ sessionGeneration: number }>
-    ).at(-1)
-    if (!secondInvalidation) throw new Error('the repeated logout did not invalidate its session')
-    expect(secondInvalidation.sessionGeneration).toBeGreaterThan(
-      firstInvalidation.sessionGeneration
-    )
-    const finalLink = appQueue.enqueue(
-      target,
-      window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
-    )
-    act(() => emitDeepLink?.(finalLink))
-    await act(async () => {
-      await new Promise<void>(resolve => setImmediate(resolve))
-    })
-    expect(appQueue.list()).toEqual([finalLink])
-    expectNoAppAcknowledgment(staleLink.id)
-    expectNoAppAcknowledgment(finalLink.id)
+    expect(main.reported('sandboxUi:sessionInvalidated').at(-1)).toBe(firstInvalidation)
+    expect(appQueue.list()).toEqual([link])
 
     await act(async () => {
       await getController().loadSession()
     })
     expect(getController().isAuthenticated).toBe(false)
-    await waitFor(() => expect(acceptedHeldAppIds).toContain(finalLink.id))
-    expect(
-      acknowledgeHeldAppDeepLink.mock.calls.filter(([id]) => id === finalLink.id)
-    ).toHaveLength(1)
-    expectNoAppAcknowledgment(staleLink.id)
-    expect(appQueue.list()).toEqual([])
+    await main.settle()
+    expect(acknowledgeHeldAppDeepLink).not.toHaveBeenCalled()
+    expect(appQueue.list()).toEqual([link])
+
+    sessionAuthority.sessionGeneration += 1
+    sessionAuthority.sessionToken = testSessionToken('session-b', { userId: 'user-b' })
+    sessionAuthority.me = { ...userA, id: 'user-b', email: 'b@example.test', name: 'User B' }
+    await act(async () => {
+      await getController().loadSession()
+    })
+    await waitFor(() => expect(confirmDialogHarness.mountedCount).toBe(1))
+    expect(confirmDialogHarness.props?.title).toBe('Open app link?')
+    expect(appQueue.list()).toEqual([link])
+    await act(async () => {
+      confirmDialogHarness.props?.onCancel()
+      await new Promise<void>(resolve => setImmediate(resolve))
+    })
+    await waitFor(() => expect(appQueue.list()).toEqual([]))
+    expect(confirmDialogHarness.mountedCount).toBe(0)
+    expect(acknowledgeDeepLink.mock.calls).toEqual([[link.id]])
     expect(handle.switchTeam).toHaveBeenCalledTimes(switchCallsBefore)
     expect(openSandboxUi()).toHaveBeenCalledTimes(opensBefore)
+    queryClient.clear()
+  })
+
+  it('does not bring back a saved session that the sign-in screen would not show', async () => {
+    const userA: NonNullable<AppController['me']> = {
+      id: 'user-a',
+      email: 'a@example.test',
+      name: 'User A',
+      picture: null,
+      teamId: null,
+      teamName: null,
+      role: 'member',
+    }
+    const sessionAuthority = main.service as unknown as {
+      sessionToken: string | null
+      me: typeof userA | null
+      restoreSavedSession(): ReturnType<typeof main.service.getSessionState>
+    }
+    sessionAuthority.sessionToken = testSessionToken('session-a')
+    sessionAuthority.me = userA
+    const { getController, queryClient } = await mountSessionBackedApp(userA)
+    const signedOut = async () => ({
+      authenticated: false,
+      me: null,
+      sessionGeneration: main.service.getSessionGeneration(),
+    })
+    sessionAuthority.restoreSavedSession = signedOut
+    await main.service.logout()
+    await act(async () => {
+      await getController().loadSession()
+    })
+    expect(getController().isAuthenticated).toBe(false)
+
+    // The environment that is active from here on has a session saved.
+    sessionAuthority.restoreSavedSession = async () => {
+      sessionAuthority.sessionToken = testSessionToken('session-saved', { userId: 'user-saved' })
+      sessionAuthority.me = { ...userA, id: 'user-saved' }
+      return main.service.getSessionState()
+    }
+    const readsBefore = vi.mocked(window.clerum.auth.getSessionState).mock.calls.length
+    act(() => main.endSession())
+    await act(async () => {
+      await main.settle()
+      await new Promise<void>(resolve => setImmediate(resolve))
+    })
+
+    expect(vi.mocked(window.clerum.auth.getSessionState).mock.calls.length).toBeGreaterThan(
+      readsBefore
+    )
+    expect(getController().isAuthenticated).toBe(false)
+    expect(main.service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     queryClient.clear()
   })
 
@@ -6609,7 +6663,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
 
     const appQueue = new SandboxUiDeepLinkQueue()
@@ -6637,7 +6691,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const link = appQueue.enqueue(target, window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
     act(() => emitDeepLink?.(link))
@@ -6681,7 +6735,7 @@ describe('App deep-link orchestration', () => {
       me: typeof userA | null
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
 
     const appQueue = new SandboxUiDeepLinkQueue()
@@ -6732,7 +6786,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const firstLink = appQueue.enqueue(
       target,
@@ -6806,7 +6860,7 @@ describe('App deep-link orchestration', () => {
       gfsClient: { resolveUri: (uri: string, token: string) => Promise<unknown> }
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
     const resolvedResource: Awaited<ReturnType<typeof window.clerum.gfs.resolve>> = {
@@ -6840,7 +6894,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const navigationGeneration = window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
     const link = gfsQueue.enqueue(target, navigationGeneration)
@@ -6861,10 +6915,12 @@ describe('App deep-link orchestration', () => {
     expect(resolveUri).not.toHaveBeenCalled()
     await confirmPendingGfsLink()
     await waitFor(() => expect(resolveUri.mock.calls.length).toBeGreaterThanOrEqual(1))
-    expect(resolveUri).toHaveBeenCalledWith(uri, 'session-b')
+    expect(resolveUri).toHaveBeenCalledWith(uri, testSessionToken('session-b'))
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(link.id))
     expect(acknowledgeGfsDeepLink.mock.calls.filter(([id]) => id === link.id)).toHaveLength(1)
-    expect(resolveUri.mock.calls.every(([, token]) => token === 'session-b')).toBe(true)
+    expect(
+      resolveUri.mock.calls.every(([, token]) => token === testSessionToken('session-b'))
+    ).toBe(true)
     expect(gfsQueue.list()).toEqual([])
     queryClient.clear()
   })
@@ -6887,7 +6943,7 @@ describe('App deep-link orchestration', () => {
       gfsClient: { resolveUri: (uri: string, token: string) => Promise<unknown> }
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
     const resolvedResource: Awaited<ReturnType<typeof window.clerum.gfs.resolve>> = {
@@ -6943,7 +6999,7 @@ describe('App deep-link orchestration', () => {
 
     main.endSession(8)
     await main.settle()
-    sessionAuthority.sessionToken = 'session-b'
+    sessionAuthority.sessionToken = testSessionToken('session-b')
     sessionAuthority.me = userA
     const navigationGeneration = window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
     const appLink = appQueue.enqueue(appTarget, navigationGeneration)
@@ -6965,7 +7021,7 @@ describe('App deep-link orchestration', () => {
     expect(resolveUri).not.toHaveBeenCalled()
     expectNoResourceAcknowledgment(resourceLink.id)
     await confirmPendingGfsLink()
-    await waitFor(() => expect(resolveUri).toHaveBeenCalledWith(uri, 'session-b'))
+    await waitFor(() => expect(resolveUri).toHaveBeenCalledWith(uri, testSessionToken('session-b')))
     await waitFor(() => expect(acceptedHeldAppIds).toContain(appLink.id))
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(resourceLink.id))
     expect(acknowledgeHeldAppDeepLink.mock.calls.filter(([id]) => id === appLink.id)).toHaveLength(
@@ -6974,7 +7030,9 @@ describe('App deep-link orchestration', () => {
     expect(acknowledgeGfsDeepLink.mock.calls.filter(([id]) => id === resourceLink.id)).toHaveLength(
       1
     )
-    expect(resolveUri.mock.calls.every(([, token]) => token === 'session-b')).toBe(true)
+    expect(
+      resolveUri.mock.calls.every(([, token]) => token === testSessionToken('session-b'))
+    ).toBe(true)
     expect(getController().activeWorkspaceTab?.kind).toBe('preview')
     expect(gfsQueue.list()).toEqual([])
     queryClient.clear()
@@ -6997,7 +7055,7 @@ describe('App deep-link orchestration', () => {
       gfsClient: { resolveUri: (uri: string, token: string) => Promise<unknown> }
     }
     sessionAuthority.sessionGeneration = 7
-    sessionAuthority.sessionToken = 'session-a'
+    sessionAuthority.sessionToken = testSessionToken('session-a')
     sessionAuthority.me = userA
     const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
     const resolvedResource: Awaited<ReturnType<typeof window.clerum.gfs.resolve>> = {
@@ -7073,12 +7131,14 @@ describe('App deep-link orchestration', () => {
     await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Open EvenDrive link?'))
     expect(resolveUri).not.toHaveBeenCalled()
     await confirmPendingGfsLink()
-    await waitFor(() => expect(resolveUri).toHaveBeenCalledWith(uri, 'session-a'))
+    await waitFor(() => expect(resolveUri).toHaveBeenCalledWith(uri, testSessionToken('session-a')))
     await waitFor(() => expect(acknowledgeGfsDeepLink).toHaveBeenCalledWith(resourceLink.id))
     expect(acknowledgeGfsDeepLink.mock.calls.filter(([id]) => id === resourceLink.id)).toHaveLength(
       1
     )
-    expect(resolveUri.mock.calls.every(([, token]) => token === 'session-a')).toBe(true)
+    expect(
+      resolveUri.mock.calls.every(([, token]) => token === testSessionToken('session-a'))
+    ).toBe(true)
     expect(getController().activeWorkspaceTab?.kind).toBe('preview')
     expect(gfsQueue.list()).toEqual([])
     queryClient.clear()
@@ -7204,6 +7264,7 @@ describe('App deep-link orchestration', () => {
     expectNoAppAcknowledgment(pendingLink.id)
 
     await act(async () => getController().handleLogout())
+    await act(async () => getController().loadSession())
     await waitFor(() => expect(getController().isAuthenticated).toBe(false))
     expect(view.getByTestId('auth-page')).toBeTruthy()
     expect(view.queryByRole('toolbar', { name: 'Workspace tabs' })).toBeNull()
@@ -7899,6 +7960,89 @@ describe('App deep-link orchestration', () => {
     expect(acknowledgeDeepLink).not.toHaveBeenCalled()
   })
 
+  it('keeps an app link while the session is not confirmed, and opens it later', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    currentController = makeController({ initialExperienceLoading: false })
+    const apps = [
+      { appRef: 'ns/app', title: 'Linked App', defaultPath: '/', ready: true, phase: 'active' },
+    ]
+    listApps.mockRejectedValue(
+      new Error(
+        `Error invoking remote method 'sandboxUi:listApps': ${new SessionUnconfirmedError()}`
+      )
+    )
+    renderApp(<App />)
+    await waitFor(() => expect(emitDeepLink).not.toBeNull())
+    act(() => {
+      emitDeepLink?.({ id: 1, appRef: 'ns/app' })
+    })
+    await confirmPendingAppLink()
+    await waitFor(() =>
+      expect(currentController.pushToast).toHaveBeenCalledWith(SESSION_UNCONFIRMED_TEXT, 'info')
+    )
+    expect(acknowledgeDeepLink).not.toHaveBeenCalled()
+
+    listApps.mockResolvedValue({ apps })
+    await act(async () => {
+      vi.advanceTimersByTime(1_000)
+      await Promise.resolve()
+    })
+    await waitForAppOpen()
+    await waitFor(() => expect(acknowledgeDeepLink).toHaveBeenCalledWith(1))
+  })
+
+  it('switches teams once for a link that waits for the session, and back when it gives up', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let liveTeamId = 'team-a'
+    const ensureTeamContext = vi.fn(async ({ teamId }: { teamId?: string }) => {
+      if (!teamId || teamId === liveTeamId) return false
+      liveTeamId = teamId
+      return true
+    })
+    currentController = makeController({
+      initialExperienceLoading: false,
+      handleEnsureTeamContext: ensureTeamContext,
+      getCurrentTeamId: () => liveTeamId,
+    })
+    listApps.mockRejectedValue(
+      new Error(
+        `Error invoking remote method 'sandboxUi:listApps': ${new SessionUnconfirmedError()}`
+      )
+    )
+    renderApp(<App />)
+    await waitFor(() => expect(emitDeepLink).not.toBeNull())
+    act(() => {
+      emitDeepLink?.({ id: 1, appRef: 'ns/app', teamId: 'team-b' })
+    })
+    await confirmPendingAppLink()
+    const toasts = () => vi.mocked(currentController.pushToast).mock.calls
+    await waitFor(() => expect(toasts()).toEqual([[SESSION_UNCONFIRMED_TEXT, 'info']]))
+    const teams = () => ensureTeamContext.mock.calls.map(([target]) => target.teamId)
+
+    for (
+      let retry = 1;
+      retry <= sandboxUiDeepLinkState.MAX_SANDBOX_UI_DEEP_LINK_RETRY_ATTEMPTS;
+      retry += 1
+    ) {
+      expect(teams()).toEqual(['team-b'])
+      expect(liveTeamId).toBe('team-b')
+      await act(async () => {
+        vi.advanceTimersByTime(30_000)
+        await Promise.resolve()
+      })
+      await waitFor(() => expect(toasts()).toHaveLength(retry + 1))
+    }
+
+    await waitFor(() => expect(liveTeamId).toBe('team-a'))
+    expect(teams()).toEqual(['team-b', 'team-a'])
+    expect(toasts().at(-1)).toEqual([
+      `Could not open app link: ${SESSION_UNCONFIRMED_TEXT}`,
+      'error',
+    ])
+    expect(confirmDialogHarness.props?.title).toBe('App link could not be opened')
+    expect(acknowledgeDeepLink).not.toHaveBeenCalled()
+  })
+
   it('retries a transient team-context failure and opens without duplicate mounts', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     let liveTeamId = 'team-a'
@@ -8317,12 +8461,12 @@ describe('App deep-link orchestration', () => {
     const agentRef = 'teardown-retire-failure-agent'
     setComposerDraft(chatId, 'draft that teardown must clear', agentRef)
     vi.useFakeTimers({ shouldAdvanceTime: true })
-    // The harness bridge has no auth and no real controller mounted its listener.
+    // The harness bridge has no auth.
     realController = currentController
 
     try {
       await expect(cleanupAppDeepLinkSuite()).rejects.toThrow(
-        'a real App controller mounted without an external-logout listener'
+        'a real App controller mounted without a session'
       )
       expect(vi.isFakeTimers()).toBe(false)
       expect(getComposerDraft(chatId, agentRef)).toBe('')
@@ -8423,7 +8567,7 @@ describe('App deep-link orchestration', () => {
       await new Promise<void>(r => setImmediate(r))
     })
     await waitFor(() => expect(held).toBe(true))
-    expect(tokens).toEqual(['synthetic-session-permission-A'])
+    expect(tokens).toEqual([testSessionToken('synthetic-session-permission-A')])
     expect(moves).toEqual([{ resourceId: rootId, destinationId, generation: issuedN }])
     expect(capturedSnapshot).toBe(issuedN)
     // A later server edit advances the resource after the old Move committed.

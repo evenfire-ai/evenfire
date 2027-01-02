@@ -8,10 +8,13 @@ import {
   setComposerDraft,
 } from '@lib/composerDraftStore'
 import { activeWorkspaceTab } from '@lib/workspaceTabs'
+import { MainWindowDocument } from '../../../../src/mainWindowDocument'
+import { SessionExits } from '../../../../src/sessionExit'
 import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../../testSupport/appService.nativeCommitTestHarness'
+import { sessionUuid, testSessionToken } from '../../../../testSupport/sessionTokens'
 import {
   type AppControllerDesktopEnvironmentHandoffProducer,
   installAppControllerClerum,
@@ -21,6 +24,12 @@ import { uninstallMockClerum } from '../domain/__tests__/__fixtures__/mockClerum
 import { desktopQueryKeys } from '../domain/queryKeys'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+/** Longer than any other notice: it says what to do. */
+const tokenNotice = (environment: string) => ({
+  text: `Signed out, but some local cleanup failed: the saved sign-in could not be removed, so Evenfire may sign you in again on this computer. To check, quit and reopen it while online and in “${environment}”. If it signs you in, log out again.`,
+  durationMs: 10_000,
+})
 
 describe('useAppController desktop environment handoff', () => {
   let unmount: (() => void) | null = null
@@ -47,9 +56,9 @@ describe('useAppController desktop environment handoff', () => {
     }
     producer.authClient = {
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'synthetic-session-a',
+        token: testSessionToken('synthetic-session-a', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'test@clerum.io',
           name: 'Test User',
           picture: null,
@@ -125,7 +134,7 @@ describe('useAppController desktop environment handoff', () => {
     app: ReturnType<typeof renderAppController>,
     preserved: ReturnType<typeof seedSamePrincipalWorkspace>
   ) {
-    expect(app.result.current.me?.id).toBe('user-1')
+    expect(app.result.current.me?.id).toBe(sessionUuid('user-1'))
     expect(app.result.current.workspaceTabs).toEqual(preserved.workspace)
     expect(activeWorkspaceTab(app.result.current.workspaceTabs)?.id).toBe(preserved.activeTabId)
     expect(app.result.current.navItem).toBe(DESKTOP_ROUTES.files)
@@ -154,82 +163,87 @@ describe('useAppController desktop environment handoff', () => {
     )
   })
 
-  it('signs out before selecting the saved environment with the logout generation', async () => {
-    const { app, handle, handoff, native, targetOptionId } = await openSwitchConfirmation()
+  it('signs out with the linked environment, and leaves everything as it is to go with the window', async () => {
+    const { app, handle, handoff, native } = await openSwitchConfirmation()
     const preserved = seedSamePrincipalWorkspace(app)
-    const tokenStore = native.service as unknown as {
-      tokenStore: { clearSessionToken: ReturnType<typeof vi.fn> }
-    }
     let finishNativeLogout!: () => void
-    tokenStore.tokenStore.clearSessionToken.mockImplementationOnce(
-      () => new Promise<void>(resolve => (finishNativeLogout = resolve))
+    native.service.tokenStore.clearSessionToken.mockImplementationOnce(
+      () => new Promise(resolve => (finishNativeLogout = () => resolve({ tokenLeft: false })))
     )
 
     act(() => app.result.current.handleConfirmDesktopEnvironmentSwitchConfirmation())
-    await waitFor(() => expect(tokenStore.tokenStore.clearSessionToken).toHaveBeenCalledOnce())
-    expectSamePrincipalWorkspace(app, preserved)
+    await waitFor(() => expect(native.service.tokenStore.clearSessionToken).toHaveBeenCalledOnce())
+    expect(app.result.current.signingOut).toBe(true)
     await act(async () => {
       finishNativeLogout()
       await handoff
     })
 
-    expect(handle.logout).toHaveBeenCalledOnce()
-    const logoutResult = await handle.logout.mock.results[0]?.value
-    expect(handle.selectRuntimeConfigForHandoff).toHaveBeenCalledWith(
-      targetOptionId,
-      logoutResult.sessionGeneration
-    )
-    expect(handle.logout.mock.invocationCallOrder[0]!).toBeLessThan(
-      handle.selectRuntimeConfigForHandoff.mock.invocationCallOrder[0]!
-    )
-    expect(app.result.current.isAuthenticated).toBe(false)
-    expect(app.result.current.runtimeConfigState?.activeOptionId).toBe(targetOptionId)
-    expect(app.result.current.selectedAgent).toBeNull()
-    expect(app.result.current.workspaceTabs.tabs).toHaveLength(1)
-    expect(getComposerDraft('logout-preservation-chat', 'agent-x', preserved.chatTabId)).toBe('')
-    expect(app.queryClient.getQueryData(desktopQueryKeys.accessCatalog)).toBeUndefined()
-    expect(app.queryClient.getQueryData(preserved.gfsCacheKey)).toBeUndefined()
+    expect(handle.logout.mock.calls).toEqual([
+      [expect.objectContaining({ appName: 'Environment B', externalRestApiBaseUrl: native.restB })],
+    ])
+    expect(handle.selectRuntimeConfigForHandoff).not.toHaveBeenCalled()
+    expect(app.result.current.signingOut).toBe(true)
+    expectSamePrincipalWorkspace(app, preserved)
   })
 
-  it('keeps the committed logout when renderer session reload fails', async () => {
-    const { app, handle, handoff, targetOptionId } = await openSwitchConfirmation()
-    handle.setSessionStateError(new Error('session read unavailable'))
-
-    await act(async () => app.result.current.handleConfirmDesktopEnvironmentSwitchConfirmation())
-    await act(async () => handoff)
-
-    expect(handle.logout).toHaveBeenCalledOnce()
-    const logoutResult = await handle.logout.mock.results[0]?.value
-    expect(handle.selectRuntimeConfigForHandoff).toHaveBeenCalledWith(
-      targetOptionId,
-      logoutResult.sessionGeneration
-    )
-    expect(app.result.current.isAuthenticated).toBe(false)
-    expect(app.result.current.runtimeConfigState?.activeOptionId).toBe(targetOptionId)
-    expect(app.result.current.statusText).toContain(
-      'Could not load the selected desktop environment'
-    )
-  })
-
-  it('keeps the signed-in session and reports the native logout failure', async () => {
-    const { app, handle, handoff, native } = await openSwitchConfirmation()
-    const preserved = seedSamePrincipalWorkspace(app)
-    const tokenStore = native.service as unknown as {
-      tokenStore: { clearSessionToken: ReturnType<typeof vi.fn> }
-    }
-    tokenStore.tokenStore.clearSessionToken.mockRejectedValueOnce(
+  it('goes on in the next window, which says first that the saved token stayed', async () => {
+    const { app, handoff, native, targetOptionId } = await openSwitchConfirmation()
+    const exits = new SessionExits({
+      document: new MainWindowDocument(),
+      onLeaving() {},
+      retire() {},
+    })
+    Object.assign(native.service, { beginSessionExit: () => exits.begin() })
+    native.service.tokenStore.clearSessionToken.mockRejectedValueOnce(
       new Error('secure storage unavailable')
     )
+    await act(async () => app.result.current.handleConfirmDesktopEnvironmentSwitchConfirmation())
+    await act(async () => handoff)
+    app.unmount()
+    uninstallMockClerum()
+
+    const { clerum, handle } = installAppControllerClerum({
+      desktopEnvironmentHandoffProducer:
+        native.service as unknown as AppControllerDesktopEnvironmentHandoffProducer,
+    })
+    const { auth } = clerum as unknown as { auth: Record<string, unknown> }
+    auth.getLastSessionExit = async () => exits.lastFor(null)
+    const next = renderAppController()
+    unmount = next.unmount
+    await waitFor(() => expect(next.result.current.booting).toBe(false))
+    expect(next.result.current.isAuthenticated).toBe(false)
+    expect(next.result.current.email).toBe('test@clerum.io')
+
+    await act(async () =>
+      handle.emitDesktopEnvironmentSetup({
+        appName: 'Environment B',
+        externalRestApiBaseUrl: native.restB,
+      })
+    )
+    expect(handle.selectRuntimeConfigForHandoff).toHaveBeenCalledOnce()
+    expect(next.result.current.runtimeConfigState?.activeOptionId).toBe(targetOptionId)
+    expect(next.result.current.toasts).toMatchObject([
+      tokenNotice('Environment A'),
+      { text: expect.stringMatching(/^Environment selected/) },
+    ])
+  })
+
+  it('keeps the signed-in session and says so when main does not answer the logout', async () => {
+    const { app, handle, handoff, native } = await openSwitchConfirmation()
+    const preserved = seedSamePrincipalWorkspace(app)
+    vi.spyOn(native.service, 'logout').mockRejectedValueOnce(new Error('reply was never sent'))
 
     await act(async () => app.result.current.handleConfirmDesktopEnvironmentSwitchConfirmation())
     await act(async () => handoff)
 
     expect(handle.logout).toHaveBeenCalledOnce()
     expect(handle.selectRuntimeConfigForHandoff).not.toHaveBeenCalled()
+    expect(app.result.current.signingOut).toBe(false)
     expect(app.result.current.isAuthenticated).toBe(true)
     expectSamePrincipalWorkspace(app, preserved)
     expect(app.result.current.statusText).toContain(
-      "Logout failed: Error invoking remote method 'auth:logout': Error: secure storage unavailable"
+      "Logout failed: Error invoking remote method 'auth:logout': Error: reply was never sent"
     )
   })
 })

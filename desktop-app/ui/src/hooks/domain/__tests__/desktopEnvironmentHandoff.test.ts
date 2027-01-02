@@ -5,7 +5,9 @@ import path from 'node:path'
 import type {
   DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
+  LogoutResult,
 } from '../../../../../src/types'
+import { sessionUuid, testSessionToken } from '../../../../../testSupport/sessionTokens'
 import { createDesktopEnvironmentSetupHandler } from '../desktopEnvironmentHandoff'
 
 const targetEnvironment = {
@@ -39,7 +41,7 @@ type NativeHandoffProducer = {
   passwordLogin: (email: string, password: string) => Promise<unknown>
   getSessionGeneration: () => number
   getRuntimeConfigState: () => DesktopRuntimeConfigState
-  logout: () => Promise<number>
+  logout: () => Promise<LogoutResult>
   selectRuntimeConfigForHandoff: (
     optionId: string,
     expectedSessionGeneration: number
@@ -53,9 +55,9 @@ async function initializeNativeProducer(): Promise<void> {
   nativeProducer = new AppService() as unknown as NativeHandoffProducer
   nativeProducer.authClient = {
     passwordLogin: vi.fn().mockResolvedValue({
-      token: 'synthetic-handoff-session',
+      token: testSessionToken('synthetic-handoff-session', { userId: 'handoff-user' }),
       me: {
-        id: 'handoff-user',
+        id: sessionUuid('handoff-user'),
         email: 'handoff@example.test',
         name: 'Handoff User',
         picture: null,
@@ -66,7 +68,7 @@ async function initializeNativeProducer(): Promise<void> {
     }),
   }
   nativeProducer.tokenStore = {
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     getSessionToken: vi.fn().mockResolvedValue(null),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   }
@@ -81,7 +83,7 @@ async function ensureNativeSession(): Promise<void> {
 async function logoutThroughNativeProducer(): Promise<number | null> {
   await ensureNativeSession()
   try {
-    return await nativeProducer.logout()
+    return (await nativeProducer.logout()).sessionGeneration
   } catch {
     return null
   }
@@ -153,7 +155,7 @@ function createHandler(
       ? await logoutForEnvironmentMismatch()
       : await (async () => {
           await ensureNativeSession()
-          return nativeProducer.logout()
+          return (await nativeProducer.logout()).sessionGeneration
         })()
     if (typeof result === 'number') signedOutGeneration = result
     return result
@@ -170,18 +172,29 @@ function createHandler(
   )
   const setPendingDesktopEnvironmentSetup = vi.fn()
   const setStatus = vi.fn()
-  const handler = createDesktopEnvironmentSetupHandler({
-    getAuthState: getCurrentAuthState,
-    getSessionGeneration:
-      getSessionGenerationOverride ?? (async () => nativeProducer.getSessionGeneration()),
-    refreshRuntimeConfigState,
-    handleSelectRuntimeConfig: selectRuntimeConfig,
-    onSessionNeedsLoad,
-    logoutForEnvironmentMismatch: logout,
-    requestEnvironmentSwitchConfirmation,
-    setPendingDesktopEnvironmentSetup,
-    setStatus,
-  })
+  type Link = { externalRestApiBaseUrl: string; appName?: string }
+  // Main replaces the window at the end of a logout, and the next one receives the link again.
+  let nextWindow: Promise<void> | null = null
+  const createWindow = () =>
+    createDesktopEnvironmentSetupHandler({
+      getAuthState: getCurrentAuthState,
+      getSessionGeneration:
+        getSessionGenerationOverride ?? (async () => nativeProducer.getSessionGeneration()),
+      refreshRuntimeConfigState,
+      handleSelectRuntimeConfig: selectRuntimeConfig,
+      onSessionNeedsLoad,
+      logoutForEnvironmentMismatch: async link => {
+        if (typeof (await logout()) === 'number') nextWindow = createWindow()(link)
+      },
+      requestEnvironmentSwitchConfirmation,
+      setPendingDesktopEnvironmentSetup,
+      setStatus,
+    })
+  const firstWindow = createWindow()
+  const handler = async (link: Link) => {
+    await firstWindow(link)
+    await nextWindow
+  }
   return {
     handler,
     onSessionNeedsLoad,
@@ -436,127 +449,6 @@ describe('Desktop environment handoff concurrency', () => {
     )
   })
 
-  it('stops after logout when a newer native login wins before the handoff continues', async () => {
-    let isAuthenticated = true
-    const logout = vi.fn(async () => {
-      await ensureNativeSession()
-      const generation = await nativeProducer.logout()
-      isAuthenticated = false
-      await nativeProducer.passwordLogin(
-        'user-a@example.test',
-        'synthetic-login-after-handoff-logout'
-      )
-      return generation
-    })
-    const { handler, selectRuntimeConfig, setPendingDesktopEnvironmentSetup, setStatus } =
-      createHandler(
-        () => ({
-          booting: false,
-          busy: false,
-          authTransitioning: false,
-          isAuthenticated,
-        }),
-        undefined,
-        logout,
-        vi.fn(async () => {})
-      )
-
-    await handler({
-      ...targetEnvironment,
-      externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
-    })
-
-    expect(logout).toHaveBeenCalledOnce()
-    expect(selectRuntimeConfig).not.toHaveBeenCalled()
-    expect(setPendingDesktopEnvironmentSetup).toHaveBeenCalledWith(null)
-    expect(setStatus).toHaveBeenCalledWith(
-      'The desktop session changed while processing this link. Open it again.',
-      'info'
-    )
-  })
-
-  it('keeps the new-session status when reload rejects after changing generation', async () => {
-    const setPendingDesktopEnvironmentSetup = vi.fn()
-    const setStatus = vi.fn()
-    const initialGeneration = nativeProducer.getSessionGeneration()
-    const handler = createDesktopEnvironmentSetupHandler({
-      getAuthState: () => ({
-        booting: false,
-        busy: false,
-        authTransitioning: false,
-        isAuthenticated: true,
-      }),
-      getSessionGeneration: async () => nativeProducer.getSessionGeneration(),
-      refreshRuntimeConfigState: async () => runtimeConfigModule!.getDesktopRuntimeConfigState(),
-      handleSelectRuntimeConfig: vi.fn(async () => null),
-      onSessionNeedsLoad: async () => {
-        await nativeProducer.passwordLogin(
-          'user-a@example.test',
-          'synthetic-login-before-reload-error'
-        )
-        throw new Error('stale reload')
-      },
-      requestEnvironmentSwitchConfirmation: async () => true,
-      logoutForEnvironmentMismatch: async () => initialGeneration,
-      setPendingDesktopEnvironmentSetup,
-      setStatus,
-    })
-
-    await handler({
-      ...targetEnvironment,
-      externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
-    })
-
-    expect(setStatus).toHaveBeenCalledWith(
-      'The desktop session changed while processing this link. Open it again.',
-      'info'
-    )
-    expect(setStatus).not.toHaveBeenCalledWith(
-      'Could not verify your sign-in state before switching desktop environments.',
-      'error'
-    )
-  })
-
-  it('reports a generation change after a successful signed-out reload', async () => {
-    const setPendingDesktopEnvironmentSetup = vi.fn()
-    const setStatus = vi.fn()
-    const initialGeneration = nativeProducer.getSessionGeneration()
-    let isAuthenticated = true
-    const handler = createDesktopEnvironmentSetupHandler({
-      getAuthState: () => ({
-        booting: false,
-        busy: false,
-        authTransitioning: false,
-        isAuthenticated,
-      }),
-      getSessionGeneration: async () => nativeProducer.getSessionGeneration(),
-      refreshRuntimeConfigState: async () => runtimeConfigModule!.getDesktopRuntimeConfigState(),
-      handleSelectRuntimeConfig: vi.fn(async () => null),
-      onSessionNeedsLoad: async () => {
-        await nativeProducer.passwordLogin(
-          'user-a@example.test',
-          'synthetic-login-during-session-reload'
-        )
-        isAuthenticated = false
-      },
-      requestEnvironmentSwitchConfirmation: async () => true,
-      logoutForEnvironmentMismatch: async () => initialGeneration,
-      setPendingDesktopEnvironmentSetup,
-      setStatus,
-    })
-
-    await handler({
-      ...targetEnvironment,
-      externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
-    })
-
-    expect(setPendingDesktopEnvironmentSetup).toHaveBeenCalledWith(null)
-    expect(setStatus).toHaveBeenCalledWith(
-      'The desktop session changed while processing this link. Open it again.',
-      'info'
-    )
-  })
-
   it('rechecks the generation before exposing a new-profile setup confirmation', async () => {
     let generationReads = 0
     const getSessionGeneration = async () => {
@@ -629,11 +521,12 @@ describe('Desktop environment handoff concurrency', () => {
     nativeProducer.tokenStore.clearSessionToken.mockImplementationOnce(async () => {
       reportLogoutStarted()
       await logoutFinished
+      return { tokenLeft: false }
     })
     const logout = vi.fn(async () => {
       busy = true
       await ensureNativeSession()
-      const generation = await nativeProducer.logout()
+      const { sessionGeneration: generation } = await nativeProducer.logout()
       isAuthenticated = false
       busy = false
       return generation
@@ -715,7 +608,7 @@ describe('Desktop environment handoff concurrency', () => {
     let targetId = ''
     const logout = vi.fn(async () => {
       await ensureNativeSession()
-      const generation = await nativeProducer.logout()
+      const { sessionGeneration: generation } = await nativeProducer.logout()
       await runtimeConfigModule!.saveDesktopRuntimeConfig({
         appName: 'New exact target',
         externalRestApiBaseUrl: 'https://new-api.example.test/api/v1',
@@ -793,16 +686,17 @@ describe('Desktop environment handoff concurrency', () => {
     expect(setPendingDesktopEnvironmentSetup).not.toHaveBeenCalled()
   })
 
-  it('keeps the current environment when token removal fails during handoff logout', async () => {
+  it('goes on to the linked environment when the saved token stays after the logout', async () => {
     let rendererAuthenticated = true
     nativeProducer.tokenStore.clearSessionToken.mockRejectedValueOnce(
       new Error('secure storage unavailable')
     )
-    const logoutForEnvironmentMismatch = vi.fn(logoutThroughNativeProducer)
-    const onSessionNeedsLoad = vi.fn(async () => {
-      rendererAuthenticated = true
+    const logoutForEnvironmentMismatch = vi.fn(async () => {
+      const generation = await logoutThroughNativeProducer()
+      rendererAuthenticated = false
+      return generation
     })
-    const { handler, selectRuntimeConfig, setPendingDesktopEnvironmentSetup } = createHandler(
+    const { handler, selectRuntimeConfig } = createHandler(
       () => ({
         booting: false,
         busy: false,
@@ -810,8 +704,7 @@ describe('Desktop environment handoff concurrency', () => {
         isAuthenticated: rendererAuthenticated,
       }),
       undefined,
-      logoutForEnvironmentMismatch,
-      onSessionNeedsLoad
+      logoutForEnvironmentMismatch
     )
 
     await handler({
@@ -819,82 +712,33 @@ describe('Desktop environment handoff concurrency', () => {
       externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
     })
 
-    expect(nativeProducer.tokenStore.clearSessionToken).toHaveBeenCalledOnce()
-    expect(onSessionNeedsLoad).toHaveBeenCalledWith({ preserveNav: true })
-    expect(rendererAuthenticated).toBe(true)
-    expect(selectRuntimeConfig).not.toHaveBeenCalled()
-    expect(setPendingDesktopEnvironmentSetup).toHaveBeenLastCalledWith(null)
-    expect(setPendingDesktopEnvironmentSetup).not.toHaveBeenCalledWith(
-      expect.objectContaining({ externalRestApiBaseUrl: expect.any(String) })
+    expect(nativeProducer.sessionToken).toBeNull()
+    expect(selectRuntimeConfig).toHaveBeenCalledWith(
+      expect.any(String),
+      await logoutForEnvironmentMismatch.mock.results[0]!.value
     )
   })
 
-  it('keeps the current environment when a failed logout leaves the live session active', async () => {
-    let rendererAuthenticated = true
-    nativeProducer.tokenStore.clearSessionToken.mockRejectedValueOnce(
-      new Error('secure storage unavailable')
+  it('stays in the current environment when the logout fails', async () => {
+    vi.spyOn(nativeProducer, 'logout').mockRejectedValueOnce(
+      new Error('the main process did not answer')
     )
-    const logoutForEnvironmentMismatch = vi.fn(logoutThroughNativeProducer)
-    const onSessionNeedsLoad = vi.fn(async () => {
-      rendererAuthenticated = true
-    })
-    const {
-      handler,
-      onSessionNeedsLoad: onSessionNeedsLoadSpy,
-      selectRuntimeConfig,
-      setPendingDesktopEnvironmentSetup,
-    } = createHandler(
-      () => ({
-        booting: false,
-        busy: false,
-        authTransitioning: false,
-        isAuthenticated: rendererAuthenticated,
-      }),
-      undefined,
-      logoutForEnvironmentMismatch,
-      onSessionNeedsLoad
-    )
+    const { handler, onSessionNeedsLoad, selectRuntimeConfig, setPendingDesktopEnvironmentSetup } =
+      createHandler(
+        () => ({ booting: false, busy: false, authTransitioning: false, isAuthenticated: true }),
+        undefined,
+        vi.fn(logoutThroughNativeProducer)
+      )
 
     await handler({
       ...targetEnvironment,
       externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
     })
 
-    expect(onSessionNeedsLoadSpy).toHaveBeenCalledWith({ preserveNav: true })
-    expect(rendererAuthenticated).toBe(true)
+    expect(nativeProducer.sessionToken).not.toBeNull()
+    expect(onSessionNeedsLoad).not.toHaveBeenCalled()
     expect(selectRuntimeConfig).not.toHaveBeenCalled()
-    expect(setPendingDesktopEnvironmentSetup).toHaveBeenCalledWith(null)
-  })
-
-  it('keeps a session reload error visible when handoff logout did not commit', async () => {
-    nativeProducer.tokenStore.clearSessionToken.mockRejectedValueOnce(
-      new Error('secure storage unavailable')
-    )
-    const onSessionNeedsLoad = vi.fn(async () => {
-      throw new Error('session read unavailable')
-    })
-    const { handler, setStatus } = createHandler(
-      () => ({
-        booting: false,
-        busy: false,
-        authTransitioning: false,
-        isAuthenticated: true,
-      }),
-      undefined,
-      vi.fn(logoutThroughNativeProducer),
-      onSessionNeedsLoad
-    )
-
-    await handler({
-      ...targetEnvironment,
-      externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
-    })
-
-    expect(onSessionNeedsLoad).toHaveBeenCalledWith({ preserveNav: true })
-    expect(setStatus).toHaveBeenLastCalledWith(
-      'Could not reload the current desktop session: session read unavailable',
-      'error'
-    )
+    expect(setPendingDesktopEnvironmentSetup.mock.calls).toEqual([[null]])
   })
 
   it.each([
@@ -954,7 +798,7 @@ describe('Desktop environment handoff concurrency', () => {
       }
       const logoutForEnvironmentMismatch = vi.fn(async () => {
         await ensureNativeSession()
-        const generation = await nativeProducer.logout()
+        const { sessionGeneration: generation } = await nativeProducer.logout()
         authState = { ...authState, isAuthenticated: false }
         return generation
       })
@@ -972,9 +816,9 @@ describe('Desktop environment handoff concurrency', () => {
       let pendingLogin: Promise<unknown> | null = null
       if (loginState) {
         const loginResultValue = {
-          token: 'synthetic-new-session',
+          token: testSessionToken('synthetic-new-session', { userId: 'new-handoff-user' }),
           me: {
-            id: 'new-handoff-user',
+            id: sessionUuid('new-handoff-user'),
             email: 'new-handoff@example.test',
             name: 'New Handoff User',
             picture: null,
@@ -1239,7 +1083,7 @@ describe('Desktop environment REST endpoint matching', () => {
     let authenticated = true
     const logout = vi.fn(async () => {
       await ensureNativeSession()
-      const generation = await nativeProducer.logout()
+      const { sessionGeneration: generation } = await nativeProducer.logout()
       const before = await runtimeConfigModule!.getDesktopRuntimeConfigState()
       const original = before.options.find(
         option =>
@@ -1335,7 +1179,7 @@ describe('Desktop environment REST endpoint matching', () => {
     }
     const logout = vi.fn(async () => {
       await ensureNativeSession()
-      const generation = await nativeProducer.logout()
+      const { sessionGeneration: generation } = await nativeProducer.logout()
       authState = { ...authState, isAuthenticated: false }
       return generation
     })
@@ -1358,9 +1202,9 @@ describe('Desktop environment REST endpoint matching', () => {
       reportLoginStarted = resolve
     })
     const loginResultValue = {
-      token: 'synthetic-post-logout-login',
+      token: testSessionToken('synthetic-post-logout-login', { userId: 'post-logout-user' }),
       me: {
-        id: 'post-logout-user',
+        id: sessionUuid('post-logout-user'),
         email: 'post-logout@example.test',
         name: 'Post Logout User',
         picture: null,

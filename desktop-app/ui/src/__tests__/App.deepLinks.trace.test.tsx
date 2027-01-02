@@ -972,15 +972,16 @@ describe('App deep-link scenario oracle', () => {
     const link = await signedOutInvalidation(h)
     const from = h.log.length
     await h.release('auth.getSessionState')
-    await h.settle('retired')
-    const retire = h.indexOf(
-      `call gfs.acknowledgeDeepLink#1 [${link.id},{"sessionGeneration":8,"userNavigationGeneration":0}]`,
-      from
-    )
-    expect(retire).toBeGreaterThanOrEqual(from)
-    expect(h.indexOf('resp gfs.acknowledgeDeepLink#1 true', retire)).toBeGreaterThan(retire)
-    expect(h.indexOf('call auth.getSessionState#', retire)).toBeGreaterThan(retire)
+    await h.settle('barrier down')
+    expect(h.count('call gfs.acknowledgeDeepLink#', from)).toBe(0)
     expect(h.lastRest().banner).toBeNull()
+    expect(gfsDialogs(h)).toBe(0)
+    // It came after the session ended, so it waits for whoever signs in, and is offered once.
+    h.mark('login B')
+    await h.update(() => h.publish(USER_B, 9))
+    await h.settle('signed in as B')
+    expect(gfsDialogs(h)).toBe(1)
+    expect(await dismissAllGfs(h)).toEqual([link.id])
   })
 
   // A controller with no published generation keeps the older reset-only
@@ -1102,7 +1103,7 @@ describe('App deep-link scenario oracle', () => {
   }
 
   scenario('S-R5b', {}, async h => {
-    await signedOutInvalidation(h)
+    const link = await signedOutInvalidation(h)
     h.gate('gfs.listPendingDeepLinks')
     await h.release('auth.getSessionState')
     await h.settle('listing held')
@@ -1111,9 +1112,12 @@ describe('App deep-link scenario oracle', () => {
     const from = h.log.length
     await h.release('gfs.listPendingDeepLinks')
     await h.settle('released')
-    const refused = h.indexOf('resp gfs.acknowledgeDeepLink#1 false', from)
-    expect(refused).toBeGreaterThanOrEqual(from)
-    expect(h.indexOf('call auth.getSessionState#', refused)).toBeGreaterThan(refused)
+    expect(h.count('call gfs.acknowledgeDeepLink#', from)).toBe(0)
+    expect(h.lastRest().banner).toBeNull()
+    h.mark('login B')
+    await h.update(() => h.publish(USER_B, 9))
+    await h.settle('signed in as B')
+    expect(await dismissAllGfs(h)).toEqual([link.id])
   })
 
   scenario(

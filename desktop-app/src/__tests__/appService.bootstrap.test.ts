@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -103,9 +104,9 @@ describe('AppService invitation configuration lookup', () => {
         appName: 'Evenfire',
       }),
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'session-token',
+        token: testSessionToken('session-token', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'user@example.com',
           name: null,
           picture: null,
@@ -141,7 +142,7 @@ describe('AppService invitation configuration lookup', () => {
     // The env-scoped chat store must be bound after a password login, or every
     // chat:* IPC throws "Not authenticated" until something else re-binds.
     expect(bindChatStoreForUser).toHaveBeenCalledWith(
-      'user-1',
+      sessionUuid('user-1'),
       resolveEnvKey('https://api.example.com', 'https://rpc.example.com'),
       { legacyEnvKeys: [getActiveLegacyRestOnlyEnvKey()], teamId: 'team-1' }
     )
@@ -234,9 +235,9 @@ describe('AppService invitation configuration lookup', () => {
     } as never
     service.authClient = {
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'session-token',
+        token: testSessionToken('session-token', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'user@example.com',
           name: null,
           picture: null,
@@ -276,9 +277,11 @@ describe('AppService invitation configuration lookup', () => {
     vi.resetModules()
 
     let now = 1_000
-    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now)
     const { AppService } = await import('../appService.js')
-    const getSessionToken = vi.fn().mockResolvedValue('stored-token')
+    const getSessionToken = vi
+      .fn()
+      .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' }))
     const clearSessionToken = vi.fn().mockResolvedValue(undefined)
     const service = new AppService() as unknown as {
       authClient: { getMe: ReturnType<typeof vi.fn> }
@@ -292,15 +295,18 @@ describe('AppService invitation configuration lookup', () => {
     }
 
     service.authClient = {
-      getMe: vi.fn().mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({
-        id: 'user-1',
-        email: 'user@example.com',
-        name: null,
-        picture: null,
-        teamId: null,
-        teamName: null,
-        role: null,
-      }),
+      getMe: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('fetch failed'))
+        .mockResolvedValue({
+          id: sessionUuid('user-1'),
+          email: 'user@example.com',
+          name: null,
+          picture: null,
+          teamId: null,
+          teamName: null,
+          role: null,
+        }),
     } as never
     service.tokenStore = {
       getSessionToken,
@@ -321,6 +327,7 @@ describe('AppService invitation configuration lookup', () => {
       expect(clearSessionToken).not.toHaveBeenCalled()
 
       await expect(service.getSessionState()).resolves.toEqual({
+        sessionRenewal: 'ok',
         authenticated: false,
         me: null,
         sessionGeneration: 0,
@@ -331,7 +338,7 @@ describe('AppService invitation configuration lookup', () => {
       now += 5_001
       await expect(service.getSessionState()).resolves.toMatchObject({
         authenticated: true,
-        me: { id: 'user-1' },
+        me: { id: sessionUuid('user-1') },
       })
       expect(getSessionToken).toHaveBeenCalledTimes(2)
       expect(service.authClient.getMe).toHaveBeenCalledTimes(2)
@@ -360,13 +367,14 @@ describe('AppService invitation configuration lookup', () => {
     service.authClient = { getMe } as never
     service.tokenStore = {
       getSessionToken: vi.fn().mockRejectedValue(new Error('keychain unavailable')),
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     } as never
     service.rpcTokenManager = { clear: vi.fn() } as never
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {
       await expect(service.getSessionState()).resolves.toEqual({
+        sessionRenewal: 'ok',
         authenticated: false,
         me: null,
         sessionGeneration: 0,
@@ -377,13 +385,15 @@ describe('AppService invitation configuration lookup', () => {
     expect(getMe).not.toHaveBeenCalled()
   })
 
-  it('preserves the session when clearing the saved token fails', async () => {
+  it('ends the session when clearing the saved token fails, and says that the token is left', async () => {
     process.env.EXTERNAL_REST_API_BASE_URL = 'https://api.example.com'
     process.env.RPC_PROXY_BASE_URL = 'https://rpc.example.com'
     vi.resetModules()
 
-    const [{ AppService }, { config, getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] =
-      await Promise.all([import('../appService.js'), import('../config.js')])
+    const [{ AppService }, { getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] = await Promise.all([
+      import('../appService.js'),
+      import('../config.js'),
+    ])
     const service = new AppService() as unknown as {
       authClient: {
         getMe: ReturnType<typeof vi.fn>
@@ -397,13 +407,12 @@ describe('AppService invitation configuration lookup', () => {
       rpcTokenManager: { clear: ReturnType<typeof vi.fn> }
       updateDesktopGfsUploadState: ReturnType<typeof vi.fn>
       passwordLogin: (email: string, password: string) => Promise<unknown>
-      logout: () => Promise<void>
-      getSessionState: () => Promise<unknown>
+      logout: () => Promise<unknown>
       getCachedUserId: () => string | null
       gfsDispatchBlocked: boolean
     }
     const me = {
-      id: 'user-1',
+      id: sessionUuid('user-1'),
       email: 'user@example.com',
       name: null,
       picture: null,
@@ -412,9 +421,13 @@ describe('AppService invitation configuration lookup', () => {
       role: 'member',
     }
     const getMe = vi.fn().mockResolvedValue(me)
-    const getSessionToken = vi.fn().mockResolvedValue('test-token')
+    const getSessionToken = vi
+      .fn()
+      .mockResolvedValue(testSessionToken('test-token', { userId: 'user-1' }))
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'test-token', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('test-token', { userId: 'user-1' }), me }),
       getMe,
     } as never
     service.tokenStore = {
@@ -426,27 +439,14 @@ describe('AppService invitation configuration lookup', () => {
     service.updateDesktopGfsUploadState = vi.fn().mockResolvedValue(undefined)
 
     await service.passwordLogin('user@example.com', 'fake-password')
-    expect(service.getCachedUserId()).toBe('user-1')
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-1'))
 
-    await expect(service.logout()).rejects.toThrow(/keychain unavailable/)
+    await expect(service.logout()).resolves.toEqual({ sessionGeneration: 4, savedTokenLeft: true })
     expect(service.tokenStore.clearSessionToken).toHaveBeenCalledWith(getActiveEnvKey(), {
       legacyEnvKeys: [getActiveLegacyRestOnlyEnvKey()],
     })
-    await expect(service.getSessionState()).resolves.toEqual({
-      authenticated: true,
-      me,
-      sessionGeneration: 3,
-      sandboxUiSessionEpoch: 0,
-      editorService: {
-        environmentKey: getActiveEnvKey(),
-        restRouteBase: config.externalRestApiBaseUrl.replace(/\/+$/, ''),
-        configuredRpcOrigin: new URL(config.rpcProxyBaseUrl).origin,
-      },
-    })
-    expect(service.getCachedUserId()).toBe('user-1')
-    expect(getSessionToken).not.toHaveBeenCalled()
-    expect(getMe).not.toHaveBeenCalled()
-    expect(service.gfsDispatchBlocked).toBe(false)
+    expect(service.getCachedUserId()).toBeNull()
+    expect(service.gfsDispatchBlocked).toBe(true)
   })
 
   it('shares one saved-session restore across concurrent session-state requests', async () => {
@@ -480,7 +480,7 @@ describe('AppService invitation configuration lookup', () => {
     ])
     chatStoreBinding.__setChatStoreBaseDirForTests(path.dirname(configPath))
     const me = {
-      id: 'user-1',
+      id: sessionUuid('user-1'),
       email: 'user@example.com',
       name: null,
       picture: null,
@@ -492,7 +492,9 @@ describe('AppService invitation configuration lookup', () => {
     const pendingMe = new Promise<typeof me>(resolve => {
       resolveMe = resolve
     })
-    const getSessionToken = vi.fn().mockResolvedValue('stored-token')
+    const getSessionToken = vi
+      .fn()
+      .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' }))
     const getMe = vi.fn().mockReturnValue(pendingMe)
     const service = new AppService() as unknown as {
       authClient: { getMe: ReturnType<typeof vi.fn> }
@@ -507,7 +509,7 @@ describe('AppService invitation configuration lookup', () => {
     service.authClient = { getMe } as never
     service.tokenStore = {
       getSessionToken,
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     } as never
     service.rpcTokenManager = { clear: vi.fn() } as never
 
@@ -526,12 +528,15 @@ describe('AppService invitation configuration lookup', () => {
         configuredRpcOrigin: new URL(runtime.config.rpcProxyBaseUrl).origin,
       },
     }
-    await expect(Promise.all([first, second])).resolves.toEqual([expected, expected])
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      expected,
+      { ...expected, sessionRenewal: 'ok' },
+    ])
     expect(getSessionToken).toHaveBeenCalledTimes(1)
     expect(getMe).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the completed logout generation when an expired restore finds no saved token', async () => {
+  it('keeps the completed logout generation, and does not read the saved token of the environment it left', async () => {
     const configPath = await createTempConfigPath('clerum-desktop-restore-after-logout')
     await fs.writeFile(
       configPath,
@@ -553,7 +558,7 @@ describe('AppService invitation configuration lookup', () => {
     const service = new AppService() as unknown as {
       getSessionGeneration: () => number
       getSessionState: () => Promise<unknown>
-      logout: () => Promise<number>
+      logout: () => Promise<{ sessionGeneration: number }>
       savedSessionRestoreAttemptedEnvKey: string
       savedSessionRestoreAttemptedAtMs: number
       tokenStore: {
@@ -562,23 +567,22 @@ describe('AppService invitation configuration lookup', () => {
       }
     }
     service.tokenStore = {
-      clearSessionToken: vi.fn().mockResolvedValue(undefined),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
       getSessionToken: vi.fn().mockResolvedValue(null),
     } as never
 
-    const logoutGeneration = await service.logout()
+    const { sessionGeneration: logoutGeneration } = await service.logout()
     service.savedSessionRestoreAttemptedEnvKey = getActiveEnvKey()
-    service.savedSessionRestoreAttemptedAtMs = 0
+    service.savedSessionRestoreAttemptedAtMs = -Infinity
 
     await expect(service.getSessionState()).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: false,
       me: null,
       sessionGeneration: logoutGeneration,
     })
     expect(service.getSessionGeneration()).toBe(logoutGeneration)
-    expect(service.tokenStore.getSessionToken).toHaveBeenCalledWith(getActiveEnvKey(), {
-      legacyEnvKeys: expect.any(Array),
-    })
+    expect(service.tokenStore.getSessionToken).not.toHaveBeenCalled()
   })
 
   it('clears a saved token when startup session restore is rejected by the API', async () => {
@@ -614,6 +618,7 @@ describe('AppService invitation configuration lookup', () => {
     }
 
     service.authClient = {
+      renewSession: vi.fn().mockResolvedValue({ status: 401 }),
       getMe: vi.fn().mockRejectedValue(
         new ApiError(
           '401 Unauthorized: invalid_session',
@@ -630,7 +635,9 @@ describe('AppService invitation configuration lookup', () => {
       ),
     } as never
     service.tokenStore = {
-      getSessionToken: vi.fn().mockResolvedValue('stored-token'),
+      getSessionToken: vi
+        .fn()
+        .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' })),
       clearSessionToken,
     } as never
     service.rpcTokenManager = {
@@ -686,9 +693,12 @@ describe('AppService invitation configuration lookup', () => {
       initialize: () => Promise<unknown>
     }
 
-    service.authClient = { getMe } as never
+    const renewSession = vi.fn().mockResolvedValue({ status: 401 })
+    service.authClient = { getMe, renewSession } as never
     service.tokenStore = {
-      getSessionToken: vi.fn().mockResolvedValue('stored-token'),
+      getSessionToken: vi
+        .fn()
+        .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' })),
       clearSessionToken,
     } as never
     service.rpcTokenManager = {
@@ -702,7 +712,7 @@ describe('AppService invitation configuration lookup', () => {
     })
     // The restore asked /me with the saved token.
     expect(getMe).toHaveBeenCalledTimes(1)
-    expect(getMe).toHaveBeenCalledWith('stored-token')
+    expect(getMe).toHaveBeenCalledWith(testSessionToken('stored-token', { userId: 'user-1' }))
     return { clearSessionToken }
   }
 

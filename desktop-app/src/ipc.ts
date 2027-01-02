@@ -36,9 +36,11 @@ import {
   abortZipJob,
   appendZipEntry,
   appendZipEntryStreaming,
+  closeZipJobsOf,
   finishZipJob,
   startZipJob,
 } from './gfs/zipStream.js'
+import type { MainWindowDocument } from './mainWindowDocument.js'
 import { assertSafeRouteSegment } from './pathSafety.js'
 import {
   PLUGIN_SDK_CAPABILITIES_CHANNEL,
@@ -48,6 +50,7 @@ import {
   PLUGIN_SDK_REQUEST_CHANNEL,
 } from './pluginSdkProtocol.js'
 import { CATALOG_HIDE_BATCH_MAX, codePointLength } from './sessionCatalogLimits.js'
+import { shownNotifications } from './shownNotifications.js'
 import {
   type CatalogHideRejectionCode,
   type CatalogSessionsQuery,
@@ -570,7 +573,7 @@ export function assertTrustedSender(event: IpcMainInvokeEvent | IpcMainEvent): v
  * Electron throws while a frame is being disposed (e.g. inside
  * `render-process-gone`), so every read of a frame token goes through here.
  */
-function frameTokenOf(webContents: Electron.WebContents): string | null {
+export function frameTokenOf(webContents: Electron.WebContents): string | null {
   try {
     const token = webContents.mainFrame.frameToken
     return typeof token === 'string' ? token : null
@@ -579,7 +582,7 @@ function frameTokenOf(webContents: Electron.WebContents): string | null {
   }
 }
 
-function senderFrameTokenOf(event: IpcMainInvokeEvent): string | null {
+export function senderFrameTokenOf(event: IpcMainInvokeEvent): string | null {
   try {
     const token = event.senderFrame?.frameToken
     return typeof token === 'string' ? token : null
@@ -611,6 +614,21 @@ function currentMainDocument(
       return false
     }
   }
+}
+
+/**
+ * Whether the session goes on, and the document that asks with it: for what ends in a dialog. Either can
+ * end first: an exit takes the user away before it replaces the document, and a window that falls loses its
+ * document with the user still inside.
+ */
+function askerStays(
+  event: IpcMainInvokeEvent,
+  service: Pick<AppService, 'watchSession'>,
+  getMainWindow: () => BrowserWindow | null
+): () => boolean {
+  const isCurrent = currentMainDocument(event, getMainWindow)
+  const stays = service.watchSession()
+  return () => isCurrent() && stays()
 }
 
 export function registerGfsResolveHandler(
@@ -791,13 +809,44 @@ export function registerGfsDeepLinkListHandler(queue: {
 }
 
 /**
- * The identity of the window that owns a ZIP job (R3-M2). A job is opened by
- * one window and may only be driven by that window: without this, any renderer
- * that got hold of a job id could append to, finish or abort another
- * window's archive.
+ * The identity of the document that owns a ZIP job. A job may only be driven by the document that
+ * opened it: without this, any renderer that got hold of a job id could append to, finish or abort
+ * another one's archive. The window alone is not enough, because its id outlives a reload.
  */
-function zipJobOwnerId(event: IpcMainInvokeEvent): string {
-  return String(event.sender?.id ?? 'unknown')
+function documentIdOf(event: IpcMainInvokeEvent): string {
+  return `${event.sender.id}:${senderFrameTokenOf(event) ?? ''}`
+}
+
+const watchedDocuments = new Set<string>()
+
+/**
+ * Only a document closes its exports and its streams, so main closes those of one that no longer
+ * can: it was replaced, it crashed or its window is gone. Call before opening any.
+ */
+function closeWithDocument(event: IpcMainInvokeEvent, service: AppService): void {
+  const documentId = documentIdOf(event)
+  if (watchedDocuments.has(documentId)) return
+  watchedDocuments.add(documentId)
+  const { sender } = event
+  const token = senderFrameTokenOf(event)
+  const onGone = () => {
+    watchedDocuments.delete(documentId)
+    sender.off('did-navigate', onGone)
+    sender.off('did-stop-loading', onLoadStopped)
+    sender.off('render-process-gone', onGone)
+    sender.off('destroyed', onGone)
+    closeZipJobsOf(documentId)
+    // By window: the next document has not opened any yet.
+    service.stopStreamsForOwner(sender.id)
+  }
+  // A reload that fails leaves an empty window and no `did-navigate`.
+  const onLoadStopped = () => {
+    if (frameTokenOf(sender) !== token) onGone()
+  }
+  sender.on('did-navigate', onGone)
+  sender.on('did-stop-loading', onLoadStopped)
+  sender.on('render-process-gone', onGone)
+  sender.on('destroyed', onGone)
 }
 
 type DesktopNotificationActionInput = {
@@ -830,13 +879,15 @@ function sanitizeDesktopNotificationActions(
     .slice(0, 3)
 }
 
+/** The environment of a link that asked for the logout. The next window goes on with it. */
+export type NextEnvironment = { externalRestApiBaseUrl: string; appName: string }
+
 export function registerIpcHandlers(
   service: AppService,
-  logout: () => Promise<number>,
-  getMainWindow: () => BrowserWindow | null = () => null
+  logout: (nextEnvironment?: NextEnvironment) => Promise<unknown>,
+  getMainWindow: () => BrowserWindow | null = () => null,
+  mainDocument?: Pick<MainWindowDocument, 'refresh'>
 ): void {
-  const streamOwnerCleanupRegistered = new Set<number>()
-  const activeDesktopNotifications = new Map<string, Notification>()
   registerGfsWatchIpcHandlers(service.gfsWatch)
 
   // Producer-side cancellation for cancellable GFS reads (folder-zip walk,
@@ -865,9 +916,20 @@ export function registerIpcHandlers(
     })
   }
 
-  ipcMain.handle('auth:getSessionState', async event => {
+  /**
+   * Call it once a session has begun or the environment has changed. The document that asked tells the
+   * user, unless it is gone, and the one in its place asked main before.
+   */
+  const refreshIfGone = (event: IpcMainInvokeEvent): (() => void) => {
+    const isCurrent = currentMainDocument(event, getMainWindow)
+    return () => {
+      if (!isCurrent()) mainDocument?.refresh()
+    }
+  }
+
+  ipcMain.handle('auth:getSessionState', async (event, payload?: { restore?: unknown }) => {
     assertTrustedSender(event)
-    return service.getSessionState()
+    return service.getSessionState({ restore: payload?.restore !== false })
   })
   ipcMain.handle('auth:getSessionGeneration', async event => {
     assertTrustedSender(event)
@@ -883,7 +945,10 @@ export function registerIpcHandlers(
   })
   ipcMain.handle('auth:selectRuntimeConfig', async (event, payload: { optionId: string }) => {
     assertTrustedSender(event)
-    return service.selectRuntimeConfig(sanitizeString(payload?.optionId))
+    // A change that fails may have moved the environment all the same.
+    return service
+      .selectRuntimeConfig(sanitizeString(payload?.optionId))
+      .finally(refreshIfGone(event))
   })
   ipcMain.handle(
     'auth:selectRuntimeConfigForHandoff',
@@ -899,13 +964,14 @@ export function registerIpcHandlers(
       }
       return service.selectRuntimeConfigForHandoff(
         sanitizeString(payload?.optionId),
-        expectedSessionGeneration
+        expectedSessionGeneration,
+        refreshIfGone(event)
       )
     }
   )
   ipcMain.handle('auth:clearRuntimeConfigSelection', async event => {
     assertTrustedSender(event)
-    return service.clearRuntimeConfigSelection()
+    return service.clearRuntimeConfigSelection().finally(refreshIfGone(event))
   })
   ipcMain.handle(
     'auth:saveRuntimeConfig',
@@ -925,24 +991,30 @@ export function registerIpcHandlers(
         rpcProxyBaseUrl: sanitizeString(payload?.rpcProxyBaseUrl),
         appName: sanitizeString(payload?.appName),
       }
-      if (rawExpectedSessionGeneration === undefined) {
-        return service.saveRuntimeConfig(runtimeConfig)
-      }
-      return service.saveRuntimeConfig(runtimeConfig, rawExpectedSessionGeneration)
+      return service.saveRuntimeConfig(
+        runtimeConfig,
+        rawExpectedSessionGeneration as number | undefined,
+        refreshIfGone(event)
+      )
     }
   )
   ipcMain.handle('auth:deleteRuntimeConfig', async (event, payload: { optionId: string }) => {
     assertTrustedSender(event)
-    return service.deleteRuntimeConfig(sanitizeString(payload?.optionId))
+    return service
+      .deleteRuntimeConfig(sanitizeString(payload?.optionId))
+      .finally(refreshIfGone(event))
   })
   ipcMain.handle(
     'auth:passwordLogin',
     async (event, payload: { email: string; password: string }) => {
       assertTrustedSender(event)
-      return service.passwordLogin(
+      const signedIn = refreshIfGone(event)
+      const result = await service.passwordLogin(
         sanitizeString(payload?.email).toLowerCase(),
         String(payload?.password || '')
       )
+      signedIn()
+      return result
     }
   )
   // Browser sign-in (design §10.1). Start takes nothing from the renderer: the service reads the
@@ -1018,7 +1090,8 @@ export function registerIpcHandlers(
       assertTrustedSender(event)
       return service.completeDesktopSetup(
         sanitizeString(payload?.email).toLowerCase(),
-        sanitizeString(payload?.authorizationToken)
+        sanitizeString(payload?.authorizationToken),
+        refreshIfGone(event)
       )
     }
   )
@@ -1034,10 +1107,15 @@ export function registerIpcHandlers(
     assertTrustedSender(event)
     return service.openDesktopRelease(sanitizeString(payload?.releaseUrl))
   })
-  ipcMain.handle('auth:logout', async event => {
+  ipcMain.handle('auth:logout', async (event, payload?: { nextEnvironment?: unknown }) => {
     assertTrustedSender(event)
-    const sessionGeneration = await logout()
-    return { ok: true, sessionGeneration }
+    const next = payload?.nextEnvironment as Partial<NextEnvironment> | undefined
+    await logout(
+      next && {
+        externalRestApiBaseUrl: sanitizeString(next.externalRestApiBaseUrl),
+        appName: sanitizeString(next.appName),
+      }
+    )
   })
 
   ipcMain.handle('notifications:isSupported', async event => {
@@ -1050,6 +1128,8 @@ export function registerIpcHandlers(
     if (!Notification.isSupported()) return { supported: false, id: '' }
 
     const id = sanitizeString(payload?.id) || randomUUID()
+    // From a document that is on its way out, once an exit has taken the others away.
+    if (!service.getCachedUserId()) return { supported: true, id }
     const title = sanitizeString(payload?.title) || 'Evenfire'
     const body = String(payload?.body || '').trim()
     const actions = sanitizeDesktopNotificationActions(payload?.actions)
@@ -1074,12 +1154,14 @@ export function registerIpcHandlers(
       timeoutType: actions.length > 0 ? 'never' : 'default',
     })
 
-    activeDesktopNotifications.set(id, notification)
+    const sessionGoesOn = shownNotifications.add(notification)
     notification.on('click', () => {
+      if (!sessionGoesOn()) return
       focusOwner()
       sendToRenderer('notifications:click', { id })
     })
     notification.on('action', (details, actionIndex) => {
+      if (!sessionGoesOn()) return
       focusOwner()
       const index =
         typeof details.actionIndex === 'number'
@@ -1092,25 +1174,13 @@ export function registerIpcHandlers(
         sendToRenderer('notifications:action', { id, action })
       }
     })
-    notification.on('close', () => {
-      activeDesktopNotifications.delete(id)
-    })
     notification.on('failed', (_event, error) => {
-      activeDesktopNotifications.delete(id)
       sendToRenderer('notifications:failed', { id, error: String(error || 'Notification failed') })
     })
     notification.show()
     return { supported: true, id }
   })
 
-  ipcMain.handle('team:list', async event => {
-    assertTrustedSender(event)
-    return service.listTeams()
-  })
-  ipcMain.handle('team:members', async event => {
-    assertTrustedSender(event)
-    return service.listTeamMembers()
-  })
   registerGfsResolveHandler(service, getMainWindow)
   ipcMain.handle('gfs:resolveForNavigation', async (event, payload: { uri: string }) => {
     assertTrustedSender(event)
@@ -1206,11 +1276,12 @@ export function registerIpcHandlers(
   //   - the job owns its handle and its temp file until the save completes
   //     (R3-M3).
   //
-  // The job is bound to the window that opened it: another window cannot
-  // append to, finish or abort it.
+  // The job is bound to the document that opened it: another one cannot
+  // append to, finish or abort it, and it closes when that document goes.
   ipcMain.handle('gfs:zipStream:start', async event => {
     assertTrustedSender(event)
-    return { jobId: await startZipJob(zipJobOwnerId(event)) }
+    closeWithDocument(event, service)
+    return { jobId: await startZipJob(documentIdOf(event)) }
   })
   ipcMain.handle(
     'gfs:zipStream:append',
@@ -1226,7 +1297,7 @@ export function registerIpcHandlers(
       }
       const writtenName = await appendZipEntry(
         sanitizeString(payload.jobId),
-        zipJobOwnerId(event),
+        documentIdOf(event),
         name,
         payload.bytes
       )
@@ -1259,10 +1330,11 @@ export function registerIpcHandlers(
       const result = await runWithGfsAbortSignal(requestId, signal =>
         appendZipEntryStreaming(
           sanitizeString(payload.jobId),
-          zipJobOwnerId(event),
+          documentIdOf(event),
           name,
-          async sink => {
-            await service.downloadGfsUriInto(uri, maxBytes, signal, chunk => sink.write(chunk))
+          async (sink, closing) => {
+            const ends = signal ? AbortSignal.any([signal, closing]) : closing
+            await service.downloadGfsUriInto(uri, maxBytes, ends, chunk => sink.write(chunk))
           },
           {}
         )
@@ -1276,14 +1348,15 @@ export function registerIpcHandlers(
       assertTrustedSender(event)
       return finishZipJob(
         sanitizeString(payload.jobId),
-        zipJobOwnerId(event),
-        sanitizeString(payload.suggestedName)
+        documentIdOf(event),
+        sanitizeString(payload.suggestedName),
+        { stays: askerStays(event, service, getMainWindow) }
       )
     }
   )
   ipcMain.handle('gfs:zipStream:abort', async (event, payload: { jobId: string }) => {
     assertTrustedSender(event)
-    await abortZipJob(sanitizeString(payload.jobId), zipJobOwnerId(event))
+    await abortZipJob(sanitizeString(payload.jobId), documentIdOf(event))
     return { aborted: true }
   })
   ipcMain.handle(
@@ -1604,7 +1677,6 @@ export function registerIpcHandlers(
         approvalId: string
         decision: 'approve' | 'deny'
         note?: string
-        teamId?: string
       }
     ) => {
       assertTrustedSender(event)
@@ -1615,8 +1687,7 @@ export function registerIpcHandlers(
       return service.decideWorkflowApproval(
         sanitizeString(payload?.approvalId),
         decision,
-        sanitizeString(payload?.note) || undefined,
-        { teamId: sanitizeString(payload?.teamId) || undefined }
+        sanitizeString(payload?.note) || undefined
       )
     }
   )
@@ -1624,6 +1695,7 @@ export function registerIpcHandlers(
     assertTrustedSender(event)
     const streamId = randomUUID()
     const ownerId = event.sender.id
+    closeWithDocument(event, service)
 
     service.startWorkflowNotificationStream(
       streamId,
@@ -1636,17 +1708,6 @@ export function registerIpcHandlers(
         }
       }
     )
-
-    if (!streamOwnerCleanupRegistered.has(ownerId)) {
-      streamOwnerCleanupRegistered.add(ownerId)
-      event.sender.once('destroyed', () => {
-        service.stopHostStatusStreamsForOwner(ownerId)
-        service.stopHostActivityStreamsForOwner(ownerId)
-        service.stopTaskProgressStreamsForOwner(ownerId)
-        service.stopWorkflowNotificationStreamsForOwner(ownerId)
-        streamOwnerCleanupRegistered.delete(ownerId)
-      })
-    }
 
     return { streamId }
   })
@@ -1697,10 +1758,6 @@ export function registerIpcHandlers(
   )
   ipcMain.handle('team:directory', async event => {
     assertTrustedSender(event)
-    return service.getTeamsDirectory()
-  })
-  ipcMain.handle('team:initialDirectory', async event => {
-    assertTrustedSender(event)
     return service.getInitialTeamsDirectory()
   })
   ipcMain.handle('team:switch', async (event, payload: { teamId: string }) => {
@@ -1741,13 +1798,16 @@ export function registerIpcHandlers(
       const relPath = String(payload?.path || '').trim()
       if (!relPath) throw new Error('path is required')
 
+      const stays = askerStays(event, service, getMainWindow)
       const result = await service.downloadSharedFile(contextId, sfsName, relPath)
+      if (!stays()) return { saved: false, filePath: null }
       const owner = BrowserWindow.fromWebContents(event.sender) ?? undefined
       const saveResult = await dialog.showSaveDialog(owner!, {
         defaultPath: result.filename,
         title: 'Save file',
       })
-      if (saveResult.canceled || !saveResult.filePath) {
+      // The dialog outlives a session, and whoever is there by now may have accepted it.
+      if (!stays() || saveResult.canceled || !saveResult.filePath) {
         return { saved: false, filePath: null }
       }
       await fs.writeFile(saveResult.filePath, result.bytes)
@@ -1858,6 +1918,7 @@ export function registerIpcHandlers(
         : undefined
       const streamId = randomUUID()
       const ownerId = event.sender.id
+      closeWithDocument(event, service)
 
       service.startHostStatusStream(
         streamId,
@@ -1872,17 +1933,6 @@ export function registerIpcHandlers(
           }
         }
       )
-
-      if (!streamOwnerCleanupRegistered.has(ownerId)) {
-        streamOwnerCleanupRegistered.add(ownerId)
-        event.sender.once('destroyed', () => {
-          service.stopHostStatusStreamsForOwner(ownerId)
-          service.stopHostActivityStreamsForOwner(ownerId)
-          service.stopTaskProgressStreamsForOwner(ownerId)
-          service.stopWorkflowNotificationStreamsForOwner(ownerId)
-          streamOwnerCleanupRegistered.delete(ownerId)
-        })
-      }
 
       return { streamId }
     }
@@ -1910,6 +1960,7 @@ export function registerIpcHandlers(
         : undefined
       const streamId = randomUUID()
       const ownerId = event.sender.id
+      closeWithDocument(event, service)
 
       service.startHostActivityStream(
         streamId,
@@ -1953,6 +2004,7 @@ export function registerIpcHandlers(
         : undefined
       const streamId = randomUUID()
       const ownerId = event.sender.id
+      closeWithDocument(event, service)
 
       service.startTaskProgressStream(
         streamId,
@@ -1968,17 +2020,6 @@ export function registerIpcHandlers(
           }
         }
       )
-
-      if (!streamOwnerCleanupRegistered.has(ownerId)) {
-        streamOwnerCleanupRegistered.add(ownerId)
-        event.sender.once('destroyed', () => {
-          service.stopHostStatusStreamsForOwner(ownerId)
-          service.stopHostActivityStreamsForOwner(ownerId)
-          service.stopTaskProgressStreamsForOwner(ownerId)
-          service.stopWorkflowNotificationStreamsForOwner(ownerId)
-          streamOwnerCleanupRegistered.delete(ownerId)
-        })
-      }
 
       return { streamId }
     }
@@ -2684,7 +2725,11 @@ export function registerIpcHandlers(
       if (!ns || !name || !runId || !artifactName) {
         throw new Error('ns, name, runId, and artifactName are required')
       }
+      // It needs nobody to choose where it goes, so it outlives its window.
+      const stays = service.watchSession()
       const bytes = await service.downloadWorkflowRunArtifact(ns, name, runId, artifactName)
+      // Rejects, because the renderer takes any answer for a saved file.
+      if (!stays()) throw new Error('The session changed during the download')
       const filename = runScopedArtifactDownloadName(runId, artifactName)
       const saved = await writeUniqueDownload(app.getPath('downloads'), filename, bytes)
       return { saved: true, ...saved }

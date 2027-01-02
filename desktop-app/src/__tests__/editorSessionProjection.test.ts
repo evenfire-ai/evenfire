@@ -8,6 +8,7 @@ import {
   testSessionMe,
   testTeamSwitchResult,
 } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(cleanupNativeCommitTestHarness)
 
@@ -49,7 +50,9 @@ function expectProjection(state: unknown, probe: Probe, expectedService: object)
 describe('editor session projection', () => {
   it('projects the active lifetime and exact configured service from passwordLogin', async () => {
     const { service, probe, expectedService } = await harness()
-    const login = vi.fn().mockResolvedValue(testLoginResult('fixture-session', testSessionMe()))
+    const login = vi
+      .fn()
+      .mockResolvedValue(testLoginResult(testSessionToken('fixture-session'), testSessionMe()))
     probe.authClient = { passwordLogin: login }
     const state = await service.passwordLogin('user-a@example.test', 'synthetic-password')
     expect(login).toHaveBeenCalledOnce()
@@ -58,7 +61,7 @@ describe('editor session projection', () => {
 
   it('projects the saved-session restore', async () => {
     const { probe, expectedService } = await harness()
-    probe.tokenStore.getSessionToken.mockResolvedValue('fixture-saved-session')
+    probe.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('fixture-saved-session'))
     probe.authClient = { getMe: vi.fn().mockResolvedValue(testSessionMe()) }
     const state = await probe.restoreSavedSession()
     expect(probe.authClient.getMe).toHaveBeenCalledOnce()
@@ -69,7 +72,7 @@ describe('editor session projection', () => {
     'projects the %s',
     async path => {
       const { service, probe, expectedService } = await harness()
-      probe.sessionToken = 'fixture-live-session'
+      probe.sessionToken = testSessionToken('fixture-live-session')
       probe.me = testSessionMe()
       probe.interactiveLoginAttempts = 1
       const state =
@@ -86,8 +89,12 @@ describe('editor session projection', () => {
     const teamA = testSessionMe()
     const teamB = testSessionMe({ teamId: 'team-b', teamName: 'Team B' })
     probe.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-team-a', teamA)),
-      switchTeam: vi.fn().mockResolvedValue(testTeamSwitchResult('team-b', 'fixture-team-b')),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(testLoginResult(testSessionToken('fixture-team-a'), teamA)),
+      switchTeam: vi
+        .fn()
+        .mockResolvedValue(testTeamSwitchResult('team-b', testSessionToken('fixture-team-b'))),
       getMe: vi.fn().mockResolvedValue(teamB),
     }
     await service.passwordLogin('user-a@example.test', 'synthetic-password')

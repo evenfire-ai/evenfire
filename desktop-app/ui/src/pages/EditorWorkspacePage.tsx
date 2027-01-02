@@ -16,6 +16,7 @@ import type { EditorSourceRestriction } from '@lib/editor/entry'
 import { executeMarkdownCommand } from '@lib/editor/markdownCommandExecution'
 import type { commands } from '@lib/editor/markdownCommandsCatalog'
 import type { EditorEntry } from '@lib/editor/registry.types'
+import { SESSION_UNCONFIRMED_REASON } from '../../../src/sessionUnconfirmed'
 
 type InputMount = NonNullable<ReturnType<DocumentEditorEntry['reader']['attachInput']>>
 type PreviewMount = NonNullable<ReturnType<DocumentEditorEntry['reader']['attachPreview']>>
@@ -69,6 +70,8 @@ function saveMessage(
 ): string {
   if (result === 'saving') return 'Saving…'
   if (!result) return ''
+  if ('reason' in result && result.reason === SESSION_UNCONFIRMED_REASON)
+    return 'Evenfire could not confirm your session, so nothing was saved. Your draft is still available. Try saving again in a moment.'
   switch (result.kind) {
     case 'saved':
       return 'Saved.'

@@ -116,8 +116,7 @@ export function useChatNotifications({
   // `notified` bookkeeping (§4.1). Keyed by `task_id` — the stable per-task id — as
   // each materialization mints a fresh message id, so the message id can't serve as
   // a cross-materialization key. Bounded by a session's task count and explicitly
-  // cleared on a controller reset (logout / team-switch) via
-  // `resetReplyNotificationDedupe` below, so it can't accumulate across sessions.
+  // cleared when the team changes, via `resetReplyNotificationDedupe` below.
   const notifiedReplyTaskIdsRef = useRef<Set<string>>(new Set())
 
   const notificationDeliveryRef = useRef({
@@ -266,8 +265,8 @@ export function useChatNotifications({
     [isNotificationTargetVisible]
   )
 
-  // Drop the reply-dedupe set on a controller teardown (logout / team-switch /
-  // unmount) so it can't accumulate taskIds across sessions. Bounded and
+  // Drop the reply-dedupe set when the team changes, so it can't accumulate taskIds
+  // across teams. Bounded and
   // security-inert either way (UUID keys only ever dedupe their own task), but
   // reset keeps it hygienic.
   const resetReplyNotificationDedupe = useCallback(() => {

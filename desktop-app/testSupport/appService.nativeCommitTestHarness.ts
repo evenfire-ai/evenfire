@@ -2,6 +2,8 @@ import { vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import type { AppServiceOptions } from '../src/appService.js'
+import type { LogoutResult } from '../src/types.js'
 
 vi.mock('../src/chatStoreBinding.js', () => ({
   bindChatStoreForUser: vi.fn(),
@@ -33,7 +35,7 @@ export type NativeCommitTestService = {
   me: { id: string } | null
   gfsScopeIdentity: { ownerId: string; environmentKey: string; baseUrl: string } | null
   passwordLogin: (email: string, password: string) => Promise<unknown>
-  logout: () => Promise<number>
+  logout: () => Promise<LogoutResult>
   selectRuntimeConfig: (optionId: string) => Promise<unknown>
   getSessionState: () => Promise<unknown>
   getCachedUserId: () => string | null
@@ -45,6 +47,8 @@ export type NativeCommitTestHarnessOptions = {
   profileUiBaseUrl?: string
   restA?: string
   restB?: string
+  /** What the service is built with, besides its defaults. */
+  appService?: AppServiceOptions
 }
 
 const originalEnvironment = {
@@ -73,6 +77,11 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
   const openExternal = vi.fn(async (_url: string) => undefined)
   vi.doMock('electron', () => ({
     shell: { openExternal },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (token: string) => Buffer.from(`encrypted:${token}`),
+      decryptString: (encrypted: Buffer) => encrypted.toString().replace(/^encrypted:/, ''),
+    },
     app: {
       getPath: vi.fn((name: string) =>
         name === 'appData' ? path.dirname(userDataDir) : userDataDir
@@ -109,9 +118,9 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
   if (!optionA || !optionB) throw new Error('test runtime profiles were not created')
   await runtimeConfig.selectDesktopRuntimeConfigOption(optionA.id)
 
-  const service = new AppService() as unknown as NativeCommitTestService
+  const service = new AppService(options.appService) as unknown as NativeCommitTestService
   service.tokenStore = {
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     getSessionToken: vi.fn().mockResolvedValue(null),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   } as never

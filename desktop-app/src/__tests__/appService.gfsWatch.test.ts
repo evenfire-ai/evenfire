@@ -1,14 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AppServiceWatchHarness, meOf } from '../../testSupport/gfsWatch/appServiceHarness.js'
 import {
-  TEAM_1,
-  TEAM_2,
-  USER_A,
-  USER_B,
-  key,
-  signV1SessionToken,
-} from '../../testSupport/gfsWatch/sessionTokens.js'
+  AppServiceWatchHarness,
+  meOf,
+  sessionTokenFor,
+  successorOf,
+} from '../../testSupport/gfsWatch/appServiceHarness.js'
+import { TEAM_1, TEAM_2, USER_A, USER_B, key } from '../../testSupport/gfsWatch/sessionTokens.js'
 import { config } from '../config.js'
+import { bindingOf } from '../gfs/watchProtocol.js'
 import { ApiError } from '../httpClient.js'
 
 vi.mock('electron', () => ({
@@ -30,15 +29,21 @@ vi.mock('../chatStoreBinding.js', () => ({
   unbindChatStore: vi.fn(),
 }))
 
-const tokenA = (teamId: string | null = TEAM_1) =>
-  signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId })
-const tokenB = () => signV1SessionToken({ userId: USER_B, authGeneration: 1, teamId: TEAM_1 })
+const tokenA = (teamId: string | null = TEAM_1) => sessionTokenFor(USER_A, teamId)
+const tokenB = () => sessionTokenFor(USER_B, TEAM_1)
 const keysA = [key('file', 1), key('dir', 2), key('file', 3)]
 
 const meEnded = (status: number) =>
   new ApiError(`${status} session ended`, status, JSON.stringify({ error: 'invalid_session' }))
 
 let h: AppServiceWatchHarness
+
+/** The server ended the session: `/me` rejects it from here on. */
+const endSession = (status = 401) => {
+  h.meAnswer = async () => {
+    throw meEnded(status)
+  }
+}
 
 beforeEach(async () => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined)
@@ -68,7 +73,6 @@ describe('AppService GFS watch — session token producers', () => {
     const state = await h.service.getSessionState()
     await h.settle()
     expect(state.authenticated).toBe(true)
-    expect(h.client.inspect().session?.token).toBe(saved)
     expect(h.server.gets.map(g => g.token)).toEqual([saved])
     expect(h.linkKind()).toBe('Ready')
   })
@@ -89,7 +93,6 @@ describe('AppService GFS watch — session token producers', () => {
     // generation rises, the binding does not change, so nothing reopens.
     expect(seen[0]).not.toBe(token)
     expect(h.service.sessionToken).not.toBe(token)
-    expect(h.client.inspect().session?.token).toBe(h.service.sessionToken)
     expect(h.client.inspect().session?.generation).toBeGreaterThan(1)
     expect(h.server.gets.length).toBe(getsBefore)
 
@@ -98,7 +101,7 @@ describe('AppService GFS watch — session token producers', () => {
     await h.advance(1_000)
 
     expect(h.owner().ofType('sessionExpired')).toHaveLength(0)
-    expect(h.client.inspect().latch).toBeNull()
+    expect(h.client.inspect().stop).toBeNull()
     expect(h.service.authClient.getMe).toHaveBeenCalledTimes(2) // only the two switches' /me
     expect(h.server.gets.length).toBe(getsBefore + 1)
     expect(h.server.gets.at(-1)?.token).toBe(h.service.sessionToken)
@@ -106,10 +109,10 @@ describe('AppService GFS watch — session token producers', () => {
   })
 
   it('T-CB5: a failed restore publishes the hop token as the session', async () => {
-    await readyWithKeys()
+    const { token } = await readyWithKeys()
     const getsBefore = h.server.gets.length
-    h.service.authClient.switchTeam!.mockImplementationOnce(async (_t: string, teamId: string) => ({
-      token: signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId }),
+    h.service.authClient.switchTeam!.mockImplementationOnce(async (t: string, teamId: string) => ({
+      token: successorOf(t, teamId),
       team: { id: teamId, name: teamId, role: 'member' },
     }))
     h.service.authClient.switchTeam!.mockRejectedValueOnce(new Error('restore failed'))
@@ -120,17 +123,22 @@ describe('AppService GFS watch — session token producers', () => {
     await h.settle()
 
     expect(h.service.me?.teamId).toBe(TEAM_2)
-    expect(h.client.inspect().session?.token).toBe(h.service.sessionToken)
-    expect(h.client.inspect().session?.binding).toEqual({ userId: USER_A, authGeneration: 1 })
+    const hopToken = h.service.sessionToken
+    expect(hopToken).not.toBe(token)
+    expect(h.client.inspect().session?.binding).toEqual(bindingOf(hopToken))
     expect(h.server.gets.length).toBe(getsBefore)
+    h.server.eof()
+    await h.settle()
+    await h.advance(6_000)
+    expect(h.server.gets.slice(getsBefore).map(get => get.token)).toEqual([hopToken])
   })
 
   it('T-CB5: after a failed restore the hop token is already the session while the hop is still held', async () => {
     await readyWithKeys()
     const getsBefore = h.server.gets.length
     let restoreFailed = false
-    h.service.authClient.switchTeam!.mockImplementationOnce(async (_t: string, teamId: string) => ({
-      token: signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId }),
+    h.service.authClient.switchTeam!.mockImplementationOnce(async (t: string, teamId: string) => ({
+      token: successorOf(t, teamId),
       team: { id: teamId, name: teamId, role: 'member' },
     }))
     h.service.authClient.switchTeam!.mockImplementationOnce(async () => {
@@ -139,7 +147,7 @@ describe('AppService GFS watch — session token producers', () => {
     })
     // The chat store rebind after a failed restore runs before the hop is
     // released: an expiry of the opening token lands in that gap.
-    const inGap: Array<{ gets: number; hopDepth: number; latch: unknown; expired: number }> = []
+    const inGap: Array<{ gets: number; hopDepth: number; stop: unknown; expired: number }> = []
     h.service.bindCurrentChatStore.mockImplementation(async () => {
       if (!restoreFailed || inGap.length > 0) return
       h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
@@ -147,7 +155,7 @@ describe('AppService GFS watch — session token producers', () => {
       inGap.push({
         gets: h.server.gets.length,
         hopDepth: h.service.gfsTransientTeamHopDepth,
-        latch: h.client.inspect().latch,
+        stop: h.client.inspect().stop,
         expired: h.owner().ofType('sessionExpired').length,
       })
     })
@@ -157,7 +165,7 @@ describe('AppService GFS watch — session token producers', () => {
     )
     await h.settle()
 
-    expect(inGap).toEqual([{ gets: getsBefore + 1, hopDepth: 1, latch: null, expired: 0 }])
+    expect(inGap).toEqual([{ gets: getsBefore + 1, hopDepth: 1, stop: null, expired: 0 }])
     expect(h.server.gets.at(-1)?.token).toBe(h.service.sessionToken)
     expect(h.owner().ofType('sessionExpired')).toHaveLength(0)
   })
@@ -186,7 +194,7 @@ describe('AppService GFS watch — session token producers', () => {
     await readyWithKeys()
     const getsBefore = h.server.gets.length
     h.client.onStopAllStreams()
-    h.client.onSessionToken(tokenA(TEAM_2))
+    h.service.sessionToken = successorOf(h.service.sessionToken!, TEAM_2)
     await h.settle()
     expect(h.server.gets.length).toBe(getsBefore)
     expect(h.server.openStreams()).toHaveLength(1)
@@ -209,7 +217,7 @@ describe('AppService GFS watch — session token producers', () => {
     expect(h.server.current()?.keys).toEqual(new Set(keysA))
   })
 
-  it('T-CB45: a hop without restore publishes its token on release; the original token expiring reopens without purge', async () => {
+  it('T-CB45: a hop without restore leaves its token as the session; the original token expiring reopens without purge', async () => {
     const original = tokenA(null)
     await readyWithKeys(original)
     expect(h.service.me?.teamId).toBeNull()
@@ -221,7 +229,6 @@ describe('AppService GFS watch — session token producers', () => {
 
     const hopToken = h.service.sessionToken
     expect(hopToken).not.toBe(original)
-    expect(h.client.inspect().session?.token).toBe(hopToken)
     expect(h.client.inspect().session?.generation).toBeGreaterThan(generationBefore)
     expect(h.server.gets.length).toBe(getsBefore)
 
@@ -230,21 +237,21 @@ describe('AppService GFS watch — session token producers', () => {
     await h.advance(1_000)
 
     expect(h.owner().ofType('sessionExpired')).toHaveLength(0)
-    expect(h.client.inspect().latch).toBeNull()
+    expect(h.client.inspect().stop).toBeNull()
     expect(h.server.gets.at(-1)?.token).toBe(hopToken)
     expect(h.server.gets.at(-1)?.keys).toEqual(keysA)
   })
 
-  it('T-CB50: an opaque session token never breaks the login; every list counts as empty', async () => {
+  it('T-CB50: a login with a token it cannot read fails, and the watch keeps its session', async () => {
+    await readyWithKeys()
+    const { sessionToken } = h.service
+    const opened = h.server.gets.length
     const opaque = 'synthetic-opaque-session-token'
-    const state = await h.login(opaque, meOf(opaque, USER_A))
-    expect(state.authenticated).toBe(true)
-    expect(h.service.sessionToken).toBe(opaque)
-    expect(h.client.inspect().session?.binding).toBeNull()
-
-    await h.subscribe(keysA, state.me?.id ?? null)
-    expect(h.client.inspect().sent).toEqual([])
-    expect(h.server.gets.every(g => g.keys.length === 0)).toBe(true)
+    await expect(h.login(opaque, meOf(opaque, USER_A))).rejects.toThrow('signInSession=unsupported')
+    await h.settle()
+    expect(h.service.sessionToken).toBe(sessionToken)
+    expect(h.linkKind()).toBe('Ready')
+    expect(h.server.gets).toHaveLength(opened)
   })
 
   it('T-CB37/T-CB48: a list of A in flight over the login of B is dropped; the list of B (me.id) enters', async () => {
@@ -276,6 +283,7 @@ describe('AppService GFS watch — session token producers', () => {
     await h.subscribe([], USER_A, 2)
     const stateB = await h.login(tokenB())
     await h.subscribe([key('file', 30)], stateB.me?.id ?? null)
+    endSession()
 
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
@@ -301,10 +309,11 @@ describe('AppService GFS watch — team hop release', () => {
     await readyWithKeys()
     const release = h.service.enterGfsTransientTeamHop()
     const exits = vi.spyOn(h.client, 'onHopRelease')
+    endSession()
 
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
-    expect(h.client.inspect().latch).toEqual({ generation: 1, deferred: true })
+    expect(h.client.inspect().stop).toMatchObject({ deferred: true })
     expect(h.owner().ofType('sessionExpired')).toHaveLength(0)
 
     release()
@@ -333,6 +342,7 @@ describe('AppService GFS watch — team hop release', () => {
     expect(h.server.gets.length).toBe(getsBefore)
     expect(h.owner().ofType('sessionExpired')).toHaveLength(0)
 
+    endSession()
     failSwitch(new Error('switch unavailable'))
     await expect(switching).rejects.toThrow('switch unavailable')
     await h.settle()
@@ -349,43 +359,182 @@ describe('AppService GFS watch — team hop release', () => {
 })
 
 describe('AppService GFS watch — session verdict from /me', () => {
-  it.each([
-    [
-      'a session_expired frame',
-      () => h.server.frame({ type: 'stream.closing', reason: 'session_expired' }),
-    ],
-  ])('T-CB64: %s asks /me once; a 2xx keeps the session and the latch', async (_label, expire) => {
-    await readyWithKeys()
-    expire()
+  /** A V2 session is renewed before `/me` is asked, and a renewal that fails is tried again. */
+  const renewalGivesUp = () => h.advance(2_000)
+
+  it('T-CB64: a session_expired frame asks /me once; a 2xx keeps the session, tells nobody and reopens with the same keys', async () => {
+    const { token } = await readyWithKeys()
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
     expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
-    expect(h.service.sessionToken).not.toBeNull()
-    expect(h.client.inspect().latch).not.toBeNull()
-    expect(h.onSessionCleared).not.toHaveBeenCalled()
+    expect(bindingOf(h.service.sessionToken)).toEqual(bindingOf(token))
+    expect(h.onSessionEnded).not.toHaveBeenCalled()
+    expect(h.owner().ofType('sessionExpired')).toEqual([])
+    await h.advance(6_000)
+    expect(h.linkKind()).toBe('Ready')
+    expect(h.server.current()?.keys).toEqual(new Set(keysA))
   })
 
-  it('T-CB64: a 401 of the reopening GET asks /me once', async () => {
+  it('a renewed token leaves the stream open and serves its next requests', async () => {
+    const { userId } = await readyWithKeys()
+    const renewed = successorOf(h.service.sessionToken!)
+    h.service.sessionToken = renewed
+    await h.settle()
+    expect(h.server.gets).toHaveLength(1)
+    expect(h.client.inspect().sent).toEqual(keysA)
+    await h.subscribe([keysA[0]!], userId)
+    expect(h.server.puts.at(-1)?.token).toBe(renewed)
+    h.server.eof()
+    await h.settle()
+    await h.advance(6_000)
+    expect(h.server.gets.map(g => g.token).at(-1)).toBe(renewed)
+  })
+
+  it.each([404, 426, 429, 500, 503])(
+    '/me %i leaves the session, its files and its keys in place, and is asked again',
+    async status => {
+      await readyWithKeys()
+      h.meAnswer = async () => {
+        throw new ApiError(`${status}`, status, '{}')
+      }
+      h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+      await h.settle()
+      expect(h.service.sessionToken).not.toBeNull()
+      expect(h.owner().ofType('sessionExpired')).toEqual([])
+      expect(h.client.inspect().sent).toEqual(keysA)
+      // Nobody has said the session is alive, so its token is not presented again.
+      await h.advance(20_000)
+      expect(h.server.gets).toHaveLength(1)
+      expect(h.service.authClient.getMe!.mock.calls.length).toBeGreaterThan(1)
+      h.meAnswer = async token => meOf(token)
+      await h.advance(60_000)
+      expect(h.linkKind()).toBe('Ready')
+    }
+  )
+
+  it('a login that fails after /me rejected the session ends it, and every window is told once', async () => {
+    await readyWithKeys()
+    endSession()
+    let fail!: (error: Error) => void
+    h.service.authClient.passwordLogin!.mockReturnValueOnce(
+      new Promise((_resolve, reject) => (fail = reject))
+    )
+    const login = h.service.passwordLogin('user-a@example.test', 'synthetic-password')
+    await h.settle()
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    expect(h.client.inspect().stop?.timer).not.toBeNull()
+    expect(h.owner().ofType('sessionExpired')).toEqual([])
+
+    fail(new Error('wrong password'))
+    await expect(login).rejects.toThrow('wrong password')
+    await h.settle()
+    await h.advance(120_000)
+    expect(h.onSessionEnded).toHaveBeenCalledTimes(1)
+    expect(h.owner().ofType('sessionExpired')).toHaveLength(1)
+    expect(await h.subscribe([], null, 2)).toEqual({ sessionExpired: true })
+  })
+
+  it('a session that another request finds ended, while the watch waits to ask again, tells every window once', async () => {
+    await readyWithKeys()
+    h.meAnswer = async () => {
+      throw new ApiError('503', 503, '{}')
+    }
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    await renewalGivesUp()
+    expect(h.client.inspect().stop?.timer).not.toBeNull()
+
+    endSession()
+    h.service.authClient.listWorkflows!.mockRejectedValue(new ApiError('401', 401, '{}'))
+    await expect(h.service.listWorkflows()).rejects.toThrow()
+    await h.settle()
+    await h.advance(120_000)
+    expect(h.service.sessionToken).toBeNull()
+    expect(h.owner().ofType('sessionExpired')).toHaveLength(1)
+    expect(await h.subscribe([], null, 2)).toEqual({ sessionExpired: true })
+  })
+
+  it('installing the same token again is no news for a stopped watch', async () => {
+    await readyWithKeys()
+    h.meAnswer = async () => {
+      throw new ApiError('503', 503, '{}')
+    }
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    await renewalGivesUp()
+    const { sessionToken } = h.service
+    h.service.sessionToken = sessionToken
+    await h.settle()
+    expect(h.server.gets).toHaveLength(1)
+    expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
+  })
+
+  it('a login over a live session opens the watch as the user who signed in', async () => {
+    await readyWithKeys()
+    const askedAs: unknown[] = []
+    type Door = Record<string, (...args: unknown[]) => Promise<unknown>>
+    const internals = h.service as unknown as Door & { sessionCore: Door }
+    const [door, name] = [internals.sessionCore, 'send'] as const
+    const send = door[name]!.bind(door)
+    door[name] = (...args) => {
+      askedAs.push(h.service.me?.id)
+      return send(...args)
+    }
+    await h.login(tokenB())
+    expect(askedAs).toEqual([USER_B])
+  })
+
+  it('a rejection found while a login is in progress tells nobody; the login then opens its own watch', async () => {
+    await readyWithKeys()
+    endSession()
+    let finish!: (result: { token: string; me: unknown }) => void
+    h.service.authClient.passwordLogin!.mockReturnValueOnce(
+      new Promise(resolve => (finish = resolve))
+    )
+    const login = h.service.passwordLogin('user-a@example.test', 'synthetic-password')
+    await h.settle()
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    expect(h.service.sessionToken).not.toBeNull()
+    expect(h.owner().ofType('sessionExpired')).toEqual([])
+    const token = tokenA()
+    finish({ token, me: meOf(token) })
+    await login
+    await h.settle()
+    expect(h.linkKind()).toBe('Ready')
+    expect(h.server.gets.at(-1)?.token).toBe(token)
+    expect(h.owner().ofType('sessionExpired')).toEqual([])
+    expect(h.onSessionEnded).not.toHaveBeenCalled()
+  })
+
+  it('T-CB64: each 401 of a reopening GET asks /me once, and not again right after a renewal', async () => {
     await readyWithKeys()
     h.server.getPolicy = () => ({ kind: 'error', status: 401, code: 'unauthorized' })
     h.server.frame({ type: 'stream.closing', reason: 'listener_lost' })
     await h.settle()
-    await h.advance(30_000)
-    expect(h.client.inspect().latch).not.toBeNull()
+    await h.advance(6_000)
+    expect(h.server.gets.length).toBeGreaterThan(2)
     expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
+    expect(h.owner().ofType('sessionExpired')).toEqual([])
   })
 
-  it.each([401, 403, 410])('T-CB64: /me %i ends the session', async status => {
-    await readyWithKeys()
-    h.meAnswer = async () => {
-      throw meEnded(status)
+  it.each([401, 403, 410])(
+    'T-CB64: /me %i ends the session, and the window is told once',
+    async status => {
+      await readyWithKeys()
+      h.meAnswer = async () => {
+        throw meEnded(status)
+      }
+      h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+      await h.settle()
+      expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
+      expect(h.service.sessionToken).toBeNull()
+      expect(h.onSessionEnded).toHaveBeenCalledTimes(1)
+      expect(h.client.inspect().session).toBeNull()
+      expect(h.owner().ofType('sessionExpired')).toHaveLength(1)
     }
-    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
-    await h.settle()
-    expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
-    expect(h.service.sessionToken).toBeNull()
-    expect(h.onSessionCleared).toHaveBeenCalledTimes(1)
-    expect(h.client.inspect().session?.token ?? null).toBeNull()
-  })
+  )
 
   it('T-CB64: an expiry with a newer committed session asks /me nothing', async () => {
     await readyWithKeys()
@@ -418,7 +567,7 @@ describe('AppService GFS watch — session verdict from /me', () => {
       new ApiError('401 Unauthorized', 401, '{"error":"Unauthorized"}')
     )
     const atClear: Array<{ link: string; sent: readonly string[]; ownerKeys: unknown }> = []
-    h.onSessionCleared.mockImplementation(() => {
+    h.onSessionEnded.mockImplementation(() => {
       const st = h.client.inspect()
       atClear.push({ link: st.link.kind, sent: st.sent, ownerKeys: st.owners.get(1)?.keys })
     })
@@ -445,14 +594,14 @@ describe('AppService GFS watch — environment switch', () => {
       const client = h.client
       for (const m of [
         'onEnvSwitchStart',
-        'onSessionToken',
+        'onSession',
         'onStopAllStreams',
         'onEnvSwitchEnd',
       ] as const) {
         const original = client[m].bind(client) as (...a: unknown[]) => void
         vi.spyOn(client, m).mockImplementation(((...args: unknown[]) => {
           order.push(
-            `${m}(${args.map(a => (a === null ? 'null' : typeof a === 'string' ? 'token' : String(a))).join(',')})`
+            `${m}(${args.map(a => (a === null ? 'null' : typeof a === 'object' ? 'session' : String(a))).join(',')})`
           )
           original(...args)
         }) as never)
@@ -465,7 +614,7 @@ describe('AppService GFS watch — environment switch', () => {
 
       expect(order).toEqual([
         'onEnvSwitchStart()',
-        'onSessionToken(null)',
+        'onSession(null)',
         'onStopAllStreams()',
         'onEnvSwitchEnd(true)',
       ])
@@ -495,7 +644,7 @@ describe('AppService GFS watch — environment switch', () => {
     )
     await h.settle()
     expect(h.client.inspect().envSwitching).toBe(false)
-    expect(h.client.inspect().session?.token).toBe(token)
+    expect(h.server.gets.at(-1)?.token).toBe(token)
     expect(h.server.gets.length).toBe(getsBefore + 1)
     expect(h.linkKind()).toBe('Ready')
   })
@@ -506,7 +655,7 @@ describe('AppService GFS watch — environment switch', () => {
     await h.service.applyRuntimeEnvironmentChange(async () => undefined)
     await h.settle()
     expect(h.service.sessionToken).toBe(token)
-    expect(h.client.inspect().session?.token).toBe(token)
+    expect(h.server.gets.at(-1)?.token).toBe(token)
     expect(h.server.gets.length).toBe(getsBefore + 1)
     expect(h.server.current()?.keys).toEqual(new Set(keysA))
   })

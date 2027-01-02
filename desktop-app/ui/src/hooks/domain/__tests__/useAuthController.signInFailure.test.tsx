@@ -11,8 +11,10 @@ const auth = {
   getSessionGeneration: vi.fn(),
   onDesktopSetupToken: vi.fn(),
   onDesktopEnvironmentSetup: vi.fn(),
-  onExternalLogout: vi.fn(),
-  onSessionCleared: vi.fn(),
+  onSigningOut: vi.fn(),
+  isSigningOut: vi.fn(async () => false),
+  getLastSessionExit: vi.fn(),
+  onSessionRenewalChanged: vi.fn(),
   passwordLogin: vi.fn(),
   startDesktopSetup: vi.fn(),
   diagnoseLoginBackend: vi.fn(),
@@ -29,8 +31,9 @@ beforeEach(() => {
   auth.getSessionGeneration.mockResolvedValue(1)
   auth.onDesktopSetupToken.mockReturnValue(() => undefined)
   auth.onDesktopEnvironmentSetup.mockReturnValue(() => undefined)
-  auth.onExternalLogout.mockReturnValue(() => undefined)
-  auth.onSessionCleared.mockReturnValue(() => undefined)
+  auth.onSigningOut.mockReturnValue(() => undefined)
+  auth.getLastSessionExit.mockResolvedValue(null)
+  auth.onSessionRenewalChanged.mockReturnValue(() => undefined)
   auth.getLoginMethods.mockResolvedValue({
     model: { kind: 'methods', provider: null, password: true },
     generation: 0,
@@ -55,8 +58,6 @@ async function mountAuthController() {
     useAuthController({
       setStatus,
       onSessionNeedsLoad,
-      onSessionEnded: vi.fn(),
-      logoutForEnvironmentMismatch: vi.fn().mockResolvedValue(null),
     })
   )
   // The boot effect loads the session once on mount.
@@ -88,6 +89,38 @@ describe('useAuthController password login failures', () => {
     expect(errorTexts(setStatus)).toEqual([GENERIC])
     expect(auth.diagnoseLoginBackend).toHaveBeenCalledTimes(1)
   })
+
+  it.each([
+    [
+      'the environment does not accept this version',
+      '426 Upgrade Required: upgrade_required httpStatus=426',
+      /doesn't accept this version of Evenfire\. Update Evenfire/,
+    ],
+    [
+      'the server issues sessions of the old kind',
+      'The server issued a session that this app cannot use signInSession=unsupported',
+      /server is too old for this version/,
+    ],
+  ])(
+    'says that %s, and blames neither the password nor the backend',
+    async (_what, text, shown) => {
+      const { hook, setStatus } = await mountAuthController()
+      auth.passwordLogin.mockRejectedValueOnce(
+        new Error(`Error invoking remote method 'auth:passwordLogin': Error: ${text}`)
+      )
+      act(() => {
+        hook.result.current.setEmail('user@example.com')
+        hook.result.current.setPassword('secret')
+      })
+      await act(async () => {
+        await hook.result.current.handlePasswordLogin()
+      })
+
+      expect(errorTexts(setStatus)).toEqual([expect.stringMatching(shown)])
+      expect(auth.passwordLogin).toHaveBeenCalledTimes(1)
+      expect(auth.diagnoseLoginBackend).not.toHaveBeenCalled()
+    }
+  )
 
   it('does not read a session-load failure after a good password as a wrong password', async () => {
     const { hook, setStatus, onSessionNeedsLoad } = await mountAuthController()

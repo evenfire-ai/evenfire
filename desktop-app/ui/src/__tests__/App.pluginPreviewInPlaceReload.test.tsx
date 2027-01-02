@@ -101,7 +101,6 @@ function installBridge() {
     me: USER,
     sessionGeneration: 1,
   }))
-  bridge.auth.onSessionCleared = vi.fn(() => vi.fn())
   return {
     pending,
     downloadPreview,

@@ -323,6 +323,8 @@ const FAILURE_REASONS = Object.keys({
   unavailable: true,
   no_longer_available: true,
   environment_changed: true,
+  upgrade_required: true,
+  unsupported_server: true,
 } satisfies Record<BrowserSignInFailureReason, true>) as BrowserSignInFailureReason[]
 
 function expectClosedEnd(end: BrowserSignInEnd, label: string) {
@@ -371,7 +373,10 @@ describe('end-state mapping', () => {
       'POST /api/v1/oidc/desktop-sign-in/redeem unavailable',
       { outcome: 'failed', reason: 'no_longer_available' },
     ],
-    ['POST /api/v1/oidc/desktop-sign-in/redeem upgrade-required', { outcome: 'failed' }],
+    [
+      'POST /api/v1/oidc/desktop-sign-in/redeem upgrade-required',
+      { outcome: 'failed', reason: 'upgrade_required' },
+    ],
     ['POST /api/v1/oidc/desktop-sign-in/redeem rate-limited', { outcome: 'failed' }],
     ['POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable', { outcome: 'failed' }],
     // 403s that name no reason in the set: the browser-request guard's and the route's own.

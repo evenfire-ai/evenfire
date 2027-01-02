@@ -4,6 +4,7 @@ import {
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(async () => {
   vi.unstubAllGlobals()
@@ -17,7 +18,7 @@ it('enforces conditions through the trusted IPC and real Main transport', async 
     me: ReturnType<typeof testSessionMe>
     sandboxUiSessionEpoch: number
   }
-  state.sessionToken = 'fixture-token'
+  state.sessionToken = testSessionToken('fixture-token')
   state.me = testSessionMe({ teamId: 'team-a' })
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
   vi.doMock('electron', () => ({

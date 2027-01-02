@@ -26,6 +26,7 @@ import {
 } from '@lib/gfsGrantErrors'
 import { hasGfsMoveSourcePermissions } from '@lib/gfsMovePermissions'
 import type { GfsResourceKind } from '@lib/gfsResourceActions'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import { GfsGrantList } from '@/gfs/GfsGrantList'
 import type { GfsAccessRole } from '@/gfs/GfsGrantList'
 import {
@@ -60,7 +61,7 @@ type FilePreviewResourceActionsProps = {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 const INHERITED_ACCESS_ERROR_NOTICE =

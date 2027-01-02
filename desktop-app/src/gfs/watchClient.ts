@@ -2,6 +2,8 @@ import { ApiError, requestJson } from '../httpClient.js'
 import type { GfsWatchEvent } from '../types.js'
 import {
   BACKOFF_CAP_MS,
+  CHECKS_PER_WINDOW,
+  CHECK_WINDOW_MS,
   DEFERRED_RETRY_CAP_MS,
   FIRST_FAILURE_SPREAD_MS,
   GFS_WATCH_PATH,
@@ -12,13 +14,14 @@ import {
   MAX_FRAME_CHARS,
   PUT_MAX_ATTEMPTS,
   PUT_TRANSPORT_TIMEOUT_MS,
+  RECHECK_CAP_MS,
+  RECHECK_MIN_MS,
   SLOW_BACKOFF_MS,
   T_ACK_MS,
   T_OPEN_MS,
   T_PUT_MS,
   WATCHDOG_HEARTBEATS,
   bindingChanged,
-  bindingOf,
   canonList,
   errorCodeOf,
   fuse,
@@ -34,6 +37,10 @@ import { gfsWatchTransportDefaults } from './watchTransportDefaults.js'
  * process whose key set changes in place with PUTs, fed by the merged lists
  * of every renderer (owner) and delivering change, access and session events
  * back to all of them.
+ *
+ * It never sends a token it kept: each request asks for the current one when it
+ * is sent, and the app service reports every change of session with `onSession`.
+ * What it keeps is the token a request presented, to say which one was refused.
  *
  * Every transition is synchronous. Each await (the GET, every `read()`, every
  * PUT) resolves into a handler that first checks it still belongs to the
@@ -72,20 +79,41 @@ type PutTransport = (
   options: { token?: string; body: unknown; signal: AbortSignal; timeoutMs: number }
 ) => Promise<unknown>
 
+/**
+ * Whether the session is still valid after the server refused its token.
+ * `inconclusive` means nobody could tell: no network, a server error, or a login
+ * in progress. A token replaced meanwhile needs no answer of its own, because
+ * `onSession` reports it.
+ */
+export type GfsWatchSessionVerdict = 'ended' | 'alive' | 'inconclusive'
+
 export type GfsWatchClientDeps = {
   /** External REST API base URL; read on every request because an environment switch changes it. */
   baseUrl: () => string
   /** The GET. Raw on purpose: `withTimeout` would stay armed for the whole body and kill a healthy stream. */
   fetch?: typeof fetch
-  /** The PUT; the real `requestJson`, called without `retryTransientOnce`. */
+  /** The PUT; the real `requestJson`, which sends once. */
   requestJson?: PutTransport
   clock?: GfsWatchClock
   random?: () => number
   log?: GfsWatchLogger
+  /**
+   * Sends one request with the session's current token. `request` runs in the step that reads
+   * the token, which may come after a wait: only an aborted signal keeps a request that lost its
+   * use meanwhile from being sent. A rejection without a call means nothing was sent.
+   */
+  sendWithSession: <T>(
+    request: (token: string) => Promise<T>,
+    options: { signal: AbortSignal }
+  ) => Promise<T>
   /** Depth of the transient team hop, read live from the app service. */
   readHopDepth: () => number
-  /** Asks `/me` whether the session really ended; called on every `sessionExpired` emitted. */
-  onSessionExpiredVerdict: () => unknown
+  /**
+   * Both find out whether the session ended, and end it in the app when it did. `onRefused` is
+   * told which token the server refused, and may renew it to find out; `checkSession` only asks.
+   */
+  onRefused: (token: string) => Promise<GfsWatchSessionVerdict>
+  checkSession: () => Promise<GfsWatchSessionVerdict>
 }
 
 type Reader = ReadableStreamDefaultReader<Uint8Array>
@@ -93,21 +121,22 @@ type Timer = unknown
 
 type Idle = { kind: 'Idle' }
 type Backoff = { kind: 'Backoff'; timer: Timer | null }
-type Opening = {
+/** The token a request presented, and the session generation it came from. */
+type Presented = { token: string | null; generation: number }
+
+type Opening = Presented & {
   kind: 'Opening'
   g: number
   ctl: AbortController
   tOpen: Timer | null
-  tokenGeneration: number
   stream: Reader | null
 }
-type Ready = {
+type Ready = Presented & {
   kind: 'Ready'
   g: number
   ctl: AbortController
   stream: Reader
   connId: string
-  tokenGeneration: number
   heartbeatMs: number
   watchdog: Timer | null
   accepted: Set<string>
@@ -121,12 +150,11 @@ type Link = Idle | Backoff | Opening | Ready
 type CloseMode = 'backoff' | 'slow' | 'reopen' | 'halt'
 
 type PutAttempt = { id: number; ctl: AbortController }
-type Put = {
+type Put = Presented & {
   g: number
   connId: string
   seq: number
   keys: Set<string>
-  tokenGeneration: number
   phase: 'sending' | 'acked' | 'retry'
   attempt: PutAttempt | null
   tPut: Timer | null
@@ -142,7 +170,23 @@ type OwnerRec = {
   keys: string[]
 }
 
-type Session = { token: string | null; generation: number; binding: GfsWatchBinding | null }
+/** `generation` counts the tokens the session has had; a null binding is an undecodable token. */
+type Session = { generation: number; binding: GfsWatchBinding | null }
+
+/**
+ * The server refused the session's current token, so nothing is sent until the
+ * session is known to be alive or gets another token.
+ */
+type Stop = {
+  /** `unsupported`: a 426 or 409, which a live session does not explain by itself. */
+  cause: 'unauthorized' | 'unsupported'
+  /** The refused token, until the first question about it is asked. */
+  refusedToken: string | null
+  /** The question waits for the end of a transient team hop. */
+  deferred: boolean
+  rechecks: number
+  timer: Timer | null
+}
 
 /** A read-only view of the state, for tests and diagnostics. */
 export type GfsWatchInspection = {
@@ -154,8 +198,8 @@ export type GfsWatchInspection = {
   poisonedPut: ReadonlySet<string> | null
   session: Readonly<Session> | null
   envSwitching: boolean
-  latch: Readonly<{ generation: number; deferred: boolean }> | null
-  unsupportedGeneration: number | null
+  stop: Readonly<Stop> | null
+  unsupportedAttempt: number
   epoch: number
   openAttempt: number
   degraded: boolean
@@ -209,7 +253,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
   // ─── State ─────────────────────────────────────────────────────────────────
   // Per process: owners, regCounter, epoch, attemptCounter.
   // Per session (reset by resetSessionState): openAttempt, degraded, refreshAccessOnReady,
-  //   unsupportedGeneration, and latch/session themselves.
+  //   unsupportedAttempt, checks, and stop/session themselves.
   // Per link (released by closeLink or reset by the ready): put, putAttempt, deferredTimer,
   //   deferredAttempt, seq, poisonedPut.
   const owners = new Map<number, OwnerRec>()
@@ -220,9 +264,15 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
   let emptyUntilChange = false
   let poisonedPut: Set<string> | null = null
   let session: Session | null = null
+  let sessionGeneration = 0
   let envSwitching = false
-  let latch: { generation: number; deferred: boolean } | null = null
-  let unsupportedGeneration: number | null = null
+  let stop: Stop | null = null
+  /** The last session ended with the watch stopped, and no other has started. */
+  let sessionExpired = false
+  /** Reopens after a 426 or 409 without a ready since. */
+  let unsupportedAttempt = 0
+  /** When this token's recent session checks were made. */
+  let checks: number[] = []
   let epoch = 0
   let openAttempt = 0
   let degraded: { rejectedSent: Set<string> } | null = null
@@ -312,8 +362,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     if (list.length > 0) emit({ type, keys: list })
   }
 
-  const hasNewerCommittedSession = (generation: number) =>
-    !!session?.token && session.generation > generation
+  const hasNewerToken = (generation: number) => session !== null && session.generation > generation
 
   const isLive = (g: number) => (link.kind === 'Opening' || link.kind === 'Ready') && link.g === g
 
@@ -322,16 +371,15 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
   /** The only sender of a GET. */
   function ensureOpen(): void {
     if (link.kind !== 'Idle') return
-    if (!session?.token || envSwitching) return
-    if (latch && latch.generation >= session.generation) return
-    if (unsupportedGeneration !== null && unsupportedGeneration >= session.generation) return
+    if (!session || envSwitching || stop) return
     const g = ++epoch
     const opening: Opening = {
       kind: 'Opening',
       g,
       ctl: new AbortController(),
       tOpen: null,
-      tokenGeneration: session.generation,
+      token: null,
+      generation: session.generation,
       stream: null,
     }
     link = opening
@@ -340,23 +388,28 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     refreshAccessOnReady = true
     opening.tOpen = timer(T_OPEN_MS, () => onOpenFail(opening))
     const keys = [...sent]
-    const token = session.token
-    bestEffort(() => {
-      const url = new URL(watchUrl())
-      for (const k of keys) url.searchParams.append('k', k)
-      return (
-        doFetch(url, {
-          method: 'GET',
-          headers: { accept: 'application/x-ndjson', authorization: `Bearer ${token}` },
-          signal: opening.ctl.signal,
-          // A followed redirect would carry the session token to another origin.
-          redirect: 'error',
-        })
-          .then(res => onGetResponse(g, res))
-          // Also catches a throw of onGetResponse, so no answer leaves the link Opening.
-          .catch(err => onGetError(g, err))
-      )
-    })
+    bestEffort(() =>
+      deps
+        .sendWithSession(
+          token => {
+            opening.token = token
+            opening.generation = sessionGeneration
+            const url = new URL(watchUrl())
+            for (const k of keys) url.searchParams.append('k', k)
+            return doFetch(url, {
+              method: 'GET',
+              headers: { accept: 'application/x-ndjson', authorization: `Bearer ${token}` },
+              signal: opening.ctl.signal,
+              // A followed redirect would carry the session token to another origin.
+              redirect: 'error',
+            })
+          },
+          { signal: opening.ctl.signal }
+        )
+        .then(res => onGetResponse(g, res))
+        // Also catches a throw of onGetResponse, so no answer leaves the link Opening.
+        .catch(err => onGetError(g, err))
+    )
   }
 
   function onOpenFail(opening: Opening): void {
@@ -412,15 +465,15 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
       sent = []
       closeLink('bad_request', 'backoff')
     } else if (status === 401) {
-      if (hasNewerCommittedSession(opening.tokenGeneration)) closeLink('stale', 'reopen')
-      else terminal(opening.tokenGeneration)
+      refused('unauthorized', opening)
     } else if (status === 403 && code === 'desktop_user_retired') {
-      terminal(opening.tokenGeneration)
+      refused('unauthorized', opening)
     } else if (
       (status === 426 && code === 'upgrade_required') ||
       (status === 409 && code === 'session_contract_unsupported')
     ) {
-      unsupported(opening.tokenGeneration, code)
+      log.error('watch session unsupported', { code })
+      refused('unsupported', opening)
     } else if (status === 403) {
       if (degraded === null) {
         degraded = { rejectedSent: new Set() }
@@ -450,7 +503,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
         guarded('stream', undefined, () => onStreamError(g))
         return
       }
-      const stop = guarded('stream', true, () => {
+      const finished = guarded('stream', true, () => {
         if (!isLive(g)) return true
         if (chunk.done) {
           // A residue without its newline is a cut frame: it is dropped, not parsed.
@@ -479,7 +532,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
         }
         return false
       })
-      if (stop) return
+      if (finished) return
     }
   }
 
@@ -631,7 +684,8 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
       ctl: opening.ctl,
       stream: opening.stream as Reader,
       connId: f.connId,
-      tokenGeneration: opening.tokenGeneration,
+      token: opening.token,
+      generation: opening.generation,
       heartbeatMs: f.heartbeatMs,
       watchdog: null,
       accepted,
@@ -649,6 +703,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     // by GET; keeping it would stop a deferred key of this ready from retrying.
     poisonedPut = null
     openAttempt = 0
+    unsupportedAttempt = 0
     degraded = null
     armWatchdog(ready)
     emitKeys('resync', [...accepted, ...deferred])
@@ -713,8 +768,9 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
         closeLink('reauthorize', 'backoff', retryAfterMs)
         return
       case 'session_expired':
-        if (hasNewerCommittedSession(ready.tokenGeneration)) closeLink('stale', 'reopen')
-        else terminal(ready.tokenGeneration)
+        // Also how the server closes a stream at the `exp` of the token it was
+        // opened with, whether or not the session goes on.
+        refused('unauthorized', ready)
         return
       default:
         // listener_lost, max_lifetime, server_shutdown and any future reason:
@@ -766,7 +822,8 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
       connId: ready.connId,
       seq,
       keys: new Set(sent),
-      tokenGeneration: session?.generation ?? 0,
+      token: null,
+      generation: sessionGeneration,
       phase: 'sending',
       attempt: null,
       tPut: null,
@@ -783,17 +840,26 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     p.attempt = attempt
     p.phase = 'sending'
     p.tPut = timer(T_PUT_MS, () => onPutTimeout(p, attempt.id))
-    const token = session?.token ?? undefined
     bestEffort(() =>
-      putJson('PUT', watchUrl(), {
-        ...(token ? { token } : {}),
-        body: { connId: p.connId, seq: p.seq, keys: [...p.keys] },
-        signal: attempt.ctl.signal,
-        timeoutMs: PUT_TRANSPORT_TIMEOUT_MS,
-      }).then(
-        () => guarded('put', undefined, () => onPutResponse(p, attempt.id, { ok: true })),
-        error => guarded('put', undefined, () => onPutResponse(p, attempt.id, { ok: false, error }))
-      )
+      deps
+        .sendWithSession(
+          token => {
+            p.token = token
+            p.generation = sessionGeneration
+            return putJson('PUT', watchUrl(), {
+              token,
+              body: { connId: p.connId, seq: p.seq, keys: [...p.keys] },
+              signal: attempt.ctl.signal,
+              timeoutMs: PUT_TRANSPORT_TIMEOUT_MS,
+            })
+          },
+          { signal: attempt.ctl.signal }
+        )
+        .then(
+          () => guarded('put', undefined, () => onPutResponse(p, attempt.id, { ok: true })),
+          error =>
+            guarded('put', undefined, () => onPutResponse(p, attempt.id, { ok: false, error }))
+        )
     )
   }
 
@@ -868,20 +934,21 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
       putAttempt = 0
       maybeSendPut()
     } else if (status === 401) {
-      if (hasNewerCommittedSession(p.tokenGeneration)) {
+      if (hasNewerToken(p.generation)) {
         put = null
         putAttempt = 0
         maybeSendPut()
       } else {
-        terminal(p.tokenGeneration)
+        refused('unauthorized', p)
       }
     } else if (status === 403 && code === 'desktop_user_retired') {
-      terminal(p.tokenGeneration)
+      refused('unauthorized', p)
     } else if (
       (status === 426 && code === 'upgrade_required') ||
       (status === 409 && code === 'session_contract_unsupported')
     ) {
-      unsupported(p.tokenGeneration, code)
+      log.error('watch session unsupported', { code })
+      refused('unsupported', p)
     } else if (status === 403) {
       closeLink('forbidden', 'slow')
     } else {
@@ -897,33 +964,88 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     closeLink('ack_timeout', 'backoff')
   }
 
-  // ─── Session end ───────────────────────────────────────────────────────────
-
-  function terminal(generation: number): void {
-    closeLink('terminal', 'halt')
-    latch = { generation, deferred: hopDepth() > 0 }
-    if (!latch.deferred) emitSessionExpired()
-  }
-
-  function emitSessionExpired(): void {
-    emit({ type: 'sessionExpired' })
-    bestEffort(() => deps.onSessionExpiredVerdict())
-  }
+  // ─── Refused session ───────────────────────────────────────────────────────
 
   /**
-   * The server supports neither this session nor this client: no retry until
-   * another token. An answer for a token older than the session reopens with
-   * the current one instead, as a 401 does: halting on it would leave the
-   * link Idle with no event left to open it.
+   * The server refused the token that `request` presented. If the session has another
+   * one by now, the link reopens with it. Otherwise the watch stops and asks
+   * first: a live session gets the same answer when its token is about to be
+   * renewed, and telling the renderers then would drop files the user still has.
    */
-  function unsupported(generation: number, code: string | null): void {
-    if (hasNewerCommittedSession(generation)) {
+  function refused(cause: Stop['cause'], request: Presented): void {
+    if (hasNewerToken(request.generation)) {
       closeLink('stale', 'reopen')
       return
     }
-    log.error('watch session unsupported', { code })
-    closeLink('unsupported', 'halt')
-    unsupportedGeneration = generation
+    closeLink('refused', 'halt')
+    // A 426 or a 409 refuses the app's version, not the token.
+    const refusedToken = cause === 'unauthorized' ? request.token : null
+    stop = { cause, refusedToken, deferred: false, rechecks: 0, timer: null }
+    checkSession(stop)
+  }
+
+  /** The only sender of a session check. */
+  function checkSession(s: Stop): void {
+    // The session is on loan to another team; its own token comes back at the end.
+    if (hopDepth() > 0) {
+      s.deferred = true
+      return
+    }
+    const now = clock.now()
+    checks = checks.filter(t => t <= now && now - t < CHECK_WINDOW_MS)
+    // A server that accepts the open and then refuses the token would otherwise
+    // cost one check per reopen: a ready restarts every other backoff.
+    if (checks.length >= CHECKS_PER_WINDOW) {
+      recheckAfter(s, checks[0]! + CHECK_WINDOW_MS - now)
+      return
+    }
+    checks.push(now)
+    const { refusedToken } = s
+    s.refusedToken = null
+    bestEffort(async () => {
+      let verdict: GfsWatchSessionVerdict = 'inconclusive'
+      try {
+        verdict = await (refusedToken === null ? deps.checkSession() : deps.onRefused(refusedToken))
+      } catch (err) {
+        log.warn('watch session check failed', errorSummary(err))
+      }
+      guarded('verdict', undefined, () => onVerdict(s, verdict))
+    })
+  }
+
+  function recheckAfter(s: Stop, ms: number): void {
+    s.timer = timer(ms, () => {
+      s.timer = null
+      if (stop === s) checkSession(s)
+    })
+  }
+
+  const recheckDelay = (attempt: number) =>
+    Math.min(RECHECK_CAP_MS, jitter(RECHECK_MIN_MS * 2 ** (attempt - 1)))
+
+  /** An answer for a stop that a new token or another session already lifted is dropped. */
+  function onVerdict(s: Stop, verdict: GfsWatchSessionVerdict): void {
+    if (stop !== s) return
+    // `ended` normally finds the stop lifted: the app ends the session before it answers.
+    if (verdict !== 'alive') {
+      s.rechecks += 1
+      recheckAfter(s, recheckDelay(s.rechecks))
+      return
+    }
+    stop = null
+    if (s.cause === 'unsupported') {
+      // The session was alive before the refusal too, so this answer alone must
+      // not restart the backoff: the watch would reopen and stop again without pause.
+      unsupportedAttempt += 1
+      armBackoff(recheckDelay(unsupportedAttempt))
+    } else {
+      closeLink('session_alive', 'backoff')
+    }
+  }
+
+  function clearStop(): void {
+    clear(stop?.timer)
+    stop = null
   }
 
   // ─── Owners and the sent set ───────────────────────────────────────────────
@@ -945,7 +1067,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     refreshAccessOnReady = false
     deferredAttempt = 0
     putAttempt = 0
-    unsupportedGeneration = null
+    unsupportedAttempt = 0
   }
 
   function recompute(): void {
@@ -961,37 +1083,50 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     else if (link.kind === 'Ready') maybeSendPut()
   }
 
-  function onSessionTokenInner(token: string | null): void {
-    const binding = bindingOf(token)
+  function onSessionInner(next: { binding: GfsWatchBinding | null } | null): void {
     const old = session
-    const generation =
-      token !== (old?.token ?? null) ? (old?.generation ?? 0) + 1 : (old?.generation ?? 0)
-    session = { token, generation, binding }
-    if (latch && generation > latch.generation) latch = null
-    if (unsupportedGeneration !== null && generation > unsupportedGeneration)
-      unsupportedGeneration = null
-    if (token === null) {
+    sessionGeneration += 1
+    session = next && { generation: sessionGeneration, binding: next.binding }
+    const wasStopped = stop !== null
+    clearStop()
+    checks = []
+    if (!session) {
       clearOwnerLists()
       resetSessionState()
-      closeLink('logout', 'reopen')
+      closeLink('logout', 'halt')
+      // Here and not on the verdict: whatever ended the session, a renewed token can no longer
+      // lift the stop, and the windows still show files read under the refused one.
+      if (wasStopped) {
+        sessionExpired = true
+        emit({ type: 'sessionExpired' })
+      }
+      return
     }
+    sessionExpired = false
+    const { binding } = session
     // A null binding is different from everything, so an undecodable token
     // also drops every list: none of them can be attributed to its user.
     if (!old?.binding || !binding || old.binding.userId !== binding.userId) {
       clearOwnerLists()
       resetSessionState()
     }
-    if (link.kind !== 'Idle' && bindingChanged(old?.binding, binding))
-      closeLink('binding', 'reopen')
+    if (bindingChanged(old?.binding, binding)) {
+      unsupportedAttempt = 0
+      if (link.kind !== 'Idle') closeLink('binding', 'reopen')
+    }
     ensureOpen()
   }
 
   // ─── Public API ────────────────────────────────────────────────────────────
 
   const client = {
-    /** The committed session token changed (login, refresh, team switch, hop restore, logout). Never throws. */
-    onSessionToken(token: string | null): void {
-      guarded('sessionToken', undefined, () => onSessionTokenInner(token))
+    /**
+     * The app replaced the session token, or ended the session with null. Every
+     * replacement counts, a renewal included: with the same binding it only
+     * lifts a stop. Never throws.
+     */
+    onSession(next: { binding: GfsWatchBinding | null } | null): void {
+      guarded('session', undefined, () => onSessionInner(next))
     },
 
     /**
@@ -1001,18 +1136,11 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     onHopEnter(): void {},
 
     /** Called inside the idempotent release of a hop, once per hop. */
-    onHopRelease(currentAppToken: string | null): void {
+    onHopRelease(): void {
       guarded('hopRelease', undefined, () => {
-        if (hopDepth() === 0) {
-          // A hop without restore commits its token without publishing it; this
-          // publishes it, so an expiry of the original token finds a newer session.
-          if (currentAppToken !== (session?.token ?? null)) onSessionTokenInner(currentAppToken)
-          if (latch?.deferred && !hasNewerCommittedSession(latch.generation)) {
-            latch.deferred = false
-            emitSessionExpired()
-          }
-        }
-        ensureOpen()
+        if (!stop?.deferred || hopDepth() > 0) return
+        stop.deferred = false
+        checkSession(stop)
       })
     },
 
@@ -1030,22 +1158,20 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
         if (changed) {
           // A token of the previous environment must never open a stream on
           // the new one, even if no logout was published before this.
-          onSessionTokenInner(null)
-          clearOwnerLists()
-          resetSessionState()
+          onSessionInner(null)
         }
         ensureOpen()
       })
     },
 
     /**
-     * `stopAllStreams`. Its producers always publish the token in the same
+     * `stopAllStreams`. Its producers always change the session in the same
      * tick first, and that already decided whether the binding changed; with a
      * session there is nothing left to do.
      */
     onStopAllStreams(): void {
       guarded('stopAllStreams', undefined, () => {
-        if (session?.token) return
+        if (session) return
         if (link.kind !== 'Idle') closeLink('stop', 'reopen')
       })
     },
@@ -1079,7 +1205,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
           session?.binding != null && normUid(payload?.userId) === session.binding.userId
         rec.keys = forCurrentUser ? withinSetCeilings(canonList(payload?.keys)) : []
         recompute()
-        return { sessionExpired: latch !== null && !latch.deferred }
+        return { sessionExpired }
       })
     },
 
@@ -1131,6 +1257,7 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
     dispose(): void {
       guarded('dispose', undefined, () => {
         closeLink('dispose', 'halt')
+        clearStop()
         disposed = true
       })
     },
@@ -1145,8 +1272,8 @@ export function createGfsWatchClient(deps: GfsWatchClientDeps) {
         poisonedPut,
         session,
         envSwitching,
-        latch,
-        unsupportedGeneration,
+        stop,
+        unsupportedAttempt,
         epoch,
         openAttempt,
         degraded: degraded !== null,

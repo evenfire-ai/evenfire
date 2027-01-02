@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 
 vi.mock('../chatStoreBinding.js', () => ({
@@ -28,7 +29,7 @@ describe('AppService team directory loading', () => {
       }
       getInitialTeamsDirectory: () => Promise<unknown>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
     service.authClient = {
       getInitialTeamDirectory: vi.fn().mockResolvedValue(payload),
       switchTeam: vi.fn(),
@@ -36,7 +37,9 @@ describe('AppService team directory loading', () => {
 
     await expect(service.getInitialTeamsDirectory()).resolves.toEqual(payload)
 
-    expect(service.authClient.getInitialTeamDirectory).toHaveBeenCalledWith('session-token')
+    expect(service.authClient.getInitialTeamDirectory).toHaveBeenCalledWith(
+      testSessionToken('session-token', { userId: 'user-1' })
+    )
     expect(service.authClient.switchTeam).not.toHaveBeenCalled()
   })
 
@@ -50,7 +53,7 @@ describe('AppService team directory loading', () => {
       }
       listWorkflows: () => Promise<unknown>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
     service.workflowTeamByKey.set('sandbox-recipes/stale', 'team-old')
     service.authClient = {
       listTeams: vi.fn().mockResolvedValue({ currentTeamId: null, items: [] }),
@@ -60,7 +63,9 @@ describe('AppService team directory loading', () => {
     await expect(service.listWorkflows()).resolves.toEqual({ items: [], count: 0 })
 
     expect(service.workflowTeamByKey.size).toBe(0)
-    expect(service.authClient.listWorkflows).toHaveBeenCalledWith('session-token')
+    expect(service.authClient.listWorkflows).toHaveBeenCalledWith(
+      testSessionToken('session-token', { userId: 'user-1' })
+    )
   })
 
   it('clears workflow team mappings when team-scoped workflow listing falls back on failure', async () => {
@@ -73,7 +78,7 @@ describe('AppService team directory loading', () => {
       }
       listWorkflows: () => Promise<unknown>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
     service.workflowTeamByKey.set('sandbox-recipes/stale', 'team-old')
     service.authClient = {
       listTeams: vi.fn().mockRejectedValue(new Error('team directory unavailable')),
@@ -83,7 +88,9 @@ describe('AppService team directory loading', () => {
     await expect(service.listWorkflows()).resolves.toEqual({ items: [], count: 0 })
 
     expect(service.workflowTeamByKey.size).toBe(0)
-    expect(service.authClient.listWorkflows).toHaveBeenCalledWith('session-token')
+    expect(service.authClient.listWorkflows).toHaveBeenCalledWith(
+      testSessionToken('session-token', { userId: 'user-1' })
+    )
   })
 
   it('refreshes the access catalog instead of returning the main-process cache', async () => {
@@ -99,7 +106,7 @@ describe('AppService team directory loading', () => {
       }
       getAccessCatalog: () => Promise<{ agentNames: string[] }>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
     service.me = { id: 'user-1', teamId: 'team-1' }
     service.accessCatalog = { userId: 'user-1', teamId: 'team-1', agentNames: ['stale-agent'] }
     service.authClient = {
@@ -148,7 +155,7 @@ describe('AppService team directory loading', () => {
         teamAgentNames: string[]
       }>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
     service.me = { id: 'user-1', teamId: null }
     service.authClient = {
       getMyContexts: vi.fn().mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-user'] }),
@@ -173,38 +180,6 @@ describe('AppService team directory loading', () => {
     expect(service.authClient.getTeamAgents).not.toHaveBeenCalled()
   })
 
-  it('loads refreshed team directory data from the readonly endpoint', async () => {
-    const payload = {
-      currentTeamId: 'team-1',
-      items: [
-        {
-          team: { id: 'team-1', name: 'Alpha', role: 'member' as const },
-          members: [],
-          contextIds: ['ctx-a'],
-          agentNames: ['agent-a'],
-        },
-      ],
-    }
-    const service = new AppService() as unknown as {
-      sessionToken: string | null
-      authClient: {
-        getInitialTeamDirectory: ReturnType<typeof vi.fn>
-        switchTeam: ReturnType<typeof vi.fn>
-      }
-      getTeamsDirectory: () => Promise<unknown>
-    }
-    service.sessionToken = 'session-token'
-    service.authClient = {
-      getInitialTeamDirectory: vi.fn().mockResolvedValue(payload),
-      switchTeam: vi.fn(),
-    } as never
-
-    await expect(service.getTeamsDirectory()).resolves.toEqual(payload)
-
-    expect(service.authClient.getInitialTeamDirectory).toHaveBeenCalledWith('session-token')
-    expect(service.authClient.switchTeam).not.toHaveBeenCalled()
-  })
-
   it('uses active agent names returned by the access catalog without enrichment filtering', async () => {
     const service = new AppService() as unknown as {
       sessionToken: string | null
@@ -221,7 +196,7 @@ describe('AppService team directory loading', () => {
         agentContextByName: Record<string, string | null>
       }>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
     service.me = { id: 'user-1', teamId: 'team-1' }
     service.authClient = {
       getMyContexts: vi.fn().mockResolvedValue({ userId: 'user-1', contextIds: [] }),
@@ -258,7 +233,7 @@ describe('AppService team directory loading', () => {
         teamAgentNames: string[]
       }>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
     service.me = { id: 'user-1', teamId: 'team-1' }
     service.authClient = {
       getMyContexts: vi.fn().mockResolvedValue({ userId: 'user-1', contextIds: [] }),

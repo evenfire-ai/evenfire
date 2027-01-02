@@ -6,6 +6,7 @@ import {
   type GfsTransport,
 } from '../../../../src/gfs/uriHandler.js'
 import { ApiError, requestJson } from '../../../../src/httpClient.js'
+import { testSessionToken } from '../../../../testSupport/sessionTokens'
 
 /**
  * Route-shaped held-bit inputs pass through the real Desktop GfsClient and
@@ -26,10 +27,10 @@ export function appServiceAffordanceProducer(
     },
     fetchBytes: async () => new ArrayBuffer(0),
   }
-  const service = Object.create(AppService.prototype) as AppService
+  const service = new AppService()
   Object.assign(service, {
     gfsClient: new GfsClient(transport),
-    sessionToken: 'fixture-session-token',
+    sessionToken: testSessionToken('fixture-session-token'),
   })
   return (resourceId: string, drive = 'main') => service.gfsAffordances(resourceId, drive)
 }

@@ -28,6 +28,7 @@ import {
 import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../src/sandboxUiDeepLinks'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../src/types'
+import { sessionUuid, testSessionToken } from '../../../testSupport/sessionTokens'
 import { installAppControllerClerum } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import {
   type Model,
@@ -367,7 +368,7 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
       getSessionState: () => Promise<unknown>
     }
     service.sessionGeneration = options.authenticated === false ? 0 : 1
-    service.sessionToken = options.authenticated === false ? null : 'session-a'
+    service.sessionToken = options.authenticated === false ? null : testSessionToken('session-a')
     service.me = options.authenticated === false ? null : userA
 
     const appQueue = new SandboxUiDeepLinkQueue()
@@ -1795,7 +1796,7 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
 
     const userB: typeof userA = {
       ...userA,
-      id: 'user-b',
+      id: sessionUuid('user-b'),
       email: 'user-b@example.test',
       name: 'User B',
       teamId: 'team-b',
@@ -1825,7 +1826,10 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
         sessionGeneration: number
       }>
     }
-    const passwordLogin = vi.fn().mockResolvedValue({ token: 'test-token-session-b', me: userB })
+    const passwordLogin = vi.fn().mockResolvedValue({
+      token: testSessionToken('test-token-session-b', { userId: 'user-b' }),
+      me: userB,
+    })
     service.authClient.passwordLogin = passwordLogin
     let replacementSession: Awaited<ReturnType<typeof service.passwordLogin>> | null = null
     await act(async () => {
@@ -1834,7 +1838,7 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
     expect(passwordLogin).toHaveBeenCalledWith('user-b@example.test', 'test-password')
     expect(replacementSession).toMatchObject({
       authenticated: true,
-      me: { id: 'user-b', email: 'user-b@example.test' },
+      me: { id: sessionUuid('user-b'), email: 'user-b@example.test' },
     })
     await fixture.main.settle()
     await act(async () => {
@@ -1843,7 +1847,7 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
     await waitFor(() => expect(fixture.getController().isAuthenticated).toBe(true))
     await waitFor(() =>
       expect(fixture.getController().authenticatedPrincipalIdentity).toBe(
-        'user-b:user-b@example.test'
+        `${sessionUuid('user-b')}:user-b@example.test`
       )
     )
     await waitFor(() => expect(fixture.gfsQueue.list()).toEqual([]))
@@ -1851,7 +1855,10 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
       expect(screen.queryByTestId('sandbox-ui-session-revalidation-pending')).toBeNull()
     )
     transition(model, { kind: 'invalidate', floor: oldLink.id + 1 })
-    transition(model, { kind: 'releaseBarrier', principal: 'user-b:user-b@example.test' })
+    transition(model, {
+      kind: 'releaseBarrier',
+      principal: `${sessionUuid('user-b')}:user-b@example.test`,
+    })
     await act(async () => {
       staleOpen()
       await Promise.resolve()
@@ -1878,7 +1885,9 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Open' }))
     await fixture.resourceReadStarted
-    expect(fixture.resourceReadIdentities.at(-1)).toBe('user-b:user-b@example.test')
+    expect(fixture.resourceReadIdentities.at(-1)).toBe(
+      `${sessionUuid('user-b')}:user-b@example.test`
+    )
     transition(model, { kind: 'confirm', id: replacementLink.id })
     fixture.releaseResource()
     await waitFor(() => expect(destination(fixture.getController())).toBe(uri))
@@ -1898,7 +1907,7 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
     await waitFor(() => expect(fixture.getController().booting).toBe(false))
 
     const service = fixture.main.service as unknown as {
-      logout: () => Promise<number>
+      logout: () => Promise<unknown>
       updateDesktopGfsUploadState: () => Promise<void>
     }
     // Keep this renderer test away from the unrelated persisted upload-state

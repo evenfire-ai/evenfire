@@ -82,6 +82,11 @@ export class McpOauthCompletionQueue {
     }
   }
 
+  /** Whoever began them is no longer signed in. */
+  clear(): void {
+    this.pending.length = 0
+  }
+
   pendingCount(): number {
     return this.pending.length
   }

@@ -42,6 +42,16 @@ describe('classifySignInFailure on real AuthClient rejections', () => {
     })
   })
 
+  it('reads a 426 as a version that the environment does not accept', async () => {
+    respondWith(426, JSON.stringify({ error: 'upgrade_required' }))
+    expect(classifySignInFailure(await rendererMessage())).toEqual({ kind: 'upgrade_required' })
+  })
+
+  it('does not take the word of a server for a session that main refused', async () => {
+    respondWith(400, 'signInSession=unsupported')
+    expect(classifySignInFailure(await rendererMessage())).toEqual({ kind: 'other' })
+  })
+
   it('reads a 503 as unavailable', async () => {
     respondWith(503, JSON.stringify({ error: 'service_unavailable' }))
     expect(classifySignInFailure(await rendererMessage())).toEqual({ kind: 'unavailable' })
@@ -66,7 +76,6 @@ describe('classifySignInFailure on real AuthClient rejections', () => {
     [400, 'bad request'],
     [404, 'not found'],
     [410, 'invitation_expired'],
-    [426, 'upgrade required'],
   ])('leaves a %i answer unclassified', async (status, body) => {
     respondWith(status, body)
     expect(classifySignInFailure(await rendererMessage())).toEqual({ kind: 'other' })

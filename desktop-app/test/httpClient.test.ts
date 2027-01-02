@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, requestJson } from '../src/httpClient.js'
+import { ApiError, requestJson, retryTransientOnce } from '../src/httpClient.js'
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -81,41 +81,37 @@ describe('requestJson — transient retry', () => {
     vi.unstubAllGlobals()
   })
 
-  it('retries one transient network failure when explicitly enabled', async () => {
+  it('retries one transient network failure', async () => {
     const fetchSpy = vi.mocked(global.fetch)
     fetchSpy.mockRejectedValueOnce(transientFetchError('socket hang up'))
     fetchSpy.mockResolvedValueOnce(okResponse({ ok: true }))
 
-    const result = await requestJson<{ ok: boolean }>('GET', 'http://localhost/test', {
-      retryTransientOnce: true,
-    })
+    const result = await retryTransientOnce(() =>
+      requestJson<{ ok: boolean }>('GET', 'http://localhost/test')
+    )
 
     expect(fetchSpy).toHaveBeenCalledTimes(2)
     expect(result).toEqual({ ok: true })
   })
 
-  it('retries one transient ECONNREFUSED when explicitly enabled', async () => {
+  it('retries one transient ECONNREFUSED', async () => {
     const fetchSpy = vi.mocked(global.fetch)
     fetchSpy.mockRejectedValueOnce(transientFetchError('connect refused', 'ECONNREFUSED'))
     fetchSpy.mockResolvedValueOnce(okResponse({ ok: true }))
 
-    const result = await requestJson<{ ok: boolean }>('GET', 'http://localhost/test', {
-      retryTransientOnce: true,
-    })
+    const result = await retryTransientOnce(() =>
+      requestJson<{ ok: boolean }>('GET', 'http://localhost/test')
+    )
 
     expect(fetchSpy).toHaveBeenCalledTimes(2)
     expect(result).toEqual({ ok: true })
   })
 
-  it('does not retry transient failures when retryTransientOnce is disabled', async () => {
+  it('sends a request once when the caller does not ask for a retry', async () => {
     const fetchSpy = vi.mocked(global.fetch)
     fetchSpy.mockRejectedValueOnce(transientFetchError())
 
-    await expect(
-      requestJson('GET', 'http://localhost/test', {
-        retryTransientOnce: false,
-      })
-    ).rejects.toThrow(/fetch failed/i)
+    await expect(requestJson('GET', 'http://localhost/test')).rejects.toThrow(/fetch failed/i)
 
     expect(fetchSpy).toHaveBeenCalledTimes(1)
   })
@@ -125,9 +121,7 @@ describe('requestJson — transient retry', () => {
     fetchSpy.mockResolvedValueOnce(errorResponse(503, '{"error":"busy"}'))
 
     await expect(
-      requestJson('GET', 'http://localhost/test', {
-        retryTransientOnce: true,
-      })
+      retryTransientOnce(() => requestJson('GET', 'http://localhost/test'))
     ).rejects.toBeInstanceOf(ApiError)
 
     expect(fetchSpy).toHaveBeenCalledTimes(1)

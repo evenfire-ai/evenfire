@@ -5,6 +5,7 @@ import type {
   ApprovalDecisionTarget,
 } from '@hooks/domain/approvalDecision'
 import { trackerStateToTaskProgress } from '@hooks/domain/trackerToProgress'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { ApprovalInputPreview } from '@/uiTypes'
 import type { ShellCardDescriptor } from '../../../../src/types'
 import type { AccessCatalog } from '../../../../src/types'
@@ -176,7 +177,7 @@ export function InFlightAssistantPlaceholder({
                     .catch(err => {
                       console.error('[connect] connectMcpServer failed', {
                         mcpServerName: si.mcpServerName,
-                        error: err instanceof Error ? err.message : String(err),
+                        error: userErrorMessage(err),
                       })
                     })
                 }

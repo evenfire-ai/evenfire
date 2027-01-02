@@ -1,3 +1,4 @@
+import { userErrorMessage } from '@lib/userErrorMessage'
 import {
   canonicalizeDesktopRestEndpoint,
   desktopRestEndpointOrigin,
@@ -50,7 +51,7 @@ type DesktopEnvironmentSetupHandlerOptions = {
   requestEnvironmentSwitchConfirmation: (
     details: DesktopEnvironmentSwitchConfirmation
   ) => Promise<boolean>
-  logoutForEnvironmentMismatch: () => Promise<number | null>
+  logoutForEnvironmentMismatch: (nextEnvironment: DesktopRuntimeConfig) => Promise<void>
   setPendingDesktopEnvironmentSetup: (config: DesktopRuntimeConfig | null) => void
   setStatus: SetStatusFn
 }
@@ -250,7 +251,7 @@ export function createDesktopEnvironmentSetupHandler({
       return
     }
 
-    let restMatch = resolveDesktopEnvironmentRestMatch(
+    const restMatch = resolveDesktopEnvironmentRestMatch(
       configState,
       linkedConfig.externalRestApiBaseUrl
     )
@@ -263,7 +264,7 @@ export function createDesktopEnvironmentSetupHandler({
       return
     }
     authState = getAuthState()
-    let activeRestEndpointMatches = restMatch.kind === 'active'
+    const activeRestEndpointMatches = restMatch.kind === 'active'
     if (restMatch.kind === 'path-conflict') {
       setPendingDesktopEnvironmentSetup(null)
       rejectSameOriginPathConflict(setStatus)
@@ -296,96 +297,9 @@ export function createDesktopEnvironmentSetupHandler({
       }
 
       setPendingDesktopEnvironmentSetup(null)
-      let logoutGeneration: number | null
-      try {
-        logoutGeneration = await logoutForEnvironmentMismatch()
-      } catch (error) {
-        setStatus(
-          `Could not sign out before switching desktop environments: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
-        return
-      }
-      if (logoutGeneration === null) {
-        authState = getAuthState()
-        if (authState.isAuthenticated && !isAuthenticationOperationInProgress(authState)) {
-          try {
-            await onSessionNeedsLoad({ preserveNav: true })
-          } catch (error) {
-            setStatus(
-              `Could not reload the current desktop session: ${error instanceof Error ? error.message : String(error)}`,
-              'error'
-            )
-            return
-          }
-        }
-        return
-      }
-      sessionGeneration = logoutGeneration
-      if (!(await ownsSessionGeneration(sessionGeneration))) return
-
-      authState = getAuthState()
-      if (isAuthenticationOperationInProgress(authState)) {
-        reportAuthenticationStateChanged(authState, setStatus, setPendingDesktopEnvironmentSetup)
-        return
-      }
-      if (authState.isAuthenticated) {
-        try {
-          await onSessionNeedsLoad({ preserveNav: true })
-        } catch {
-          if (!(await ownsSessionGeneration(sessionGeneration))) return
-          setStatus(
-            'Could not verify your sign-in state before switching desktop environments.',
-            'error'
-          )
-          return
-        }
-        if (!(await ownsSessionGeneration(sessionGeneration))) return
-        authState = getAuthState()
-        if (authState.isAuthenticated) {
-          reportAuthenticationStateChanged(authState, setStatus, setPendingDesktopEnvironmentSetup)
-          return
-        }
-      }
-      try {
-        configState = await refreshRuntimeConfigState()
-      } catch {
-        setPendingDesktopEnvironmentSetup(null)
-        setStatus('Could not verify the desktop environment. Try opening it again.', 'error')
-        return
-      }
-      if (!(await ownsSessionGeneration(sessionGeneration))) return
-      authState = getAuthState()
-      if (isAuthenticationOperationInProgress(authState) || authState.isAuthenticated) {
-        reportAuthenticationStateChanged(authState, setStatus, setPendingDesktopEnvironmentSetup)
-        return
-      }
-      restMatch = resolveDesktopEnvironmentRestMatch(
-        configState,
-        linkedConfig.externalRestApiBaseUrl
-      )
-      if (restMatch.kind === 'localhost') {
-        setPendingDesktopEnvironmentSetup(null)
-        setStatus(
-          'Desktop setup link rejected: the Localhost environment cannot be opened from a link.',
-          'error'
-        )
-        return
-      }
-      activeRestEndpointMatches = restMatch.kind === 'active'
-      if (restMatch.kind === 'path-conflict') {
-        setPendingDesktopEnvironmentSetup(null)
-        rejectSameOriginPathConflict(setStatus)
-        return
-      }
-      if (restMatch.kind === 'ambiguous') {
-        setPendingDesktopEnvironmentSetup(null)
-        setStatus(
-          'Desktop setup link rejected because multiple saved environments use this REST API.',
-          'error'
-        )
-        return
-      }
+      // It takes this window with it, and the next one receives the link again with nobody signed in.
+      await logoutForEnvironmentMismatch(linkedConfig)
+      return
     }
 
     if (authState.isAuthenticated) {
@@ -416,7 +330,7 @@ export function createDesktopEnvironmentSetupHandler({
         await onSessionNeedsLoad({ preserveNav: true })
       } catch (error) {
         setStatus(
-          `Could not load the selected desktop environment: ${error instanceof Error ? error.message : String(error)}`,
+          `Could not load the selected desktop environment: ${userErrorMessage(error)}`,
           'error'
         )
       }

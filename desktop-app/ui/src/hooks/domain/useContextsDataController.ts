@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { AccessCatalog } from '../../../../src/types'
 import { getSharedFilesDirectoryKey } from '../../lib/sharedFiles'
 import { desktopQueryKeys } from './queryKeys'
@@ -28,7 +29,7 @@ type SharedFilesQueryResult<TData> = {
 }
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function addUnique(values: string[], value: string): string[] {
@@ -208,13 +209,6 @@ export function useContextsDataController() {
     [queryClient]
   )
 
-  const reset = useCallback(() => {
-    setTrackedSharedFileContextIds([])
-    setTrackedSharedFileDirectories([])
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.accessCatalog })
-    queryClient.removeQueries({ queryKey: ['desktop-app', 'shared-files'] })
-  }, [queryClient])
-
   const sharedFilesByContext = useMemo(() => {
     const next: Record<string, SharedFilesListState> = {}
     trackedSharedFileContextIds.forEach((contextId, index) => {
@@ -252,7 +246,6 @@ export function useContextsDataController() {
       refreshSharedFiles,
       loadSharedFilesDirectory,
       refreshWithCatalog,
-      reset,
     }),
     [
       catalogQuery.data,
@@ -263,7 +256,6 @@ export function useContextsDataController() {
       refresh,
       refreshSharedFiles,
       refreshWithCatalog,
-      reset,
       sharedFileDirectoriesByContext,
       sharedFilesByContext,
     ]

@@ -332,6 +332,7 @@ describe('useAppController team context', () => {
     await act(async () => {
       await app.result.current.handleLogout()
     })
+    await act(async () => app.result.current.loadSession())
     await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
     const now = app.result.current
     expect(

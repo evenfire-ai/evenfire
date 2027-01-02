@@ -1,6 +1,6 @@
 import type { HostMessageResponse, SessionTokensLite } from '../../../src/types'
 import type { AppErrorKind } from '../uiTypes'
-import { stripIpcWrapper } from './gfsGrantErrors'
+import { isSessionUnconfirmed, stripIpcWrapper } from './gfsGrantErrors'
 
 export function toPrettyJson(value: unknown): string {
   return JSON.stringify(value, null, 2)
@@ -140,6 +140,8 @@ export function classifyErrorKind(message: string): AppErrorKind {
   if (value.includes('host_waking') || value.includes('host_draining')) return 'waking'
   if (value.includes('timeout') || value.includes('gateway') || value.includes('network'))
     return 'network'
+  // Like a lost connection, it passes by itself and the same send can go again.
+  if (isSessionUnconfirmed(message)) return 'network'
   if (
     value.includes('401') ||
     value.includes('403') ||

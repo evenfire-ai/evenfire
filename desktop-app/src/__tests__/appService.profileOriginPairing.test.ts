@@ -3,6 +3,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -42,7 +43,7 @@ async function useRealAppServiceLocation(service: LinkService): Promise<void> {
 }
 
 function authenticate(service: LinkService, suffix: string): void {
-  service.sessionToken = `synthetic-session-${suffix}`
+  service.sessionToken = testSessionToken(`synthetic-session-${suffix}`, { userId: 'user-1' })
   service.me = { id: 'user-1', email: 'user@example.test' }
 }
 

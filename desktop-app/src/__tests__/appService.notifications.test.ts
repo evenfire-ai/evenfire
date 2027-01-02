@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import type { WorkflowNotificationStreamEvent } from '../types.js'
 
@@ -26,7 +27,7 @@ async function flushAsyncWork(iterations = 6): Promise<void> {
 describe('AppService.startWorkflowNotificationStream', () => {
   it('forwards validated notification stream events to the renderer', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
     service.authClient = {
       openWorkflowNotificationStream: vi.fn().mockImplementation(async (_token, onEvent) => {
         onEvent({ type: 'open' })
@@ -52,7 +53,7 @@ describe('AppService.startWorkflowNotificationStream', () => {
 
     expect(events.map(event => event.type)).toEqual(['open', 'notification.snapshot', 'error'])
     expect(service.authClient.openWorkflowNotificationStream).toHaveBeenCalledWith(
-      'session-token',
+      testSessionToken('session-token'),
       expect.any(Function),
       expect.any(AbortSignal)
     )
@@ -61,7 +62,7 @@ describe('AppService.startWorkflowNotificationStream', () => {
 
   it('does not report an announced stream rollover as degraded', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
     service.authClient = {
       openWorkflowNotificationStream: vi.fn().mockImplementation(async (_token, onEvent) => {
         onEvent({ type: 'open' })
@@ -100,7 +101,7 @@ describe('AppService.startWorkflowNotificationStream', () => {
 
   it('prevents a renderer from stopping another renderer notification stream', () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
     service.authClient = {
       openWorkflowNotificationStream: vi.fn(),
     }
@@ -113,7 +114,7 @@ describe('AppService.startWorkflowNotificationStream', () => {
 
   it('reports a stream as open only after the upstream connection opens', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
     let emit: ((event: WorkflowNotificationStreamEvent) => void) | null = null
     let releaseStream!: () => void
     const streamClosed = new Promise<void>(resolve => {
@@ -161,7 +162,7 @@ describe('AppService.startWorkflowNotificationStream', () => {
 
   it('reports notification event counters for stream-delivered approval events', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
     let emit: ((event: WorkflowNotificationStreamEvent) => void) | null = null
     let releaseStream!: () => void
     const streamClosed = new Promise<void>(resolve => {

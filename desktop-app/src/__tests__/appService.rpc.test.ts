@@ -8,6 +8,7 @@ import {
   buildGfsLocationReference,
   classifyBytes,
 } from '@clerum/gfs-interaction-policy'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { __setChatStoreBaseDirForTests } from '../chatStoreBinding.js'
 import { ApiError } from '../httpClient.js'
@@ -55,7 +56,9 @@ describe('AppService.invokeHostMessage', () => {
 
   it('forces desktop host messages onto the authenticated rpc envelope', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = {
       id: '00000000-0000-4000-8000-000000000001',
       email: 'test@clerum.io',
@@ -106,7 +109,6 @@ describe('AppService.invokeHostMessage', () => {
       channelId: 'chatllm',
       hostRef: 'chatllm',
       sender: '00000000-0000-4000-8000-000000000001',
-      metadata: { teamId: '00000000-0000-4000-8000-0000000000aa' },
       threadId: undefined,
       attachments: undefined,
     })
@@ -118,7 +120,9 @@ describe('AppService.invokeHostMessage', () => {
 
   it('the refresh retry reuses the Idempotency-Key of the first attempt', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = {
       id: '00000000-0000-4000-8000-000000000001',
       teamId: '00000000-0000-4000-8000-0000000000aa',
@@ -154,7 +158,9 @@ describe('AppService.invokeHostMessage', () => {
 
   it('two sends get different Idempotency-Keys', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = {
       id: '00000000-0000-4000-8000-000000000001',
       teamId: '00000000-0000-4000-8000-0000000000aa',
@@ -180,7 +186,9 @@ describe('AppService.invokeHostMessage', () => {
 
   it('forwards a 5 MiB JPEG without letting the payload choose identity, host, or scopes', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = {
       id: '00000000-0000-4000-8000-000000000001',
       email: 'test@clerum.io',
@@ -214,7 +222,7 @@ describe('AppService.invokeHostMessage', () => {
     )
 
     expect(service.rpcTokenManager.getOrIssue).toHaveBeenCalledWith(
-      'session-token',
+      testSessionToken('session-token', { userId: '00000000-0000-4000-8000-000000000001' }),
       [...MESSAGE_SCOPES],
       ['chatllm']
     )
@@ -228,7 +236,6 @@ describe('AppService.invokeHostMessage', () => {
       channelId: 'chatllm',
       hostRef: 'chatllm',
       sender: '00000000-0000-4000-8000-000000000001',
-      metadata: { teamId: '00000000-0000-4000-8000-0000000000aa' },
       threadId: undefined,
       attachments: [attachment],
     })
@@ -237,7 +244,9 @@ describe('AppService.invokeHostMessage', () => {
 
   it('forwards a 10 MiB PNG + 5 MiB JPEG on the same authenticated envelope', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = {
       id: '00000000-0000-4000-8000-000000000001',
       email: 'test@clerum.io',
@@ -272,7 +281,7 @@ describe('AppService.invokeHostMessage', () => {
     )
 
     expect(service.rpcTokenManager.getOrIssue).toHaveBeenCalledWith(
-      'session-token',
+      testSessionToken('session-token', { userId: '00000000-0000-4000-8000-000000000001' }),
       [...MESSAGE_SCOPES],
       ['chatllm']
     )
@@ -288,7 +297,9 @@ describe('AppService.invokeHostMessage', () => {
 
   it('rejects malformed attachments before issuing an RPC token', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'test-token-session'
+    service.sessionToken = testSessionToken('test-token-session', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = {
       id: '00000000-0000-4000-8000-000000000001',
       email: 'test@clerum.io',
@@ -347,7 +358,9 @@ describe('AppService.invokeHostMessage', () => {
 
     function serviceWithRpc() {
       const service = new AppService() as any
-      service.sessionToken = 'session-token'
+      service.sessionToken = testSessionToken('session-token', {
+        userId: '00000000-0000-4000-8000-000000000001',
+      })
       service.me = {
         id: '00000000-0000-4000-8000-000000000001',
         email: 'test@clerum.io',
@@ -384,7 +397,6 @@ describe('AppService.invokeHostMessage', () => {
         channelId: 'chatllm',
         hostRef: 'chatllm',
         sender: '00000000-0000-4000-8000-000000000001',
-        metadata: { teamId: '00000000-0000-4000-8000-0000000000aa' },
         threadId: undefined,
         attachments: undefined,
         fileReferences: [reference],
@@ -459,7 +471,7 @@ describe('AppService.invokeHostMessage', () => {
     service.desktopGfsUploadStatePath = vi
       .fn()
       .mockResolvedValue(path.join(chatStoreBaseDir, 'gfs-upload-state.json'))
-    service.sessionToken = 'teamless-token'
+    service.sessionToken = testSessionToken('teamless-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -500,7 +512,7 @@ describe('AppService.invokeHostMessage', () => {
     service.authClient = {
       getMe: vi.fn().mockResolvedValueOnce(service.me).mockResolvedValueOnce(teamMe),
       switchTeam: vi.fn().mockResolvedValue({
-        token: 'team-test-token',
+        token: testSessionToken('team-test-token', { userId: 'user-1' }),
         team: { id: 'team-1', name: 'Team One', role: 'member' },
       }),
     }
@@ -519,9 +531,12 @@ describe('AppService.invokeHostMessage', () => {
       service.invokeHostMessage('pro-agent', { content: 'hello' }, ['pro-agent'])
     ).resolves.toEqual({ success: true, response: 'ok' })
 
-    expect(service.authClient.switchTeam).toHaveBeenCalledWith('teamless-token', 'team-1')
+    expect(service.authClient.switchTeam).toHaveBeenCalledWith(
+      testSessionToken('teamless-token', { userId: 'user-1' }),
+      'team-1'
+    )
     expect(service.rpcTokenManager.getOrIssue).toHaveBeenCalledWith(
-      'team-test-token',
+      testSessionToken('team-test-token', { userId: 'user-1' }),
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['pro-agent']
     )
@@ -532,7 +547,7 @@ describe('AppService.invokeHostMessage', () => {
     service.desktopGfsUploadStatePath = vi
       .fn()
       .mockResolvedValue(path.join(chatStoreBaseDir, 'gfs-upload-state.json'))
-    service.sessionToken = 'teamless-token'
+    service.sessionToken = testSessionToken('teamless-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -568,7 +583,7 @@ describe('AppService.invokeHostMessage', () => {
         .mockResolvedValueOnce({ ...service.me, teamId: 'team-b', teamName: 'Team B' })
         .mockResolvedValueOnce({ ...service.me }),
       switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-        token: `${teamId}-test-token`,
+        token: testSessionToken(`${teamId}-test-token`, { userId: 'user-1' }),
         team: { id: teamId, name: teamId === 'team-b' ? 'Team B' : 'Team A', role: 'member' },
       })),
     }
@@ -576,18 +591,26 @@ describe('AppService.invokeHostMessage', () => {
 
     await expect(
       service.runWithTeamContext('team-b', async (token: string) => token)
-    ).resolves.toBe('team-b-test-token')
+    ).resolves.toBe(testSessionToken('team-b-test-token', { userId: 'user-1' }))
 
     expect(uploadJob.suspendForAuth).not.toHaveBeenCalled()
     expect(service.gfsUploadJobs).toHaveProperty('size', 1)
     expect(service.me.teamId).toBe('team-a')
-    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(1, 'teamless-token', 'team-b')
-    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(2, 'team-b-test-token', 'team-a')
+    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(
+      1,
+      testSessionToken('teamless-token', { userId: 'user-1' }),
+      'team-b'
+    )
+    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(
+      2,
+      testSessionToken('team-b-test-token', { userId: 'user-1' }),
+      'team-a'
+    )
   })
 
   it('blocks new GFS dispatches while a transient team token is installed', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'team-a-token'
+    service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -610,7 +633,7 @@ describe('AppService.invokeHostMessage', () => {
         .mockResolvedValueOnce({ ...service.me, teamId: 'team-b', teamName: 'Team B' })
         .mockResolvedValueOnce(service.me),
       switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-        token: `${teamId}-test-token`,
+        token: testSessionToken(`${teamId}-test-token`, { userId: 'user-1' }),
         team: { id: teamId, name: teamId, role: 'member' },
       })),
     }
@@ -625,8 +648,16 @@ describe('AppService.invokeHostMessage', () => {
       })
     ).resolves.toBe('team-b-operation')
 
-    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(1, 'team-a-token', 'team-b')
-    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(2, 'team-b-test-token', 'team-a')
+    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(
+      1,
+      testSessionToken('team-a-token', { userId: 'user-1' }),
+      'team-b'
+    )
+    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(
+      2,
+      testSessionToken('team-b-test-token', { userId: 'user-1' }),
+      'team-a'
+    )
     expect(service.gfsTransientTeamHopDepth).toBe(0)
   })
 
@@ -679,7 +710,7 @@ describe('AppService.invokeHostMessage', () => {
       })
     )
     service.desktopGfsUploadStatePath = vi.fn().mockResolvedValue(statePath)
-    service.sessionToken = 'team-a-token'
+    service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -705,7 +736,7 @@ describe('AppService.invokeHostMessage', () => {
         .mockResolvedValueOnce({ ...service.me, teamId: 'team-b', teamName: 'Team B' })
         .mockResolvedValueOnce(service.me),
       switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-        token: `${teamId}-test-token`,
+        token: testSessionToken(`${teamId}-test-token`, { userId: 'user-1' }),
         team: { id: teamId, name: teamId, role: 'member' },
       })),
     }
@@ -730,13 +761,21 @@ describe('AppService.invokeHostMessage', () => {
     expect(job.resume).toHaveBeenCalledTimes(1)
     expect(job.cancel).toHaveBeenCalledTimes(1)
     expect(service.me.teamId).toBe('team-a')
-    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(1, 'team-a-token', 'team-b')
-    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(2, 'team-b-test-token', 'team-a')
+    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(
+      1,
+      testSessionToken('team-a-token', { userId: 'user-1' }),
+      'team-b'
+    )
+    expect(service.authClient.switchTeam).toHaveBeenNthCalledWith(
+      2,
+      testSessionToken('team-b-test-token', { userId: 'user-1' }),
+      'team-a'
+    )
   })
 
   it('fences the old GFS scope if a replacement team token cannot be refreshed', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'team-a-token'
+    service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -754,19 +793,22 @@ describe('AppService.invokeHostMessage', () => {
     }
     service.authClient = {
       switchTeam: vi.fn().mockResolvedValue({
-        token: 'team-b-test-token',
+        token: testSessionToken('team-b-test-token', { userId: 'user-1' }),
         team: { id: 'team-b', name: 'Team B', role: 'member' },
       }),
       getMe: vi.fn().mockRejectedValue(new Error('replacement session rejected')),
     }
-    service.tokenStore = { setSessionToken: vi.fn(), clearSessionToken: vi.fn() }
+    service.tokenStore = {
+      setSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
+    }
     service.rpcTokenManager = { clear: vi.fn() }
     service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn().mockResolvedValue(undefined)
     service.clearAuthenticatedSessionState = vi.fn()
 
-    await expect(service.switchSessionToTeam('team-b', 'team-a-token')).rejects.toThrow(
-      'replacement session rejected'
-    )
+    await expect(
+      service.switchSessionToTeam('team-b', testSessionToken('team-a-token', { userId: 'user-1' }))
+    ).rejects.toThrow('replacement session rejected')
 
     expect(service.suspendDesktopGfsUploadsForAuthBoundary).toHaveBeenCalledWith({
       ownerId: 'user-1',
@@ -779,7 +821,7 @@ describe('AppService.invokeHostMessage', () => {
 
   it('clears and revokes a replacement token even when GFS fence persistence fails', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'team-a-token'
+    service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -797,14 +839,14 @@ describe('AppService.invokeHostMessage', () => {
     }
     service.authClient = {
       switchTeam: vi.fn().mockResolvedValue({
-        token: 'team-b-test-token',
+        token: testSessionToken('team-b-test-token', { userId: 'user-1' }),
         team: { id: 'team-b', name: 'Team B', role: 'member' },
       }),
       getMe: vi.fn().mockRejectedValue(new Error('replacement session rejected')),
     }
     service.tokenStore = {
       setSessionToken: vi.fn(),
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     }
     service.rpcTokenManager = { clear: vi.fn() }
     service.suspendDesktopGfsUploadsForAuthBoundary = vi
@@ -812,9 +854,9 @@ describe('AppService.invokeHostMessage', () => {
       .mockRejectedValue(new Error('state file is read-only'))
     service.clearAuthenticatedSessionState = vi.fn()
 
-    await expect(service.switchSessionToTeam('team-b', 'team-a-token')).rejects.toThrow(
-      'replacement session rejected'
-    )
+    await expect(
+      service.switchSessionToTeam('team-b', testSessionToken('team-a-token', { userId: 'user-1' }))
+    ).rejects.toThrow('replacement session rejected')
 
     expect(service.clearAuthenticatedSessionState).toHaveBeenCalledTimes(1)
     expect(service.tokenStore.clearSessionToken).toHaveBeenCalledWith(expect.any(String), {
@@ -824,7 +866,7 @@ describe('AppService.invokeHostMessage', () => {
 
   it('fences GFS uploads only after an explicit switchTeam succeeds', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'team-a-token'
+    service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -843,7 +885,7 @@ describe('AppService.invokeHostMessage', () => {
     service.gfsDispatchBlocked = false
     service.authClient = {
       switchTeam: vi.fn().mockResolvedValue({
-        token: 'team-b-test-token',
+        token: testSessionToken('team-b-test-token', { userId: 'user-1' }),
         team: { id: 'team-b', name: 'Team B', role: 'member' },
       }),
       getMe: vi.fn().mockResolvedValue({ ...service.me, teamId: 'team-b', teamName: 'Team B' }),
@@ -877,7 +919,7 @@ describe('AppService.invokeHostMessage', () => {
 
   it('clears the replacement team session when explicit GFS fence persistence fails', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'team-a-token'
+    service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -896,14 +938,14 @@ describe('AppService.invokeHostMessage', () => {
     service.gfsDispatchBlocked = false
     service.authClient = {
       switchTeam: vi.fn().mockResolvedValue({
-        token: 'team-b-test-token',
+        token: testSessionToken('team-b-test-token', { userId: 'user-1' }),
         team: { id: 'team-b', name: 'Team B', role: 'member' },
       }),
       getMe: vi.fn().mockResolvedValue({ ...service.me, teamId: 'team-b', teamName: 'Team B' }),
     }
     service.tokenStore = {
       setSessionToken: vi.fn(),
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     }
     service.rpcTokenManager = { clear: vi.fn() }
     service.suspendDesktopGfsUploadsForAuthBoundary = vi
@@ -932,7 +974,7 @@ describe('AppService.invokeHostMessage', () => {
 
   it('does not fence GFS uploads when an explicit switchTeam is rejected', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'team-a-token'
+    service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -959,7 +1001,7 @@ describe('AppService.invokeHostMessage', () => {
 
   it('uses the teamless session when a directly granted agent needs an RPC token', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'teamless-token'
+    service.sessionToken = testSessionToken('teamless-token', { userId: 'user-1' })
     service.me = {
       id: 'user-1',
       email: 'test@clerum.io',
@@ -1000,7 +1042,7 @@ describe('AppService.invokeHostMessage', () => {
       service.invokeHostMessage('pro-agent', { content: 'hello' }, ['pro-agent'])
     ).resolves.toEqual({ success: true, response: 'ok' })
     expect(service.rpcTokenManager.getOrIssue).toHaveBeenCalledWith(
-      'teamless-token',
+      testSessionToken('teamless-token', { userId: 'user-1' }),
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['pro-agent']
     )
@@ -1009,7 +1051,9 @@ describe('AppService.invokeHostMessage', () => {
 
   it('uses the access catalog response without probing host status', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = {
       id: '00000000-0000-4000-8000-000000000001',
       email: 'test@clerum.io',
@@ -1062,7 +1106,7 @@ describe('AppService.invokeHostMessage', () => {
 describe('AppService.approveToolCall shell card actions', () => {
   function approvalService() {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: '7' })
     service.me = { id: 7, teamId: 'team-1' }
     service.issueRpcTokenForHostRefs = vi
       .fn()
@@ -1131,7 +1175,7 @@ describe('AppService approval-mode token refresh', () => {
 
   function refreshService() {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: '7' })
     service.me = { id: 7, teamId: 'team-1' }
     service.issueRpcTokenForHostRefs = vi
       .fn()

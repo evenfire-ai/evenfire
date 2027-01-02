@@ -1,4 +1,5 @@
 import { parseGfsResourceLink } from '@clerum/desktop-app-links'
+import { SESSION_UNCONFIRMED_TEXT } from '../../../src/sessionUnconfirmed'
 import { type GfsPreviewResource, gfsResourceOpenTarget } from './gfsPreview'
 import { EXTERNAL_LINK_SCHEMES, urlScheme } from './urlScheme'
 
@@ -48,6 +49,10 @@ export function createChatLinkActivation(deps: ChatLinkActivationDeps): ChatLink
       if (resolution.status === 'superseded') return
       if (resolution.status === 'unavailable') {
         deps.pushToast(CHAT_GFS_LINK_UNAVAILABLE_MESSAGE, 'error')
+        return
+      }
+      if (resolution.status === 'session_unconfirmed') {
+        deps.pushToast(SESSION_UNCONFIRMED_TEXT, 'error')
         return
       }
       const target = gfsResourceOpenTarget(resolution.resource)

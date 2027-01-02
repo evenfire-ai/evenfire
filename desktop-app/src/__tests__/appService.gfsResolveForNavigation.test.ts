@@ -4,6 +4,7 @@ import { type IncomingMessage, type Server, createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { testSessionMe, testTeamSwitchResult } from '../../testSupport/authTestFixtures.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { resolvedDirectory } from '../../ui/src/gfs/__fixtures__/gfsProducerFixtures.js'
 import { AppService } from '../appService.js'
 import { AuthClient } from '../authClient.js'
@@ -21,11 +22,11 @@ const URI = `gfs://main/${RID}`
 const FOLDER = resolvedDirectory(RID, 'test-subscription')
 const RESOLVE_PATH = '/api/v1/me/gfs/resolve'
 
-const tokenFor = (teamId: string) => `fixture-session-${teamId}`
+const tokenFor = (teamId: string) => testSessionToken(`session-${teamId}`)
 const meFor = (teamId: string): SessionMe =>
   testSessionMe({ teamId, teamName: teamId.toUpperCase() })
 // A session of a different user on the same team, answered by the same `/me` route.
-const OTHER_USER_TOKEN = 'fixture-other-user-session'
+const OTHER_USER_TOKEN = testSessionToken('other-user-session', { userId: 'user-b' })
 const OTHER_USER_ME: SessionMe = testSessionMe({
   id: 'user-b',
   email: 'user-b@example.test',
@@ -91,9 +92,7 @@ beforeAll(async () => {
       send(200, OTHER_USER_ME)
       return
     }
-    const teamId = bearer.startsWith('fixture-session-')
-      ? bearer.slice('fixture-session-'.length)
-      : ''
+    const teamId = ['team-a', 'team-b'].find(id => bearer === tokenFor(id)) ?? ''
     if (pathname === '/api/v1/me' && req.method === 'GET' && teamId) {
       authRequests.push(`me:${teamId}`)
       send(200, meFor(teamId))
@@ -140,7 +139,7 @@ function activeService(): TestService {
   // the GFS scope is then opened by the real activation step.
   service.tokenStore = {
     setSessionToken: vi.fn().mockResolvedValue(undefined),
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     getSessionToken: vi.fn().mockResolvedValue(null),
   }
   service.desktopGfsUploadStatePath = async () => path.join(stateDir, 'gfs-upload-sessions.json')
@@ -247,7 +246,7 @@ describe('AppService.resolveGfsUriForNavigation (S-10)', () => {
 
     // Liveness witness: the switch committed, and the user is the same one.
     expect(service.sessionToken).toBe(tokenFor('team-b'))
-    expect(service.me).toMatchObject({ id: 'user-a', teamId: 'team-b' })
+    expect(service.me).toMatchObject({ id: sessionUuid('user-a'), teamId: 'team-b' })
     expect(result).toEqual({ status: 'superseded' })
     expect(requests).toHaveLength(1)
   })
@@ -261,7 +260,7 @@ describe('AppService.resolveGfsUriForNavigation (S-10)', () => {
 
     const result = await service.resolveGfsUriForNavigation(URI)
 
-    expect(service.me).toMatchObject({ id: 'user-a', teamId: 'team-b' })
+    expect(service.me).toMatchObject({ id: sessionUuid('user-a'), teamId: 'team-b' })
     expect(result).toEqual({ status: 'superseded' })
     expect(requests).toHaveLength(1)
   })

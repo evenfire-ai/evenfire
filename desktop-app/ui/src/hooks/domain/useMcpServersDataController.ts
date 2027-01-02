@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { AccessCatalog } from '../../../../src/types'
 import type { ContextMcpServerDetail, ScopedMcpServer } from '../../uiTypes'
 import { hasOwnKey, normalizeGlobalMcpServerList } from './helpers'
@@ -19,7 +20,7 @@ type UseMcpServersDataControllerParams = {
 }
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function hostRefsFromCatalog(catalog: AccessCatalog | null | undefined): string[] {
@@ -97,11 +98,6 @@ export function useMcpServersDataController(params: UseMcpServersDataControllerP
       // Query state already records the error for consumers.
     }
   }, [queryClient, refreshPreviewForCatalog])
-
-  const reset = useCallback(() => {
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.accessCatalog })
-    queryClient.removeQueries({ queryKey: ['desktop-app', 'mcp-servers-preview'] })
-  }, [queryClient])
 
   const globalMcpServersError = previewQuery.error ? toErrorMessage(previewQuery.error) : null
   const globalMcpServersHydrated =
@@ -280,7 +276,6 @@ export function useMcpServersDataController(params: UseMcpServersDataControllerP
       globalMcpServersError,
       refresh,
       refreshWithCatalog,
-      reset,
     }),
     [
       catalogQuery.data,
@@ -296,7 +291,6 @@ export function useMcpServersDataController(params: UseMcpServersDataControllerP
       previewQuery.fetchStatus,
       refresh,
       refreshWithCatalog,
-      reset,
       selectedAgentMcpServerMappingAvailable,
       selectedAgentMcpServers,
       selectedAgentMcpServersUnscoped,

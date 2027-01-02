@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import {
   __setChatStoreBaseDirForTests,
@@ -43,14 +44,14 @@ const member = (teamId: string) => ({
 /** An AppService signed in on team-a whose auth client answers team switches. */
 function signedInService(getMeAnswers: string[]): AppService {
   const service = new AppService() as unknown as Record<string, unknown>
-  service.sessionToken = 'team-a-token'
+  service.sessionToken = testSessionToken('team-a-token', { userId: 'user-1' })
   service.me = member('team-a')
   const getMe = vi.fn()
   for (const teamId of getMeAnswers) getMe.mockResolvedValueOnce(member(teamId))
   service.authClient = {
     getMe,
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-token`,
+      token: testSessionToken(`${teamId}-token`, { userId: 'user-1' }),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
   }
@@ -150,7 +151,10 @@ describe('chat store scope across a transient team hop', () => {
       const authClient = (service as unknown as { authClient: { switchTeam: unknown } }).authClient
       authClient.switchTeam = vi.fn(async (_token: string, teamId: string) => {
         if (teamId === 'team-a') throw new Error('network down')
-        return { token: `${teamId}-token`, team: { id: teamId, name: teamId, role: 'member' } }
+        return {
+          token: testSessionToken(`${teamId}-token`, { userId: 'user-1' }),
+          team: { id: teamId, name: teamId, role: 'member' },
+        }
       })
       return { service, internals: service as unknown as HopInternals }
     }

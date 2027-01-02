@@ -15,7 +15,6 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
-import { ERROR_TOAST_DURATION_MS } from '@constants/toasts'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
 import { installEditorCloseGuard } from '@lib/editor/closeGuard'
@@ -48,12 +47,10 @@ import {
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
 import { GfsClient } from '../../../src/gfs/uriHandler.js'
 import type { GfsWatchEvent } from '../../../src/types.js'
-import {
-  cleanupNativeCommitTestHarness,
-  createNativeCommitTestHarness,
-} from '../../../testSupport/appService.nativeCommitTestHarness'
+import { cleanupNativeCommitTestHarness } from '../../../testSupport/appService.nativeCommitTestHarness'
 import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'
 import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
+import { sessionUuid, testSessionToken } from '../../../testSupport/sessionTokens'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import {
   type ChromiumFocusShim,
@@ -62,6 +59,7 @@ import {
   uninstallChromiumFocusShim,
 } from './__fixtures__/chromiumFocusShim'
 import { type PointerDriver, createPointerDriver } from './__fixtures__/pointerDriver'
+import { sessionReloader } from './__fixtures__/sessionReloader'
 
 // The real App: real SidebarNav, FileExplorerTree, GfsActionHost, FilesPage
 // and SandboxUiPage. Tests control the bridge and, where needed, import timing.
@@ -281,28 +279,13 @@ function installBridge(
 }
 
 const SIGNED_IN_USER = {
-  id: 'user-1',
+  id: sessionUuid('user-1'),
   email: 'test@clerum.io',
   name: 'Test User',
   picture: null,
   teamId: 'team-1',
   teamName: 'Team 1',
   role: 'member',
-}
-
-/** Main's real AppService, signed in, so logout and login run its own session state. */
-async function signedInMainSession() {
-  const native = await createNativeCommitTestHarness()
-  const service = native.service as any
-  service.authClient = {
-    passwordLogin: vi
-      .fn()
-      .mockResolvedValueOnce({ token: 'synthetic-session-a', me: SIGNED_IN_USER })
-      .mockResolvedValue({ token: 'synthetic-session-b', me: SIGNED_IN_USER }),
-  }
-  service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {})
-  await service.passwordLogin('user-a@example.test', 'synthetic-password')
-  return service
 }
 
 function renderApp() {
@@ -429,16 +412,13 @@ describe('App sidebar GFS resource menu', () => {
       restA: 'https://service.example.test',
     })
     const state = producer.state as typeof producer.state & { sessionGenerationValue: number }
+    state.sessionToken = testSessionToken('recovery-editor', { userId: SIGNED_IN_USER.id })
     state.me = { ...state.me, ...SIGNED_IN_USER, role: 'member' }
     state.sandboxUiSessionEpoch = 1
     state.sessionGenerationValue = 1
     bridge.auth.getSessionState = vi.fn(producer.session)
     bridge.auth.getSessionGeneration = vi.fn(async () => state.sessionGenerationValue)
-    let notifySessionCleared: (() => void) | undefined
-    bridge.auth.onSessionCleared = vi.fn((listener: () => void) => {
-      notifySessionCleared = listener
-      return vi.fn()
-    })
+    const reloadSession = sessionReloader(bridge)
     bridge.auth.getRuntimeConfigState = vi.fn(async () =>
       producer.runtimeConfig.getDesktopRuntimeConfigState()
     )
@@ -481,9 +461,8 @@ describe('App sidebar GFS resource menu', () => {
         for (const event of watchEvents) notifyWatch(event)
       })
     const publishNextSession = async () => {
-      if (!notifySessionCleared) throw new Error('App did not register its session listener')
       state.sessionGenerationValue += 1
-      await act(async () => notifySessionCleared?.())
+      await reloadSession()
       await waitFor(() =>
         expect(editorDocumentOwner(document).getWorkspace()?.workspace.generationFloor).toBe(
           state.sessionGenerationValue
@@ -665,7 +644,11 @@ describe('App sidebar GFS resource menu', () => {
       const version = producer.server.current()
 
       let releaseRead: (() => void) | undefined
-      const disposeGuard = installEditorCloseGuard(window, owner)
+      let refuseClose!: () => void
+      const disposeGuard = installEditorCloseGuard(window, owner, ask => {
+        refuseClose = ask
+        return () => undefined
+      })
       try {
         if (holdBeforeDiscard) {
           let producerFinished!: () => void
@@ -690,6 +673,7 @@ describe('App sidebar GFS resource menu', () => {
         const beforeUnload = new Event('beforeunload', { cancelable: true })
         act(() => window.dispatchEvent(beforeUnload))
         expect(beforeUnload.defaultPrevented).toBe(true)
+        act(() => refuseClose())
         const dialog = await screen.findByRole('dialog', {
           name: 'Resolve editor work before closing',
         })
@@ -1217,77 +1201,6 @@ describe('App sidebar GFS resource menu', () => {
     // A click alone (no mousedown) takes the tree away without dismissing the menu first.
     fireEvent.click(screen.getByTestId('nav-files-explorer-toggle'))
     expect(screen.queryByRole('menu', { name: 'Actions for notes.txt' })).toBeNull()
-    await flushFrames()
-    await waitFor(() => expect(lastVisibility(bridge)).toBe(true))
-  })
-
-  it('a session that ends with a host dialog open leaves the native view visible after the next sign-in', async () => {
-    const main = await signedInMainSession()
-    const { bridge } = installBridge(main)
-    let notifySessionCleared: (() => void) | null = null
-    bridge.auth.onSessionCleared = vi.fn((listener: () => void) => {
-      notifySessionCleared = listener
-      return vi.fn()
-    })
-    main.onSessionCleared = () => notifySessionCleared?.()
-    bridge.auth.passwordLogin = vi.fn((email: string, password: string) =>
-      main.passwordLogin(email, password)
-    )
-    renderApp()
-    await waitForShell()
-    await launchAlpha(bridge)
-    openExplorer()
-
-    const menu = await openRowMenu('notes.txt')
-    const rename = await within(menu).findByRole('menuitem', { name: 'Rename' })
-    await waitFor(() => expect(isMenuItemEnabled(rename)).toBe(true))
-    fireEvent.click(rename)
-    expect(await screen.findByRole('dialog', { name: 'Rename file' })).toBeTruthy()
-    await flushFrames()
-    expect(lastVisibility(bridge)).toBe(false)
-
-    // Main ends the committed session (control-api rejected it) and tells the window.
-    await act(async () => {
-      await main.endCommittedSession()
-    })
-    await waitFor(() => expect(screen.queryByTestId('nav-files')).toBeNull())
-    expect(await main.getSessionState()).toMatchObject({ authenticated: false })
-
-    // The sign-in page shows its form once main's login model arrives, read when it mounts.
-    fireEvent.change(await screen.findByLabelText('Email'), {
-      target: { value: SIGNED_IN_USER.email },
-    })
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'test-password' } })
-    // Only the toast expiry needs a jump. The clock keeps advancing with real
-    // time so every other setTimeout (query notifications, waitFor) runs as
-    // before, and clearing the session-end toast's native timer still works.
-    vi.useFakeTimers({
-      toFake: ['setTimeout', 'clearTimeout'],
-      shouldAdvanceTime: true,
-      shouldClearNativeTimers: true,
-    })
-    fireEvent.submit(screen.getByLabelText('Password').closest('form')!)
-    await waitForShell()
-    expect(bridge.auth.passwordLogin).toHaveBeenCalledOnce()
-    expect(screen.queryByRole('dialog', { name: 'Rename file' })).toBeNull()
-    expect(screen.queryByRole('menu')).toBeNull()
-
-    bridge.sandboxUi.open.mockClear()
-    bridge.sandboxUi.setVisible.mockClear()
-    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
-    fireEvent.click(await screen.findByRole('button', { name: 'Open Alpha' }))
-    await flushFrames()
-    await waitFor(() => expect(bridge.sandboxUi.open).toHaveBeenCalled())
-    await waitFor(() => expect(bridge.sandboxUi.setVisible).toHaveBeenCalled())
-    // The session-end and sign-in toasts also cover the view; each expires on its
-    // own timer, and only the newest one is armed at a time.
-    for (let pass = 0; pass < 3 && document.querySelector('.toast-stack'); pass += 1) {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(ERROR_TOAST_DURATION_MS)
-      })
-    }
-    vi.useRealTimers()
-    await waitFor(() => expect(document.querySelector('.toast-stack')).toBeNull())
     await flushFrames()
     await waitFor(() => expect(lastVisibility(bridge)).toBe(true))
   })

@@ -8,6 +8,7 @@ import type {
   DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
   LoginMethodsModel,
+  LogoutResult,
 } from '../../../../../../src/types'
 import { LOGIN_SCREEN_ROWS } from '../../../../../../testSupport/edgeContractRecords'
 import { useAppController } from '../../../useAppController'
@@ -125,7 +126,7 @@ export interface AppControllerClerumOptions {
   sessionStateError?: unknown
   /** Payload for `auth.getDesktopReleaseStatus`. */
   desktopReleaseStatus?: typeof DEFAULT_DESKTOP_RELEASE_STATUS
-  /** Payload for `team.directory` / `team.initialDirectory` / `team.list`. */
+  /** Payload for `team.directory`. */
   teamDirectory?: { items: unknown[]; currentTeamId: string }
   /** Overrides on the authenticated `me` the session state reports. */
   me?: Partial<typeof HARNESS_ME>
@@ -140,7 +141,7 @@ export interface AppControllerClerumOptions {
       optionId: string,
       expectedGeneration: number
     ) => Promise<DesktopRuntimeConfigHandoffSelection>
-    logout: () => Promise<number>
+    logout: () => Promise<LogoutResult>
   }
 }
 
@@ -260,9 +261,9 @@ export function extendMockClerumForAppController(
       throw new Error('Desktop environment handoff tests require the native auth producer')
     }
     try {
-      const generation = await handoffProducer.logout()
+      const result = await handoffProducer.logout()
       authenticated = false
-      return { ok: true as const, sessionGeneration: generation }
+      return { ok: true as const, ...result }
     } catch (error) {
       throw wrapLikeElectronIpc(
         'auth:logout',
@@ -342,8 +343,10 @@ export function extendMockClerumForAppController(
       logout,
       onDesktopSetupToken: vi.fn(() => () => undefined),
       onDesktopEnvironmentSetup,
-      onExternalLogout: vi.fn(() => () => undefined),
-      onSessionCleared: vi.fn(() => () => undefined),
+      onSigningOut: vi.fn(() => () => undefined),
+      isSigningOut: vi.fn(async () => false),
+      getLastSessionExit: vi.fn(async () => null),
+      onSessionRenewalChanged: vi.fn(() => () => undefined),
       // Browser sign-in (design §10.1): the password form, as main builds it from the edge's
       // recorded answer, and no attempt.
       getLoginMethods: vi.fn(async () => ({ model: passwordFormModel(), generation: 0 })),
@@ -354,10 +357,7 @@ export function extendMockClerumForAppController(
       acknowledgeBrowserSignInResult: vi.fn(),
     },
     team: {
-      list: vi.fn(async () => teamDirectoryPayload),
-      members: vi.fn(async () => []),
       directory: teamDirectory,
-      initialDirectory: teamDirectory,
       switch: switchTeam,
     },
     access: {

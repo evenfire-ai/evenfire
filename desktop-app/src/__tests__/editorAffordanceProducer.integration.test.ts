@@ -6,13 +6,14 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { desktopQueryKeys } from '../../ui/src/hooks/domain/queryKeys'
 
 afterEach(cleanupNativeCommitTestHarness)
 
 it('delivers the real Main affordance projection through the existing scoped query observer', async () => {
   const { service } = await createNativeCommitTestHarness()
-  service.sessionToken = 'fixture-session-token'
+  service.sessionToken = testSessionToken('fixture-session-token')
   const held = vi.fn().mockResolvedValue({ held: [], isOperator: false })
   ;(service as unknown as { gfsClient: { affordances: typeof held } }).gfsClient = {
     affordances: held,
@@ -30,7 +31,7 @@ it('delivers the real Main affordance projection through the existing scoped que
       events.push(event.action.data)
   })
   const result = await observer.refetch()
-  expect(held).toHaveBeenCalledWith('resource', 'fixture-session-token', 'main')
+  expect(held).toHaveBeenCalledWith('resource', testSessionToken('fixture-session-token'), 'main')
   expect(result.data).toEqual({
     held: [],
     canDelegate: false,
@@ -43,7 +44,7 @@ it('delivers the real Main affordance projection through the existing scoped que
 
 it('shows a delayed old-token result remains on its original scoped query key', async () => {
   const { service } = await createNativeCommitTestHarness()
-  service.sessionToken = 'fixture-old-token'
+  service.sessionToken = testSessionToken('fixture-old-token')
   let release!: (value: { held: string[]; isOperator: boolean }) => void
   const held = vi.fn(
     () =>
@@ -63,8 +64,8 @@ it('shows a delayed old-token result remains on its original scoped query key', 
     enabled: false,
   })
   const fetch = observer.refetch()
-  expect(held).toHaveBeenCalledWith('resource', 'fixture-old-token', 'main')
-  service.sessionToken = 'fixture-new-token'
+  expect(held).toHaveBeenCalledWith('resource', testSessionToken('fixture-old-token'), 'main')
+  service.sessionToken = testSessionToken('fixture-new-token')
   release({ held: [], isOperator: false })
   const result = await fetch
   expect(result.data?.held).toEqual([])
@@ -74,9 +75,9 @@ it('shows a delayed old-token result remains on its original scoped query key', 
 
 it('shows a renderer-keyed query can execute after Main switches token', async () => {
   const { service } = await createNativeCommitTestHarness()
-  service.sessionToken = 'fixture-old-token'
+  service.sessionToken = testSessionToken('fixture-old-token')
   const held = vi.fn(async (_resource: string, token: string) => ({
-    held: token === 'fixture-new-token' ? [] : ['read'],
+    held: token === testSessionToken('fixture-new-token') ? [] : ['read'],
     isOperator: false,
   }))
   ;(service as unknown as { gfsClient: { affordances: typeof held } }).gfsClient = {
@@ -97,10 +98,10 @@ it('shows a renderer-keyed query can execute after Main switches token', async (
     enabled: false,
   })
   const pending = observer.refetch()
-  service.sessionToken = 'fixture-new-token'
+  service.sessionToken = testSessionToken('fixture-new-token')
   deliverIpc()
   const result = await pending
-  expect(held).toHaveBeenCalledWith('resource', 'fixture-new-token', 'main')
+  expect(held).toHaveBeenCalledWith('resource', testSessionToken('fixture-new-token'), 'main')
   expect(result.data?.held).toEqual([])
   expect(client.getQueryData(rendererOldKey)).toEqual(result.data)
 })
@@ -114,21 +115,21 @@ it('shows a real transient team hop can deliver hop-team bits under the unchange
     runWithTeamContext<T>(teamId: string, work: (token: string) => Promise<T>): Promise<T>
     gfsClient: unknown
   }
-  probe.sessionToken = 'team-a-fixture-token'
+  probe.sessionToken = testSessionToken('team-a-fixture-token')
   probe.me = testSessionMe({ teamId: 'team-a' })
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async (token: string) =>
       testSessionMe({
-        teamId: token.startsWith('team-b') ? 'team-b' : 'team-a',
+        teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
       })
     ),
   }
   const held = vi.fn(async (_resource: string, token: string) => ({
-    held: token.startsWith('team-b') ? [] : ['read'],
+    held: token === testSessionToken('team-b-fixture-token') ? [] : ['read'],
     isOperator: false,
   }))
   probe.gfsClient = { affordances: held }
@@ -152,7 +153,7 @@ it('shows a real transient team hop can deliver hop-team bits under the unchange
   })
   held.mockResolvedValueOnce({ held: [], isOperator: false })
   const genuineHomeDenial = (await observer.refetch()).data
-  expect(held).toHaveBeenCalledWith('resource', 'team-a-fixture-token', 'main')
+  expect(held).toHaveBeenCalledWith('resource', testSessionToken('team-a-fixture-token'), 'main')
   const started = deferred<void>()
   const finish = deferred<void>()
   const hop = probe.runWithTeamContext('team-b', async () => {
@@ -162,7 +163,7 @@ it('shows a real transient team hop can deliver hop-team bits under the unchange
   await started.promise
   expect(service.getSessionGeneration()).toBe(initialGeneration)
   const result = await observer.refetch()
-  expect(held).toHaveBeenCalledWith('resource', 'team-b-fixture-token', 'main')
+  expect(held).toHaveBeenCalledWith('resource', testSessionToken('team-b-fixture-token'), 'main')
   expect(result.data?.held).toEqual([])
   expect(result.data).toEqual(genuineHomeDenial)
   expect(deliveries).toEqual([genuineHomeDenial, genuineHomeDenial])

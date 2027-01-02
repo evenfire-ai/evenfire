@@ -5,6 +5,7 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(async () => {
   vi.unstubAllGlobals()
@@ -18,7 +19,7 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
     me: ReturnType<typeof testSessionMe>
     sandboxUiSessionEpoch: number
   }
-  state.sessionToken = 'fixture-token'
+  state.sessionToken = testSessionToken('fixture-token')
   state.me = testSessionMe({ teamId: 'team-a' })
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
   let ipcEvent: unknown
@@ -88,9 +89,8 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
     Object.defineProperties(value, { url: { value: url }, redirected: { value: redirected } })
     return value
   }
-  // This flat 401 is emitted by the existing Control API GFS session boundary.
   const fetcher = vi.fn(async (url: string | URL | Request) =>
-    response(String(url), 401, { error: 'Unauthorized' })
+    response(String(url), 403, { error: 'desktop_user_retired' })
   )
   vi.stubGlobal('fetch', fetcher)
   const { toView } = await import('../../../gfs-controller/src/api/read.js')
@@ -126,7 +126,7 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
   } catch (error) {
     legacyMessage = (error as Error).message
   }
-  expect(legacyMessage).toContain('httpStatus=401')
+  expect(legacyMessage).toContain('httpStatus=403')
   await expect(exposed.gfs.resolveWithEditorEvidence(uri, workspace)).resolves.toEqual({
     legacy: { kind: 'error', message: legacyMessage },
     editorEvidence: 'session_expired',
@@ -164,7 +164,7 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
   const pending = handler(event, { uri, editorWorkspace: workspace })
   const target = String(fetcher.mock.calls.at(-1)?.[0])
   sender.mainFrame.frameToken = 'replacement-frame'
-  held.resolve(response(target, 401, { error: 'Unauthorized' }))
+  held.resolve(response(target, 403, { error: 'desktop_user_retired' }))
   expect(((await pending) as { editorEvidence: unknown }).editorEvidence).toBeNull()
   expect(fetcher).toHaveBeenCalledTimes(7)
 })

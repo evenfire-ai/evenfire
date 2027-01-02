@@ -18,6 +18,7 @@ import {
 } from '@constants/runtimeConfig'
 import { THEME_MODE_OPTIONS } from '@constants/theme'
 import { sanitizeNotificationVolume } from '@lib/notifications'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   ChatNotificationPreference,
   DesktopNotificationPermission,
@@ -270,7 +271,7 @@ function NotificationSoundVolumeField({
 }
 
 function getDiagnosticErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || 'Unknown error')
+  return userErrorMessage(error || 'Unknown error')
 }
 
 function getVersionValue(value: string | null | undefined, options: { loading: boolean }): string {
@@ -491,12 +492,7 @@ export function SettingsPage({
       const toast = getSaveToast(permission, key)
       onNotify(toast.text, toast.tone)
     } catch (error) {
-      onNotify(
-        `Could not save notification settings: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-        'error'
-      )
+      onNotify(`Could not save notification settings: ${userErrorMessage(error)}`, 'error')
     } finally {
       setSavingSection(null)
     }
@@ -507,10 +503,7 @@ export function SettingsPage({
       await window.clerum.auth.openProfileSettings(me?.email || email, options)
       onNotify('Profile settings opened in your browser.', 'success')
     } catch (error) {
-      onNotify(
-        `Could not open profile settings: ${error instanceof Error ? error.message : String(error)}`,
-        'error'
-      )
+      onNotify(`Could not open profile settings: ${userErrorMessage(error)}`, 'error')
     }
   }
 

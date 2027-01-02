@@ -1018,6 +1018,50 @@ export function getDesktopRuntimeConfigState(): DesktopRuntimeConfigState {
   }
 }
 
+const MAX_ENVIRONMENT_TEXT = 60
+
+/**
+ * A name or an address that may come from a link of somebody else, for a text that quotes it: on one
+ * line, without characters that hide or reorder others, without the quotes that would end the quote,
+ * and short. `tail` is how much of its end a long one keeps.
+ */
+function quotable(text: string, tail = 0): string {
+  const characters = [
+    ...text
+      .replace(/\p{Cf}/gu, '')
+      .replace(/[\p{Cc}\s]+/gu, ' ')
+      .replace(/["“”„‟]/g, "'")
+      .trim(),
+  ]
+  if (characters.length <= MAX_ENVIRONMENT_TEXT) return characters.join('')
+  const head = characters.slice(0, MAX_ENVIRONMENT_TEXT - 1 - tail)
+  return [...head, '…', ...characters.slice(characters.length - tail)].join('')
+}
+
+/**
+ * What to call the environment of a REST endpoint in a text for the user: its name, or its address
+ * when the name would not tell it apart from another one or from the app.
+ */
+export function describeDesktopEnvironment(restBaseUrl: string): string {
+  const nameOf = ({ source, appName }: DesktopRuntimeConfigOption) =>
+    source === 'localhost' ? 'Localhost' : quotable(appName)
+  const { activeOptionId, currentConfig, options } = getDesktopRuntimeConfigState()
+  const isThis = (config: DesktopRuntimeConfig) =>
+    sameDesktopRestEndpoint(config.externalRestApiBaseUrl, restBaseUrl)
+  const matches = options.filter(isThis)
+  const option = matches.find(({ id }) => id === activeOptionId) ?? matches[0]
+  const name = option
+    ? nameOf(option)
+    : currentConfig && isThis(currentConfig)
+      ? quotable(currentConfig.appName ?? '')
+      : ''
+  const isShared = options.some(
+    other => !isThis(other) && nameOf(other).toLowerCase() === name?.toLowerCase()
+  )
+  // The address has to tell which one it is, and two long ones may differ only at the end.
+  return name && name !== DEFAULT_APP_NAME && !isShared ? name : quotable(restBaseUrl, 29)
+}
+
 /**
  * REST endpoints of every environment the app knows. `complete` is false when the saved profiles
  * could not all be read this session, so the list may miss environments that still exist on disk.

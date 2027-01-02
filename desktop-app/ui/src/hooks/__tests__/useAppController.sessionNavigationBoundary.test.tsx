@@ -76,6 +76,7 @@ describe('useAppController session navigation boundary', () => {
     expect(app.result.current.navItem).toBe(DESKTOP_ROUTES.settings)
 
     await act(async () => app.result.current.handleLogout())
+    await act(async () => app.result.current.loadSession())
     await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
 
     expect(app.result.current.navItem).toBe(DESKTOP_ROUTES.chat)
@@ -201,6 +202,7 @@ describe('useAppController session navigation boundary', () => {
 
     try {
       await act(async () => app.result.current.handleLogout())
+      await act(async () => app.result.current.loadSession())
       await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
       expect(isComposerDraftOwnerRetired(blank.draftOwnerId)).toBe(true)
 

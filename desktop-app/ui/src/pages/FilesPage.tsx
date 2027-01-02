@@ -84,6 +84,7 @@ import { copyGfsDeepLink } from '@lib/gfsResourceClipboard'
 import { gfsRowActionAvailability } from '@lib/gfsRowActionAvailability'
 import type { GfsRowActionAvailability } from '@lib/gfsRowActionAvailability.types'
 import { formatSharedFileSize } from '@lib/sharedFiles'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import { useGfsDragAdjudication } from '@/gfs/dragAdjudication'
 import { ownsGfsDrop } from '@/gfs/dragOwnership'
 import type { GfsDragSource, GfsDropVerdict } from '@/gfs/dragSession'
@@ -949,7 +950,9 @@ export function FilesPage({
       pushToast?.('EvenDrive refreshed', 'success')
     } catch (refreshError) {
       pushToast?.(
-        refreshError instanceof Error ? refreshError.message : 'Could not refresh EvenDrive',
+        refreshError instanceof Error
+          ? userErrorMessage(refreshError)
+          : 'Could not refresh EvenDrive',
         'error'
       )
     } finally {
@@ -1166,9 +1169,7 @@ export function FilesPage({
       pushToast?.(`Folder ${result.value.name} created`, 'success')
     } else if (result.status === 'failed') {
       if (failClosedOnAuthorizationError(result.error)) return
-      setCreateFolderError(
-        result.error instanceof Error ? result.error.message : String(result.error)
-      )
+      setCreateFolderError(userErrorMessage(result.error))
     }
   }
 
@@ -1190,10 +1191,7 @@ export function FilesPage({
       pushToast?.(`Uploaded ${result.value.name}`, 'success')
     } else if (result.status === 'failed') {
       if (failClosedOnAuthorizationError(result.error)) return
-      pushToast?.(
-        result.error instanceof Error ? result.error.message : String(result.error),
-        'error'
-      )
+      pushToast?.(userErrorMessage(result.error), 'error')
     }
   }
 
@@ -1753,10 +1751,7 @@ export function FilesPage({
       pushToast?.(`Replaced ${target.name}`, 'success')
     } catch (replaceError) {
       if (failClosedOnAuthorizationError(replaceError)) return
-      pushToast?.(
-        replaceError instanceof Error ? replaceError.message : String(replaceError),
-        'error'
-      )
+      pushToast?.(userErrorMessage(replaceError), 'error')
     }
   }
 
@@ -1766,10 +1761,7 @@ export function FilesPage({
       if (result.status === 'done') {
         pushToast?.(`Deleted ${resource.name}`, 'success')
       } else if (result.status === 'failed' && !failClosedOnAuthorizationError(result.error)) {
-        pushToast?.(
-          result.error instanceof Error ? result.error.message : String(result.error),
-          'error'
-        )
+        pushToast?.(userErrorMessage(result.error), 'error')
       }
     } finally {
       setDeleteTarget(null)
@@ -2144,10 +2136,7 @@ export function FilesPage({
       pushToast?.(`Renamed to ${result.value.name}`, 'success')
     } else if (result.status === 'failed') {
       if (failClosedOnAuthorizationError(result.error)) return
-      pushToast?.(
-        result.error instanceof Error ? result.error.message : String(result.error),
-        'error'
-      )
+      pushToast?.(userErrorMessage(result.error), 'error')
     }
   }
 

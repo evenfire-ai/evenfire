@@ -9,7 +9,11 @@ import {
 } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
-import { GFS_RESOURCE_DEEP_LINK_HOST, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
+import {
+  GFS_RESOURCE_DEEP_LINK_HOST,
+  buildDesktopEnvironmentDeepLink,
+  parseGfsResourceDeepLink,
+} from '@clerum/desktop-app-links'
 import { AppService } from './appService.js'
 import { createDesktopLoginLinkHandler } from './browserSignIn.js'
 import { routeClerumOauthCompleted } from './clerumDeepLink.js'
@@ -33,17 +37,20 @@ import { installFileHostRequestGuard } from './fileHostRequestGuard.js'
 import {
   GfsResourceDeepLinkQueue,
   GfsUserNavigationGeneration,
-  createLogoutWithGfsResourceDeepLinkClear,
 } from './gfsResourceDeepLinkQueue.js'
 import {
+  type NextEnvironment,
   assertTrustedSender,
+  frameTokenOf,
   registerDeepLinkAcknowledgmentHandlers,
   registerEditorIpcHandlers,
   registerGfsDeepLinkListHandler,
   registerIpcHandlers,
+  senderFrameTokenOf,
 } from './ipc.js'
 import { mainWindowRoundedCorners } from './mainWindowChrome.js'
 import { createMainWindowCoordinator, createRetryableInitializer } from './mainWindowCoordinator.js'
+import { MainWindowDocument, type ReplaceableWindow } from './mainWindowDocument.js'
 import { wireMainWindowNavigationGuard } from './mainWindowNavigationGuard.js'
 import { wireMainWindowRendererReadiness } from './mainWindowReadiness.js'
 import { McpOauthCompletionQueue } from './mcpOauthCompletionQueue.js'
@@ -57,7 +64,9 @@ import {
   parseSandboxUiDeepLink,
 } from './sandboxUiDeepLinks.js'
 import { notifySandboxUiHostResumed } from './sandboxUiSessionRefresh.js'
+import { SessionExits } from './sessionExit.js'
 import { wireHostDesktopShortcutRouting } from './shortcutRouter.js'
+import { shownNotifications } from './shownNotifications.js'
 import { installAdaptiveSystemIcon, resolveSystemIconPath } from './systemIcon.js'
 import {
   TokenStore,
@@ -93,14 +102,31 @@ process.stdout?.on?.('error', () => {})
 process.stderr?.on?.('error', () => {})
 
 let mainWindow: BrowserWindow | null = null
+const mainWindowDocument = new MainWindowDocument()
 const sandboxUiDeepLinkQueue = new SandboxUiDeepLinkQueue()
+const sessionExits = new SessionExits({
+  document: mainWindowDocument,
+  onLeaving: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) tellWhetherItStays(mainWindow)
+  },
+  retire: () => shownNotifications.closeAll(),
+})
+/**
+ * Where the links that came after each desktop-setup link begin, by the token of that link. A setup
+ * may wait for the window to start and for its server, and a link that the user opens meanwhile is
+ * for the environment that is being set up.
+ */
+const linksAfterSetup = new Map<string, { app: number; gfs: number }>()
+const MAX_SETUPS_REMEMBERED = 20
 const appService = new AppService({
   ...(devIsolationPlan
     ? { tokenStore: new TokenStore({ isolatedUserDataPath: devIsolationPlan.userDataDir }) }
     : {}),
-  onSandboxUiSessionInvalidated: () => {
-    const appDeepLinkMinimumId = sandboxUiDeepLinkQueue.clear()
-    const gfsDeepLinkMinimumId = gfsResourceDeepLinkQueue.clear()
+  onSandboxUiSessionInvalidated: cause => {
+    const later = cause && linksAfterSetup.get(cause.setupToken)
+    const appDeepLinkMinimumId = sandboxUiDeepLinkQueue.clear(later?.app)
+    const gfsDeepLinkMinimumId = gfsResourceDeepLinkQueue.clear(later?.gfs)
+    mcpOauthCompletionQueue.clear()
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('sandboxUi:sessionInvalidated', {
         sessionGeneration: appService.getSessionGeneration(),
@@ -109,9 +135,11 @@ const appService = new AppService({
       })
     }
   },
-  onSessionCleared: () => {
+  beginSessionExit: () => sessionExits.begin(),
+  isWindowBeingReplaced: () => mainWindowDocument.isBeingReplaced(),
+  onSessionRenewalChanged: state => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('auth:sessionCleared')
+      mainWindow.webContents.send('auth:sessionRenewal', state)
     }
   },
   // C-1: the snapshot crosses as the service built it. With no window nothing is sent; the
@@ -126,10 +154,21 @@ const appService = new AppService({
 })
 const gfsResourceDeepLinkQueue = new GfsResourceDeepLinkQueue()
 const gfsUserNavigationGeneration = new GfsUserNavigationGeneration()
-const logoutAndClearGfsResourceDeepLinks = createLogoutWithGfsResourceDeepLinkClear(
-  gfsResourceDeepLinkQueue,
-  () => appService.logout()
-)
+/** Also a logout that a link to another environment asked for: the next window opens that link again. */
+async function logoutFromWindow(next?: NextEnvironment): Promise<void> {
+  if (!next) {
+    await appService.logout('logout')
+    return
+  }
+  const link = buildDesktopEnvironmentDeepLink({
+    externalRestApiBaseUrl: next.externalRestApiBaseUrl,
+    tenantName: next.appName || EVENFIRE_APP_NAME,
+  })
+  const leaving = appService.logout('environment_switch')
+  // Before any link that comes during the logout: the next window takes the first and refuses the rest.
+  evenfireDeepLinkRouter.enqueuePending(link)
+  await leaving
+}
 registerDeepLinkAcknowledgmentHandlers(appService, () => mainWindow, {
   appQueue: sandboxUiDeepLinkQueue,
   gfsQueue: gfsResourceDeepLinkQueue,
@@ -138,14 +177,13 @@ registerDeepLinkAcknowledgmentHandlers(appService, () => mainWindow, {
 // U5: deliver mcp-oauth completions to the renderer, or queue them when the
 // renderer is not yet ready (cold start), draining after `app:rendererReady`.
 const mcpOauthCompletionQueue = new McpOauthCompletionQueue(completion => {
-  if (mainWindow && !mainWindow.isDestroyed() && mainWindowRendererReady) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindowDocument.isReady()) {
     mainWindow.webContents.send('rpc:mcpOauthCompleted', completion)
     return true
   }
   return false
 })
 let mainWindowLifecycleReady = false
-let mainWindowRendererReady = false
 let appWindowVisibilityWired = false
 const appServiceInitializer = createRetryableInitializer(() => appService.initialize())
 const DESKTOP_SETUP_PROTOCOL = SANDBOX_UI_DEEP_LINK_PROTOCOL.replace(/:$/, '')
@@ -213,7 +251,9 @@ function emitWindowControlsState(win: BrowserWindow): void {
  * app-wide (not per-window); `send` is a no-op when the webContents is gone.
  * The sandbox UI session loop gets the same tick: a cookie that expired during
  * sleep is re-minted now instead of whenever its timer catches up.
- * The browser sign-in deadline is checked first (D12): a sleep may have kept its
+ * The session is told first, and it only starts work: every other listener makes requests, and
+ * they must find the renewal of an expired token already on its way.
+ * The browser sign-in deadline is checked next (D12): a sleep may have kept its
  * timer from firing, and a throwing listener ahead of it would skip the check.
  */
 function wirePowerMonitor(): void {
@@ -222,6 +262,9 @@ function wirePowerMonitor(): void {
       mainWindow.webContents.send('system:resume')
     }
   }
+  const renewSession = () => appService.onWake()
+  powerMonitor.on('resume', renewSession)
+  powerMonitor.on('unlock-screen', renewSession)
   const checkBrowserSignInDeadline = () => appService.checkBrowserSignInDeadline()
   powerMonitor.on('resume', checkBrowserSignInDeadline)
   powerMonitor.on('unlock-screen', checkBrowserSignInDeadline)
@@ -306,14 +349,50 @@ ipcMain.handle('window:close', event => {
 ipcMain.handle('app:rendererReady', event => {
   assertTrustedSender(event)
   if (!mainWindow || event.sender !== mainWindow.webContents) return
-  mainWindowRendererReady = true
+  if (!mainWindowDocument.onReady(senderFrameTokenOf(event))) return
   emitWindowControlsState(mainWindow)
+  drainPendingMessages()
+})
+
+/** Does nothing until the window can receive them. */
+function drainPendingMessages(): void {
   evenfireDeepLinkRouter.drainPending()
   // U5: flush mcp-oauth completions that arrived before the renderer installed
   // its listener (cold start). The onMcpOauthCompleted listener is registered by
   // useAppController's effect, which runs before App's rendererReady effect, so
   // it is guaranteed installed by the time this handshake fires.
   mcpOauthCompletionQueue.drain()
+}
+
+/**
+ * Says whether an exit waits to take the document away, and gives the window what was held for the next
+ * one if nothing does. Also after a refresh that the document refused: the exit that began before it may
+ * have been called off while it was pending.
+ */
+function tellWhetherItStays(window: BrowserWindow): void {
+  window.webContents.send('auth:signingOut', mainWindowDocument.isLeaving())
+  if (!mainWindowDocument.isBeingReplaced()) deliverHeldLinks(window)
+}
+
+/** The renderer skips a link that it already has. */
+function deliverHeldLinks(window: BrowserWindow): void {
+  for (const link of sandboxUiDeepLinkQueue.list()) {
+    window.webContents.send('sandboxUi:deepLink', link)
+  }
+  for (const link of gfsResourceDeepLinkQueue.list()) {
+    window.webContents.send('gfs:deepLink', link)
+  }
+  drainPendingMessages()
+}
+
+ipcMain.handle('auth:isSigningOut', event => {
+  assertTrustedSender(event)
+  return mainWindowDocument.isLeaving()
+})
+
+ipcMain.handle('auth:getLastSessionExit', event => {
+  assertTrustedSender(event)
+  return sessionExits.lastFor(appService.getCachedUserId())
 })
 
 ipcMain.handle('sandboxUi:listPendingDeepLinks', event => {
@@ -357,6 +436,16 @@ ipcMain.handle('gfs:clearPendingDeepLinks', event => {
   assertTrustedSender(event)
   return gfsResourceDeepLinkQueue.clear()
 })
+
+function replaceableWindow({ webContents }: BrowserWindow): ReplaceableWindow {
+  return {
+    isLoading: () => !webContents.isDestroyed() && webContents.isLoadingMainFrame(),
+    reload: () => {
+      if (!webContents.isDestroyed()) webContents.reload()
+    },
+    documentToken: () => frameTokenOf(webContents),
+  }
+}
 
 function focusMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return
@@ -409,6 +498,12 @@ function requestMainWindow(): void {
   })
 }
 
+/** The queue keeps the link, and a document that boots reads it there. One on its way out would lose it. */
+function sendLink(channel: 'sandboxUi:deepLink' | 'gfs:deepLink', envelope: object): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindowDocument.isBeingReplaced()) return
+  mainWindow.webContents.send(channel, envelope)
+}
+
 function handleSandboxUiDeepLink(rawUrl: string): boolean {
   const target = parseSandboxUiDeepLink(rawUrl)
   if (!target) return false
@@ -417,9 +512,7 @@ function handleSandboxUiDeepLink(rawUrl: string): boolean {
   // acknowledgement. Query-parameter order cannot bypass this check, and once
   // acknowledged, an immediate user re-click creates a fresh envelope.
   const envelope = sandboxUiDeepLinkQueue.enqueue(target, gfsUserNavigationGeneration.current())
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('sandboxUi:deepLink', envelope)
-  }
+  sendLink('sandboxUi:deepLink', envelope)
   requestMainWindow()
   return true
 }
@@ -428,9 +521,7 @@ function handleGfsResourceDeepLink(rawUrl: string): boolean {
   const target = parseGfsResourceDeepLink(rawUrl)
   if (!target) return false
   const envelope = gfsResourceDeepLinkQueue.enqueue(target, gfsUserNavigationGeneration.current())
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('gfs:deepLink', envelope)
-  }
+  sendLink('gfs:deepLink', envelope)
   requestMainWindow()
   return true
 }
@@ -461,8 +552,20 @@ const evenfireDeepLinkRouter = createEvenfireDeepLinkRouter<BrowserWindow>({
   focusMainWindow,
   getWindow: () => mainWindow,
   handleDesktopLoginLink,
-  isRendererReady: () => mainWindowRendererReady,
-  logout: logoutAndClearGfsResourceDeepLinks,
+  isRendererReady: () => mainWindowDocument.isReady(),
+  logout: () => appService.logout('password_updated'),
+  onDesktopSetupLink: setupToken => {
+    // The same link is seen again when it leaves the queue of the window that was starting.
+    if (linksAfterSetup.has(setupToken)) return
+    linksAfterSetup.set(setupToken, {
+      app: sandboxUiDeepLinkQueue.startBatch(),
+      gfs: gfsResourceDeepLinkQueue.nextId(),
+    })
+    if (linksAfterSetup.size > MAX_SETUPS_REMEMBERED) {
+      const [oldest] = linksAfterSetup.keys()
+      linksAfterSetup.delete(oldest!)
+    }
+  },
   onPendingUrlDropped: host => {
     console.warn('[Desktop] Dropped a pending deep link (queue full):', host)
   },
@@ -653,12 +756,6 @@ async function createWindow(): Promise<void> {
     },
   })
   mainWindow = window
-  window.webContents.on('will-prevent-unload', () => {
-    // Electron has accepted the renderer's synchronous close veto. Keep its
-    // native prompt behavior intact, but restore the current main window so a
-    // resolution left behind the native prompt remains reachable.
-    if (mainWindow === window) focusMainWindow()
-  })
   if (devIsolationPolicy.pinWindowTitle) {
     // Keep the isolated identity in the window title after the renderer updates
     // document.title: window/app automation resolves this instance by it.
@@ -668,18 +765,23 @@ async function createWindow(): Promise<void> {
     })
   }
   wireHostDesktopShortcutRouting(window)
-  mainWindowRendererReady = false
+  const replaceable = replaceableWindow(window)
+  mainWindowDocument.attach(replaceable)
   window.on('closed', () => {
-    if (mainWindow === window) {
-      mainWindow = null
-      mainWindowRendererReady = false
-    }
+    mainWindowDocument.detach(replaceable)
+    if (mainWindow === window) mainWindow = null
   })
   wireMainWindowRendererReadiness({
     webContents: window.webContents,
     isCurrentWindow: () => mainWindow === window,
-    markNotReady: () => {
-      mainWindowRendererReady = false
+    document: mainWindowDocument,
+    onUnloadVetoed: wanted => {
+      if (wanted === 'refresh') return tellWhetherItStays(window)
+      // Electron has accepted the renderer's synchronous close veto. Keep its
+      // native prompt behavior intact, but restore the current main window so a
+      // resolution left behind the native prompt remains reachable.
+      focusMainWindow()
+      window.webContents.send('editor:closeRefused')
     },
     sandboxUi: appService,
   })
@@ -699,10 +801,8 @@ async function createWindow(): Promise<void> {
       await window.loadFile(htmlPath)
     }
   } catch (error) {
-    if (mainWindow === window) {
-      mainWindow = null
-      mainWindowRendererReady = false
-    }
+    mainWindowDocument.detach(replaceable)
+    if (mainWindow === window) mainWindow = null
     if (!window.isDestroyed()) window.destroy()
     throw error
   }
@@ -739,7 +839,7 @@ if (gotSingleInstanceLock) {
       // runtime eagerly on first call, and a plugin can be mounted the moment
       // the window paints.
       initPluginSdkRuntime({ service: appService, getMainWindow: () => mainWindow })
-      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks, () => mainWindow)
+      registerIpcHandlers(appService, logoutFromWindow, () => mainWindow, mainWindowDocument)
       registerEditorIpcHandlers(appService, () => mainWindow)
       mainWindowLifecycleReady = true
       wirePowerMonitor()

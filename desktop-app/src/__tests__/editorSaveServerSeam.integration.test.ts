@@ -27,6 +27,7 @@ import {
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { desktopQueryKeys } from '../../ui/src/hooks/domain/queryKeys.js'
 import { EditorDocumentOwner } from '../../ui/src/lib/editor/documentOwner.js'
 import { EditorWorkspacePage } from '../../ui/src/pages/EditorWorkspacePage.js'
@@ -110,7 +111,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
   const controlApiCalls: Array<{ method: string; path: string; ifMatch: unknown }> = []
   vi.doMock('../../../external-rest-api/src/authToken.js', () => ({
     verifyToken: (token: string) =>
-      token === 'fixture-session-token'
+      token === testSessionToken('fixture-session-token')
         ? {
             userId: 'user-1',
             email: 'user@example.test',
@@ -188,7 +189,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
   }))
   vi.doMock('../../../control-api/src/middleware/externalSessionAuth.js', () => ({
     requireValidExternalSessionToken: (request: any, response: any, next: () => void) => {
-      if (request.header('x-user-session-token') !== 'fixture-session-token') {
+      if (request.header('x-user-session-token') !== testSessionToken('fixture-session-token')) {
         response.status(401).json({ error: 'Unauthorized' })
         return
       }
@@ -279,7 +280,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
     me: ReturnType<typeof testSessionMe>
     sandboxUiSessionEpoch: number
   }
-  state.sessionToken = 'fixture-session-token'
+  state.sessionToken = testSessionToken('fixture-session-token')
   state.me = testSessionMe({ teamId: 'team-a' })
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
   vi.doMock('electron', () => ({
@@ -621,7 +622,11 @@ it('runs explicit editor Saves through the real server permission and conditiona
       enabled: false,
     })
     expect((await observer.refetch()).data?.held).toEqual(['read', 'write'])
-    expect(affordances).toHaveBeenCalledWith(resourceId, 'fixture-session-token', 'main')
+    expect(affordances).toHaveBeenCalledWith(
+      resourceId,
+      testSessionToken('fixture-session-token'),
+      'main'
+    )
     expect(deliveries).toBe(1)
     expect(owner.view()).toMatchObject({ kind: 'visible', text: 'base' })
     const editor = owner.attachInput(

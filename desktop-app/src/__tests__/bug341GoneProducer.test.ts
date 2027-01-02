@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService'
 import type { TaskProgressStreamEvent } from '../types'
 
@@ -17,7 +18,7 @@ it('captures the reachable gone event after progress-stream connection failures'
   // RpcProxyClient rejects when the network stream cannot be opened. AppService
   // retries that transport failure within its existing bound, then emits gone.
   const service = new AppService() as any
-  service.sessionToken = 'fixture-session-token'
+  service.sessionToken = testSessionToken('fixture-session-token', { userId: '7' })
   service.me = { id: 7, teamId: 'team-1' }
   service.rpcTokenManager = {
     getOrIssue: vi

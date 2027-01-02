@@ -9,10 +9,10 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { execFile } from 'node:child_process'
-import { constants, existsSync } from 'node:fs'
+import { constants, existsSync, readdirSync } from 'node:fs'
 import { mkdtemp, open, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { ZIP32_MAX_ENTRIES, ZIP_MAX_ENTRIES, ZIP_MAX_TOTAL_BYTES } from '../gfs/zipLimits.js'
 import type { ZipStreamDeps } from '../gfs/zipStream.js'
@@ -26,15 +26,22 @@ import {
   activeZipJobCount,
   appendZipEntry,
   appendZipEntryStreaming,
+  closeZipJobsOf,
   crc32,
   finishZipJob,
   startZipJob,
 } from '../gfs/zipStream.js'
 
+const deferred = <T>() => {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => (resolve = done))
+  return { promise, resolve }
+}
+
 const execFileAsync = promisify(execFile)
 
-const OWNER = 'window-1'
-const OTHER_OWNER = 'window-2'
+const OWNER = 'window-1:document-1'
+const OTHER_OWNER = 'window-1:document-2'
 
 const savedFiles: string[] = []
 const tempRoots: string[] = []
@@ -458,7 +465,7 @@ describe('gfs zipStream — concurrent entries (R4-M1, R3-M2)', () => {
     }
   })
 
-  it('reserves per-window job slots atomically across concurrent starts (R3-M2)', async () => {
+  it('reserves per-document job slots atomically across concurrent starts', async () => {
     const deps = await makeDeps(join(tmpdir(), 'owner-batch.zip'))
     // ONE window racing for its own ceiling.
     const attempts = Array.from({ length: MAX_ACTIVE_ZIP_JOBS_PER_OWNER + 3 }, () =>
@@ -664,7 +671,7 @@ describe('gfs zipStream — resource limits (R3-M2)', () => {
     expect(ZIP_MAX_ENTRIES).toBe(2000)
   })
 
-  it('refuses a second job from the same window beyond the concurrency bound', async () => {
+  it('refuses a third job from the same document beyond the concurrency bound', async () => {
     const deps = await makeDeps(join(tmpdir(), 'unused.zip'))
     const first = await openJob(OWNER, deps)
     const second = await openJob(OWNER, deps)
@@ -674,17 +681,19 @@ describe('gfs zipStream — resource limits (R3-M2)', () => {
     await abortZipJob(second, OWNER, deps)
   })
 
-  it('binds a job to the window that opened it', async () => {
+  it('binds a job to the document that opened it', async () => {
     const deps = await makeDeps(join(tmpdir(), 'unused.zip'))
     const jobId = await openJob(OWNER, deps)
 
     await expect(
       appendZipEntry(jobId, OTHER_OWNER, 'stolen.txt', contentBytes('x'))
-    ).rejects.toThrow(/belongs to another window/)
+    ).rejects.toThrow(/belongs to another document/)
     await expect(finishZipJob(jobId, OTHER_OWNER, 'Stolen.zip', deps)).rejects.toThrow(
-      /belongs to another window/
+      /belongs to another document/
     )
-    await expect(abortZipJob(jobId, OTHER_OWNER, deps)).rejects.toThrow(/belongs to another window/)
+    await expect(abortZipJob(jobId, OTHER_OWNER, deps)).rejects.toThrow(
+      /belongs to another document/
+    )
     // The rightful owner can still use it.
     expect(await appendZipEntry(jobId, OWNER, 'mine.txt', contentBytes('x'))).toBe('mine.txt')
     await abortZipJob(jobId, OWNER, deps)
@@ -877,6 +886,110 @@ describe('gfs zipStream — case-folded path prefixes (R3-M5)', () => {
       const decoder = new TextDecoder()
       expect(entries.map(entry => decoder.decode(entry.bytes)).sort()).toEqual(['child', 'sibling'])
     }
+  })
+})
+
+describe('gfs zipStream — a document that is gone', () => {
+  it('leaves no file and no slot of its own, and what another document opened goes on', async () => {
+    const handles: Array<Awaited<ReturnType<typeof open>>> = []
+    const deps = await makeDeps(join(tmpdir(), 'unused.zip'), {
+      openFile: async (...args) => {
+        const handle = await open(...args)
+        handles.push(handle)
+        return handle
+      },
+    })
+    await openJob(OWNER, deps)
+    await openJob(OWNER, deps)
+    const other = await openJob(OTHER_OWNER, deps)
+    await expect(startZipJob(OWNER, deps)).rejects.toBeInstanceOf(ZipStreamLimitError)
+
+    closeZipJobsOf(OWNER)
+
+    // At once: the app may be quitting, and nothing that waits would run.
+    expect(readdirSync(deps.tempDir)).toHaveLength(1)
+    await vi.waitFor(() => expect(handles.map(({ fd }) => fd < 0)).toEqual([true, true, false]))
+    expect(activeZipJobCount()).toBe(1)
+    await openJob(OWNER, deps)
+    expect(await appendZipEntry(other, OTHER_OWNER, 'mine.txt', contentBytes('x'))).toBe('mine.txt')
+  })
+
+  it('leaves no file of an archive that was still being created', async () => {
+    const handles = new Map<string, Awaited<ReturnType<typeof open>>>()
+    const opening = deferred<void>()
+    const deps = await makeDeps(join(tmpdir(), 'unused.zip'), {
+      openFile: async (...args) => {
+        const handle = await open(...args)
+        handles.set(basename(String(args[0])), handle)
+        await opening.promise
+        return handle
+      },
+    })
+    const starting = startZipJob(OWNER, deps)
+    const other = openJob(OTHER_OWNER, deps)
+    await vi.waitFor(async () => expect(await tempFilesIn(deps.tempDir)).toHaveLength(2))
+
+    closeZipJobsOf(OWNER)
+    opening.resolve()
+
+    await expect(starting).rejects.toThrow('The document that opened the ZIP job is gone')
+    // The one that another document was creating at the same time goes on.
+    const kept = `evenfire-zip-${await other}.part`
+    expect(await tempFilesIn(deps.tempDir)).toEqual([kept])
+    expect(activeZipJobCount()).toBe(1)
+    expect(handles.size).toBe(2)
+    for (const [name, handle] of handles)
+      expect([name, handle.fd < 0]).toEqual([name, name !== kept])
+  })
+
+  it('ends the transfer of an entry, and leaves no file behind it', async () => {
+    const deps = await makeDeps(join(tmpdir(), 'unused.zip'))
+    const jobId = await openJob(OWNER, deps)
+    const receiving = deferred<void>()
+    let ended = false
+    const transfer = appendZipEntryStreaming(jobId, OWNER, 'big.bin', async (sink, closing) => {
+      await sink.write(new Uint8Array([1, 2, 3]))
+      const aborted = new Promise((_, reject) =>
+        closing.addEventListener('abort', () => {
+          ended = true
+          reject(closing.reason)
+        })
+      )
+      receiving.resolve()
+      await aborted
+    })
+    const outcome = expect(transfer).rejects.toThrow('The ZIP job was destroyed')
+    await receiving.promise
+
+    closeZipJobsOf(OWNER)
+
+    await vi.waitFor(() => expect(ended).toBe(true))
+    await outcome
+    expect(await tempFilesIn(deps.tempDir)).toEqual([])
+  })
+
+  it('does not ask where to save an archive that nobody waits for', async () => {
+    const deps = await makeDeps(join(tmpdir(), 'unused.zip'), {
+      openFile: async (...args) => {
+        const handle = await open(...args)
+        const close = handle.close.bind(handle)
+        // The archive is complete, and its document goes in the last step before the question.
+        handle.close = () => {
+          const closed = close()
+          closeZipJobsOf(OWNER)
+          return closed
+        }
+        return handle
+      },
+    })
+    const jobId = await openJob(OWNER, deps)
+    const outcome = expect(finishZipJob(jobId, OWNER, 'Folder.zip', deps)).rejects.toThrow(
+      'The ZIP job was destroyed'
+    )
+
+    await outcome
+    expect(deps.showSaveDialog).not.toHaveBeenCalled()
+    expect(await tempFilesIn(deps.tempDir)).toEqual([])
   })
 })
 

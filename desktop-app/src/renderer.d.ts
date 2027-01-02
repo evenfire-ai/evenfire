@@ -70,14 +70,13 @@ import {
   SessionLifecycleState,
   SessionMessagesQuery,
   SessionMessagesResult,
+  SessionRenewalState,
   SessionState,
   SessionsListQuery,
   SessionsListResult,
   SetHostModelResult,
   TaskProgressStreamEvent,
   TeamDirectoryResult,
-  TeamMember,
-  TeamSummary,
   TokenMetadata,
   WakeHostResult,
   WorkflowApprovalDecisionResult,
@@ -96,7 +95,8 @@ declare global {
         ) => () => void
       }
       auth: {
-        getSessionState: () => Promise<SessionState>
+        /** Brings back the session saved in this environment, unless `restore` is false. */
+        getSessionState: (options?: { restore?: boolean }) => Promise<SessionState>
         getSessionGeneration: () => Promise<number>
         getDependenciesHealth: () => Promise<{
           externalRestApi: { ok: boolean; detail?: string }
@@ -145,15 +145,25 @@ declare global {
         getDesktopReleaseStatus: () => Promise<DesktopReleaseStatus>
         getDesktopAppInfo: () => Promise<DesktopAppInfo>
         openDesktopRelease: (releaseUrl: string) => Promise<{ opened: true }>
-        onExternalLogout: (callback: () => void) => () => void
-        onSessionCleared: (callback: () => void) => () => void
-        logout: () => Promise<{ ok: true; sessionGeneration: number }>
+        /** Why the last session of this run of the app ended. `null` while somebody is signed in. */
+        getLastSessionExit: () => Promise<import('./sessionExit').SessionExit | null>
+        /** Whether an exit is under way, whoever asked for it. */
+        isSigningOut: () => Promise<boolean>
+        /** The same: now, and each time that changes. */
+        onSigningOut: (callback: (signingOut: boolean) => void) => () => void
+        /** `auth:sessionRenewal`. The state at start-up comes with `getSessionState`. */
+        onSessionRenewalChanged: (callback: (state: SessionRenewalState) => void) => () => void
+        /**
+         * Main replaces the window, so nobody hears the answer unless it fails. The next window
+         * goes on with `nextEnvironment`.
+         */
+        logout: (nextEnvironment?: {
+          externalRestApiBaseUrl: string
+          appName?: string
+        }) => Promise<void>
       }
       team: {
-        list: () => Promise<{ currentTeamId: string; items: TeamSummary[] }>
-        members: () => Promise<TeamMember[]>
         directory: () => Promise<TeamDirectoryResult>
-        initialDirectory: () => Promise<TeamDirectoryResult>
         switch: (teamId: string) => Promise<SessionState>
       }
       gfs: {
@@ -203,6 +213,7 @@ declare global {
         /**
          * Never rejects. `superseded`: the session the call started under is gone
          * (drop silently). `unavailable`: nothing to open (tell the user).
+         * `session_unconfirmed`: not known, because the session was not (say that).
          */
         resolveForNavigation: (uri: string) => Promise<
           | {
@@ -211,6 +222,7 @@ declare global {
             }
           | { status: 'superseded' }
           | { status: 'unavailable' }
+          | { status: 'session_unconfirmed' }
         >
         download: (
           uri: string,
@@ -541,8 +553,7 @@ declare global {
         decide: (
           approvalId: string,
           decision: 'approve' | 'deny',
-          note?: string,
-          options?: { teamId?: string | null }
+          note?: string
         ) => Promise<WorkflowApprovalDecisionResult>
       }
       notifications: {
@@ -812,6 +823,8 @@ declare global {
         toggleMaximize: () => Promise<void>
         close: () => Promise<void>
         showEditorClosePrompt: (promptId: string) => Promise<{ kind: 'resolve' | 'cancelled' }>
+        /** The user wanted to close the window, and its document refused. */
+        onEditorCloseRefused: (callback: () => void) => () => void
         cancelEditorClosePrompt: (promptId: string) => Promise<boolean>
         onVisibilityChange: (
           callback: (state: { visible: boolean; focused: boolean }) => void

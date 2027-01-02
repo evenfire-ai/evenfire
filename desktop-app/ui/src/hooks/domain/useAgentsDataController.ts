@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { AccessCatalog } from '../../../../src/types'
 import { desktopQueryKeys } from './queryKeys'
 
@@ -10,7 +11,7 @@ const EMPTY_AGENT_DISPLAY_BY_NAME: Record<string, string> = {}
 const EMPTY_MCP_SERVERS_BY_AGENT: Record<string, string[]> = {}
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 export function useAgentsDataController() {
@@ -28,6 +29,9 @@ export function useAgentsDataController() {
           queryKey: desktopQueryKeys.accessCatalog,
           queryFn: () => Promise.resolve(catalogInput),
           staleTime: 0,
+          // Main makes the request, and the start of the app waits for this: a network that drops
+          // at that moment has to fail it, not hold it until it is back.
+          networkMode: 'always',
         })
         return true
       } catch {
@@ -50,10 +54,6 @@ export function useAgentsDataController() {
     }
   }, [queryClient])
 
-  const reset = useCallback(() => {
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.accessCatalog })
-  }, [queryClient])
-
   return useMemo(
     () => ({
       loading: catalogQuery.fetchStatus === 'fetching' || catalogQuery.status === 'pending',
@@ -68,7 +68,6 @@ export function useAgentsDataController() {
       agentDisplayByName: catalogQuery.data?.agentDisplayByName ?? EMPTY_AGENT_DISPLAY_BY_NAME,
       refresh,
       refreshWithCatalog,
-      reset,
     }),
     [
       catalogQuery.data,
@@ -77,7 +76,6 @@ export function useAgentsDataController() {
       catalogQuery.status,
       refresh,
       refreshWithCatalog,
-      reset,
     ]
   )
 }

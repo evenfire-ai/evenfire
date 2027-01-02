@@ -25,6 +25,7 @@ let prompts: PluginConsentRequest[]
 /** What the fake user clicks on the next prompt. */
 let nextDecision: (request: PluginConsentRequest) => string[]
 let userId: string | null
+let envKey: string
 let sleeps: number[]
 
 function fakeSource(overrides: Partial<PluginSdkDataSource> = {}): PluginSdkDataSource {
@@ -85,6 +86,7 @@ async function build(source = fakeSource()): Promise<void> {
   sleeps = []
   nextDecision = request => request.rows.map(row => row.capability)
   userId = USER_ID
+  envKey = ENV_KEY
   store = new LocalConsentStore(path.join(tmpDir, 'consent'))
   audit = new PluginAuditLog(path.join(tmpDir, 'audit'))
   gate = new PluginConsentGate({
@@ -110,7 +112,7 @@ async function build(source = fakeSource()): Promise<void> {
     gate,
     limiter: new PluginRateLimiter(),
     audit,
-    getEnvKey: () => ENV_KEY,
+    getEnvKey: () => envKey,
     getUserId: () => userId,
   })
   pinPluginSurface({
@@ -377,5 +379,93 @@ describe('PluginSdkBroker — audit', () => {
     await broker.request(SENDER_ID, { v: 1, capability: 'identity.read' })
     const lines = await auditLines()
     expect(lines[0]).toMatchObject({ outcome: 'denied', consent: 'prompt_denied' })
+  })
+})
+
+describe('PluginSdkBroker — whoever is signed in', () => {
+  const read = () => broker.request(SENDER_ID, { v: 1, capability: 'identity.read' })
+  /** What main answers: whoever is inside when the provider asks. */
+  const whoIsInside = (until: () => Promise<void> = async () => undefined) =>
+    vi.fn(async () => {
+      const id = userId!
+      await until()
+      return { authenticated: true, me: { id, email: `${id}@example.test`, name: id } } as never
+    })
+  const held = () => {
+    let answer!: () => void
+    const until = new Promise<void>(resolve => (answer = resolve))
+    return { answer, getSessionState: whoIsInside(() => until) }
+  }
+
+  /** In the log of the one who asked, not of who is inside by then. */
+  async function expectRefusalOf(asker: string) {
+    const refused = (await auditLines()).filter(({ code }) => code === 'unauthenticated')
+    expect(refused).toMatchObject([
+      { userId: asker, capability: 'identity.read', outcome: 'error' },
+    ])
+    expect((await audit.read('otherenv-0123456789ab', { limit: 100 })).length).toBe(0)
+  }
+
+  it('blames who asked when a provider fails for who left', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    await build(
+      fakeSource({
+        getSessionState: async () => {
+          userId = 'user-2'
+          throw new Error('401')
+        },
+      })
+    )
+    expect(await read()).toMatchObject({ ok: false })
+    expect((await auditLines()).find(({ code }) => code === 'unavailable')?.userId).toBe(USER_ID)
+  })
+
+  it('does not give one the cached answer of another, nor that of another environment', async () => {
+    const getSessionState = whoIsInside()
+    await build(fakeSource({ getSessionState }))
+    expect(await read()).toMatchObject({ data: { email: 'user-1@example.test' } })
+    expect(await read()).toMatchObject({ data: { email: 'user-1@example.test' } })
+    expect(getSessionState).toHaveBeenCalledTimes(1)
+    userId = 'user-2'
+    expect(await read()).toMatchObject({ data: { email: 'user-2@example.test' } })
+    envKey = 'otherenv-0123456789ab'
+    expect(await read()).toMatchObject({ ok: true })
+    expect(getSessionState).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not keep an answer that an invalidation crossed', async () => {
+    const { answer, getSessionState } = held()
+    await build(fakeSource({ getSessionState }))
+    const asked = read()
+    await vi.waitFor(() => expect(getSessionState).toHaveBeenCalledOnce())
+    broker.invalidateCache()
+    answer()
+    expect(await asked).toMatchObject({ ok: true })
+    await read()
+    expect(getSessionState).toHaveBeenCalledTimes(2)
+  })
+
+  it('gives nothing to a request whose user left while the provider answered', async () => {
+    const { answer, getSessionState } = held()
+    await build(fakeSource({ getSessionState }))
+    const asked = read()
+    await vi.waitFor(() => expect(getSessionState).toHaveBeenCalledOnce())
+    userId = 'user-2'
+    envKey = 'otherenv-0123456789ab'
+    answer()
+    expect(await asked).toMatchObject({ ok: false, error: { code: 'unauthenticated' } })
+    await expectRefusalOf(USER_ID)
+  })
+
+  it('asks nothing in the name of who came in while the consent waited', async () => {
+    const getSessionState = whoIsInside()
+    await build(fakeSource({ getSessionState }))
+    nextDecision = request => {
+      userId = 'user-2'
+      return request.rows.map(row => row.capability)
+    }
+    expect(await read()).toMatchObject({ ok: false, error: { code: 'unauthenticated' } })
+    expect(getSessionState).not.toHaveBeenCalled()
+    await expectRefusalOf(USER_ID)
   })
 })

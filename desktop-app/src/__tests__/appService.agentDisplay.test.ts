@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { __setChatStoreBaseDirForTests } from '../chatStoreBinding.js'
 
@@ -41,7 +42,9 @@ describe('AppService.refreshAccessCatalog — agentDisplayByName fallback (R1-M4
 
   it('falls back to the identifier for an agent with no displayName and for displayName: ""', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', {
+      userId: '00000000-0000-4000-8000-000000000001',
+    })
     service.me = ME
     service.rpcTokenManager = {
       getOrIssue: vi.fn().mockResolvedValue({ token: 'rpc-token' }),

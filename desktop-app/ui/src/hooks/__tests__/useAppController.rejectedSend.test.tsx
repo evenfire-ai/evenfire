@@ -1948,6 +1948,7 @@ describe('useAppController: a send the server rejects', () => {
         const postsBefore = real.clerum.rpc.invokeHostMessage.mock.calls.length
         const staleWriter = real.draft.result.current[1]
         await act(async () => real.app.result.current.handleLogout())
+        await act(async () => real.app.result.current.loadSession())
         await waitFor(() => expect(real.app.result.current.isAuthenticated).toBe(false))
         if (pendingSend) {
           seen.add('sign out during held send')
@@ -2456,6 +2457,7 @@ describe('useAppController: a send the server rejects', () => {
       })
       await waitFor(() => expect(clerum.chat.removeMessages).toHaveBeenCalledTimes(1))
       await act(async () => app.result.current.handleLogout())
+      await act(async () => app.result.current.loadSession())
       await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
       const toastsBefore = app.result.current.toasts.length
       const messagesBefore = app.result.current.chatMessages
@@ -2532,6 +2534,7 @@ describe('useAppController: a send the server rejects', () => {
       })
       await waitFor(() => expect(clerum.chat.removeMessages).toHaveBeenCalledTimes(1))
       await act(async () => app.result.current.handleLogout())
+      await act(async () => app.result.current.loadSession())
       await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
       const toastsBefore = app.result.current.toasts.length
       await act(async () => {
@@ -3082,6 +3085,7 @@ describe('useAppController: a send the server rejects', () => {
     setComposerDraft('another-chat', 'draft written before the logout', AGENT)
     expect(getComposerDraft('another-chat', AGENT)).toBe('draft written before the logout')
     await act(async () => app.result.current.handleLogout())
+    await act(async () => app.result.current.loadSession())
     await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
     // Witness: the logout cleared the draft store.
     expect(getComposerDraft('another-chat', AGENT), 'draft of another chat').toBe('')

@@ -15,11 +15,13 @@
  * pinned to the dialog + DELETE behavior rather than the token lane.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { ApiError } from '../httpClient.js'
 
 // ── Hoisted mock refs ─────────────────────────────────────────────────────────
 const mocks = vi.hoisted(() => ({
+  envKey: 'test-env',
   showMessageBox: vi.fn(),
   getFocusedWindow: vi.fn<() => null | { id: number }>(),
   openExternal: vi.fn(),
@@ -42,6 +44,7 @@ vi.mock('electron', () => ({
 
 vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => null,
+  getActiveEnvKey: () => mocks.envKey,
   config: {
     rpcProxyBaseUrl: 'http://proxy',
     externalRestApiBaseUrl: 'http://rest',
@@ -95,7 +98,7 @@ const RPC_TOKEN = 'rpc-token'
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken('session-token')
   // Pin the token lane: these tests are about the dialog + DELETE, not minting.
   ;(
     svc as unknown as {
@@ -231,5 +234,79 @@ describe('AppService.requestMcpOauthAuthorize (spec 11 U3 — proactive connect 
     expect(mocks.showMessageBox).not.toHaveBeenCalled()
     expect(mocks.requestMcpOauthAuthorizeUrl).toHaveBeenCalledWith(RPC_TOKEN, SERVER, CTX)
     expect(mocks.openExternal).toHaveBeenCalledWith(AUTHORIZE_URL)
+  })
+})
+
+describe('a confirmation that outlives the session it was opened in', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.envKey = 'test-env'
+    mocks.getFocusedWindow.mockReturnValue(null)
+    mocks.deleteMcpOauthGrant.mockResolvedValue(undefined)
+  })
+  const disconnect = (svc: AppService) =>
+    svc.disconnectMcpServer(SERVER, HOST_REF, CTX, { shared: true })
+  const connect = (svc: AppService) =>
+    svc.requestMcpOauthAuthorize(SERVER, HOST_REF, CTX, { confirmShared: true })
+  /** Ana opens it, and it is confirmed with `by` signed in. */
+  async function confirmed(
+    act: (svc: AppService) => Promise<unknown>,
+    by: string | null,
+    envKey = 'test-env'
+  ) {
+    const svc = makeService()
+    const inside = svc as unknown as {
+      me: { id: string } | null
+      issueRpcTokenForHostRefs: ReturnType<typeof vi.fn>
+    }
+    inside.me = { id: 'ana' }
+    let confirm!: () => void
+    mocks.showMessageBox.mockReturnValue(
+      new Promise(resolve => (confirm = () => resolve({ response: 1 })))
+    )
+    const asked = act(svc)
+    await vi.waitFor(() => expect(mocks.showMessageBox).toHaveBeenCalledOnce())
+    inside.me = by === null ? null : { id: by }
+    mocks.envKey = envKey
+    confirm()
+    return { answer: await asked, tokens: inside.issueRpcTokenForHostRefs.mock.calls.length }
+  }
+
+  it.each(['bea', null])('disconnects nothing with %s signed in', async by => {
+    expect(await confirmed(disconnect, by)).toEqual({ answer: { confirmed: false }, tokens: 0 })
+    expect(mocks.deleteMcpOauthGrant).not.toHaveBeenCalled()
+  })
+
+  it.each(['bea', null])('connects nothing with %s signed in', async by => {
+    expect(await confirmed(connect, by)).toEqual({ answer: undefined, tokens: 0 })
+    expect(mocks.openExternal).not.toHaveBeenCalled()
+  })
+
+  it('does nothing for the same user in another environment', async () => {
+    expect(await confirmed(disconnect, 'ana', 'other-env')).toEqual({
+      answer: { confirmed: false },
+      tokens: 0,
+    })
+    expect(mocks.deleteMcpOauthGrant).not.toHaveBeenCalled()
+  })
+
+  it('goes on for the one who opened it', async () => {
+    expect(await confirmed(disconnect, 'ana')).toEqual({ answer: { confirmed: true }, tokens: 1 })
+  })
+})
+
+describe('an authorize URL that outlives the session that asked for it', () => {
+  it('is not opened with somebody else signed in', async () => {
+    vi.clearAllMocks()
+    const svc = makeService()
+    let answer!: (value: { authorizeUrl: string }) => void
+    mocks.requestMcpOauthAuthorizeUrl.mockReturnValue(new Promise(resolve => (answer = resolve)))
+    const asked = svc.requestMcpOauthAuthorize(SERVER, HOST_REF, CTX)
+    await vi.waitFor(() => expect(mocks.requestMcpOauthAuthorizeUrl).toHaveBeenCalledOnce())
+    // As every end of a session does.
+    ;(svc as unknown as { clearAuthenticatedSessionState(): void }).clearAuthenticatedSessionState()
+    answer({ authorizeUrl: AUTHORIZE_URL })
+    await expect(asked).rejects.toThrow('The session changed')
+    expect(mocks.openExternal).not.toHaveBeenCalled()
   })
 })

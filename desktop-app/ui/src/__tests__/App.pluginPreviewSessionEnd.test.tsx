@@ -6,6 +6,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
 import { App } from '@/App'
+import { sessionReloader } from './__fixtures__/sessionReloader'
 
 const USER_A = { id: 'user-a', email: 'a@clerum.io', name: 'A', teamId: null, teamName: null }
 const USER_B = { id: 'user-b', email: 'b@clerum.io', name: 'B', teamId: null, teamName: null }
@@ -80,11 +81,7 @@ function installBridge() {
   bridge.gfs.downloadPreview = downloadPreview
   let session: unknown = { authenticated: true, me: USER_A, sessionGeneration: 1 }
   bridge.auth.getSessionState = vi.fn(async () => session)
-  let sessionCleared: (() => void) | null = null
-  bridge.auth.onSessionCleared = vi.fn((listener: () => void) => {
-    sessionCleared = listener
-    return vi.fn()
-  })
+  const reloadSession = sessionReloader(bridge)
   return {
     downloadPreview,
     openFile: async (file: { uri: string; name: string }) => {
@@ -95,15 +92,10 @@ function installBridge() {
         await Promise.resolve()
       })
     },
-    // Main ended or replaced the session, so the renderer reloads the session state.
+    /** Another user signs in over this one, with no exit between them that replaces the window. */
     changeSession: async (next: unknown) => {
-      if (!sessionCleared) throw new Error('the App did not subscribe to the session notice')
-      const notify = sessionCleared
       session = next
-      await act(async () => {
-        notify()
-        await Promise.resolve()
-      })
+      await reloadSession()
     },
   }
 }
@@ -201,22 +193,6 @@ describe('App plugin GFS image preview across a session change', () => {
     return bridge
   }
 
-  it('does not carry the preview across a session end into another user', async () => {
-    const bridge = await openPreviewForUserA()
-
-    await bridge.changeSession({ authenticated: false, me: null, sessionGeneration: 2 })
-    await waitFor(() => expect(screen.queryByTestId('nav-files')).toBeNull())
-    expect(document.querySelector(DIALOG), 'signed out').toBeNull()
-
-    bridge.downloadPreview.mockClear()
-    await bridge.changeSession({ authenticated: true, me: USER_B, sessionGeneration: 3 })
-    await waitForAuthenticatedShell()
-    await settle()
-
-    expect(document.querySelector(DIALOG)).toBeNull()
-    expect(bridge.downloadPreview.mock.calls.filter(([uri]) => uri === A_FILE.uri)).toEqual([])
-  })
-
   it('closes the preview on a direct change to another user', async () => {
     const bridge = await openPreviewForUserA()
 
@@ -233,9 +209,8 @@ describe('App plugin GFS image preview across a session change', () => {
   it('still shows the next user their own file', async () => {
     const bridge = await openPreviewForUserA()
 
-    await bridge.changeSession({ authenticated: false, me: null, sessionGeneration: 2 })
-    await waitFor(() => expect(screen.queryByTestId('nav-files')).toBeNull())
-    await bridge.changeSession({ authenticated: true, me: USER_B, sessionGeneration: 3 })
+    await bridge.changeSession({ authenticated: true, me: USER_B, sessionGeneration: 2 })
+    await waitFor(() => expect(document.querySelector(DIALOG)).toBeNull())
     await waitForAuthenticatedShell()
     await settle()
 

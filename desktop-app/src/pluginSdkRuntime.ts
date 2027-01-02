@@ -34,6 +34,7 @@ import {
   unpinPluginSurfacesOfKind,
 } from './pluginSurfaceRegistry.js'
 import { PluginThemeStore } from './pluginThemeStore.js'
+import { shownNotifications } from './shownNotifications.js'
 
 type RuntimeDeps = {
   service: AppService
@@ -341,6 +342,8 @@ export class PluginSdkRuntime {
     const win = this.deps.getMainWindow()
     if (!win || win.isDestroyed()) return { opened: false, reason: 'unavailable' }
 
+    const userId = this.currentUserId()
+    const envKey = getActiveEnvKey()
     let resource
     try {
       resource = await this.deps.service.resolveGfsUri(link)
@@ -348,6 +351,9 @@ export class PluginSdkRuntime {
       console.warn('[PluginSDK] gfs.open resolve failed:', err)
       return { opened: false, reason: 'not_found' }
     }
+    // The window may be of somebody else by now.
+    if (this.currentUserId() !== userId || getActiveEnvKey() !== envKey)
+      return { opened: false, reason: 'unavailable' }
 
     this.sendToRenderer('pluginSdk:openGfsResource', {
       gfsUri: resource.gfsUri ?? link,
@@ -388,6 +394,8 @@ export class PluginSdkRuntime {
       return { delivered: false, reason: 'suppressed' }
     }
     if (!Notification.isSupported()) return { delivered: false, reason: 'unsupported' }
+    // An exit has taken the others away.
+    if (!this.currentUserId()) return { delivered: false, reason: 'failed' }
 
     // Mandatory attribution — a plugin must never be able to look like Evenfire
     // itself or like another plugin (spec §6.8, T13).
@@ -395,7 +403,9 @@ export class PluginSdkRuntime {
       title: `${input.pluginTitle} — ${input.title}`,
       ...(input.body ? { body: input.body } : {}),
     })
+    const sessionGoesOn = shownNotifications.add(notification)
     notification.on('click', () => {
+      if (!sessionGoesOn()) return
       const win = this.deps.getMainWindow()
       if (win && !win.isDestroyed()) {
         if (win.isMinimized()) win.restore()

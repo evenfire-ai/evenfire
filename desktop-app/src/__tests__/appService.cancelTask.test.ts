@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 // ── import after mocks are set up ────────────────────────────────────────────
 
 import { AppService } from '../appService.js'
@@ -7,6 +8,7 @@ import { AppService } from '../appService.js'
 
 vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => null,
+  getActiveEnvKey: () => 'test-env',
   config: {
     rpcProxyBaseUrl: 'http://proxy',
     externalRestApiBaseUrl: 'http://rest',
@@ -63,7 +65,9 @@ function makeService(): AppService {
   const svc = new AppService()
   // Inject a session token directly via the private field.
   // We access it via a cast to bypass TypeScript visibility.
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken('session-token', {
+    userId: '1',
+  })
   // issueRpcTokenForHostRefs requires a resolvable current team; with me.teamId
   // set it short-circuits without hitting authClient or switching teams.
   ;(svc as unknown as { me: unknown }).me = { id: 1, teamId: 'team-1' }
@@ -85,7 +89,7 @@ describe('AppService.cancelTask', () => {
     await svc.cancelTask('myhost', 'abc')
 
     expect(mockGetOrIssue).toHaveBeenCalledWith(
-      'session-token',
+      testSessionToken('session-token', { userId: '1' }),
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['myhost']
     )

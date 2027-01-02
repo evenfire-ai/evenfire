@@ -13,6 +13,8 @@ export type WindowTitleBarProps = {
   actions?: React.ReactNode
   actionsRef?: React.Ref<HTMLDivElement>
   leadingRef?: React.Ref<HTMLDivElement>
+  /** Everything but the controls of the window. */
+  contentInert?: boolean
 }
 
 export type TitlebarActionsPortalProps = {

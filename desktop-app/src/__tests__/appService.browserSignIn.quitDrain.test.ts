@@ -8,6 +8,8 @@ import {
   type RealTokenStoreHandle,
   cleanupBrowserSignInHarness,
   createBrowserSignInHarness,
+  redeemedSessionToken,
+  signedInRedeemRecord,
 } from '../../testSupport/browserSignInHarness.js'
 import { edgeResponse, readEdgeRecord } from '../../testSupport/edgeContractRecords.js'
 import { BROWSER_SIGN_IN_DEADLINE_MS } from '../browserSignIn.js'
@@ -41,7 +43,6 @@ afterAll(() => {
 const UNTIL_TURN_LIMIT = 200
 const METHODS_PATH = '/api/v1/auth/methods'
 const REDEEM_PATH = '/api/v1/oidc/desktop-sign-in/redeem'
-const REDEEM_SIGNED_IN = 'POST /api/v1/oidc/desktop-sign-in/redeem signed-in'
 /** Another environment's key, of the shape `tokenStore.ts:76` requires, for the deferring op. */
 const DEFERRING_ENV_KEY = 'quit_drain-0123456789ab'
 
@@ -82,11 +83,6 @@ function recordedCode(): string {
   const { code } = readEdgeRecord('POST /api/v1/oidc/profile-flow/complete desktop-code-issued')
     .body as { code: string }
   return code
-}
-
-/** The session token the edge recorded for `signed-in`. */
-function recordedSessionToken(): string {
-  return (readEdgeRecord(REDEEM_SIGNED_IN).body as { token: string }).token
 }
 
 /** A code link from PR 2's builder, as the Profile UI sends it. */
@@ -412,16 +408,14 @@ describe('browser sign-in under the macOS quit drain', () => {
     // The install op goes on during the deferral and reaches its token write
     // (`installAuthenticatedLogin`'s `tokenStore.setSessionToken`), which queues behind closed
     // admission: the store is called, the keychain is not.
-    held.release(
-      run.point === 'redeem' ? edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)) : undefined
-    )
+    held.release(run.point === 'redeem' ? edgeResponse(signedInRedeemRecord()) : undefined)
     await until(
       harness,
       () => harness.tokenWrites.length > 0,
       `${label}: the install's token write`
     )
     await harness.drain({ owner: false })
-    const token = recordedSessionToken()
+    const token = redeemedSessionToken()
     const account = accountOf(store.activeEnvKey)
     expect(
       harness.tokenWrites.map(record => record.value),
@@ -513,7 +507,7 @@ describe('browser sign-in under the macOS quit drain', () => {
     // restores the session (E15).
     write.release()
     const atExit = await exit
-    expect(atExit.saved).toBe(recordedSessionToken())
+    expect(atExit.saved).toBe(redeemedSessionToken())
     expectSafetyAndCost(harness, attempt, atExit.records, 'A3-72')
   })
 

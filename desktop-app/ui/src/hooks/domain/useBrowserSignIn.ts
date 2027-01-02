@@ -6,6 +6,7 @@ import {
 } from '@constants/browserSignIn'
 import { errorClass } from '@lib/errorClass'
 import { ipcErrorCode } from '@lib/ipcErrorCode'
+import { SIGN_IN_UNSUPPORTED_SERVER, SIGN_IN_UPGRADE_REQUIRED } from '@lib/signInFailure'
 import { newerBrowserSignInSnapshot } from '../../../../src/browserSignInModel'
 import type { BrowserSignInSnapshot, BrowserSignInStartResult } from '../../../../src/types'
 import type { Tone } from '../../uiTypes'
@@ -50,6 +51,10 @@ function outcomeStatus(snapshot: EndedSnapshot): { message: string; tone: Tone }
           return { message: BROWSER_SIGN_IN_OUTCOME_COPY.unavailable, tone: 'error' }
         case 'no_longer_available':
           return { message: BROWSER_SIGN_IN_OUTCOME_COPY.noLongerAvailable, tone: 'error' }
+        case 'upgrade_required':
+          return { message: SIGN_IN_UPGRADE_REQUIRED, tone: 'error' }
+        case 'unsupported_server':
+          return { message: SIGN_IN_UNSUPPORTED_SERVER, tone: 'error' }
         default:
           // No reason, or `environment_changed`: the generic failure (design §10.1).
           return { message: BROWSER_SIGN_IN_OUTCOME_COPY.failed, tone: 'error' }

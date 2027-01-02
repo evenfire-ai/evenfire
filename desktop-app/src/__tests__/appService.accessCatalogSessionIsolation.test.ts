@@ -9,6 +9,7 @@ import {
   testSessionMe,
   testTeamSwitchResult,
 } from '../../testSupport/authTestFixtures.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(async () => {
   vi.useRealTimers()
@@ -24,7 +25,6 @@ type App = {
   accessCatalog: Catalog | null
   rpcTokenManager: unknown
   passwordLogin(email: string, password: string): Promise<unknown>
-  listPendingWorkflowApprovals(limit?: number): Promise<unknown[]>
   listWorkflows(): Promise<unknown>
   switchTeam(teamId: string): Promise<unknown>
   logout(): Promise<number>
@@ -60,9 +60,11 @@ async function setup(
     started: ReturnType<typeof deferred<void>>
   }> = []
   const app = service as unknown as App
-  const teamOf = (token: string) => (token === 'synthetic-session-team-b' ? 'team-b' : 'team-a')
+  const teamOf = (token: string) =>
+    token === testSessionToken('synthetic-session-team-b') ? 'team-b' : 'team-a'
   const heldInTeamB = (token: string) => {
-    if (token !== 'synthetic-session-team-b') return Promise.resolve({ items: [] })
+    if (token !== testSessionToken('synthetic-session-team-b'))
+      return Promise.resolve({ items: [] })
     hopStarted.resolve()
     return hopOperation.promise
   }
@@ -78,22 +80,25 @@ async function setup(
     passwordLogin: vi
       .fn()
       .mockResolvedValue(
-        testLoginResult('synthetic-session-a', options.homeWithoutTeam ? home : meA)
+        testLoginResult(
+          testSessionToken('synthetic-session-a'),
+          options.homeWithoutTeam ? home : meA
+        )
       ),
     switchTeam: vi.fn(async (_token: string, teamId: string) => {
       switchCalls.push(teamId)
-      return testTeamSwitchResult(teamId, `synthetic-session-${teamId}`)
+      return testTeamSwitchResult(teamId, testSessionToken(`synthetic-session-${teamId}`))
     }),
     getMe: vi.fn(async (token: string) => {
-      if (options.pauseTeamBGetMe && token === 'synthetic-session-team-b') {
+      if (options.pauseTeamBGetMe && token === testSessionToken('synthetic-session-team-b')) {
         teamBGetMeStarted.resolve()
         await teamBGetMe.promise
       }
-      if (options.pauseRestoreGetMe && token === 'synthetic-session-team-a') {
+      if (options.pauseRestoreGetMe && token === testSessionToken('synthetic-session-team-a')) {
         restoreGetMeStarted.resolve()
         await restoreGetMe.promise
       }
-      if (options.homeWithoutTeam && token === 'synthetic-session-a') return home
+      if (options.homeWithoutTeam && token === testSessionToken('synthetic-session-a')) return home
       return teamOf(token) === 'team-a' ? meA : meB
     }),
     listTeams: vi.fn(async () => ({
@@ -103,7 +108,6 @@ async function setup(
         { id: 'team-b', name: 'Team B' },
       ],
     })),
-    listPendingWorkflowApprovals: vi.fn(heldInTeamB),
     listWorkflows: vi.fn(heldInTeamB),
     getMyContexts: vi.fn(async () => ({ contextIds: [] })),
     getMyAgents: vi.fn(async (token: string) => {
@@ -165,20 +169,15 @@ const settled = (promise: Promise<Catalog>) =>
   )
 
 describe('access catalog: the session is read while it is being replaced', () => {
-  it.each([
-    ['listPendingWorkflowApprovals', 'refreshAccessCatalog'],
-    ['listWorkflows', 'refreshAccessCatalog'],
-    ['listPendingWorkflowApprovals', 'getAccessCatalog'],
-  ] as const)(
-    'a catalog requested while a %s hop is open is built from the home session (%s)',
-    async (hopSource, entry) => {
+  it.each(['refreshAccessCatalog', 'getAccessCatalog'] as const)(
+    'a catalog requested while a listWorkflows hop is open is built from the home session (%s)',
+    async entry => {
       const { app, hopOperation, hopStarted, teamAgentsTokens } = await setup()
-      const hop =
-        hopSource === 'listWorkflows' ? app.listWorkflows() : app.listPendingWorkflowApprovals(20)
+      const hop = app.listWorkflows()
       await hopStarted.promise
       expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
         me: 'team-b',
-        token: 'synthetic-session-team-b',
+        token: testSessionToken('synthetic-session-team-b'),
       })
       const generation = app.sessionGeneration
       const pending = app[entry]()
@@ -187,7 +186,7 @@ describe('access catalog: the session is read while it is being replaced', () =>
       hopOperation.resolve({ items: [] })
       await hop
       const catalog = await pending
-      expect(teamAgentsTokens).toEqual(['synthetic-session-team-a'])
+      expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-team-a')])
       expect(catalog.teamId).toBe('team-a')
       expect(catalog.agentNames).toEqual(['direct-agent', 'team-a-agent'])
       expect(app.accessCatalog?.teamId).toBe('team-a')
@@ -199,20 +198,20 @@ describe('access catalog: the session is read while it is being replaced', () =>
     const { app, hopOperation, teamBGetMe, teamBGetMeStarted, teamAgentsTokens } = await setup({
       pauseTeamBGetMe: true,
     })
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     await teamBGetMeStarted.promise
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
       me: 'team-a',
-      token: 'synthetic-session-team-b',
+      token: testSessionToken('synthetic-session-team-b'),
     })
     const pending = app.refreshAccessCatalog()
     await yieldToPendingWork()
     expect(teamAgentsTokens).toEqual([])
     teamBGetMe.resolve()
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     const catalog = await pending
-    expect(teamAgentsTokens).toEqual(['synthetic-session-team-a'])
+    expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-team-a')])
     expect(catalog.teamId).toBe('team-a')
     expect(catalog.agentNames).toEqual(['direct-agent', 'team-a-agent'])
   })
@@ -220,21 +219,21 @@ describe('access catalog: the session is read while it is being replaced', () =>
   it('a catalog requested while the hop restore is half applied is built from the home session', async () => {
     const { app, hopOperation, hopStarted, restoreGetMe, restoreGetMeStarted, teamAgentsTokens } =
       await setup({ pauseRestoreGetMe: true })
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     await hopStarted.promise
     hopOperation.resolve({ items: [] })
     await restoreGetMeStarted.promise
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
       me: 'team-b',
-      token: 'synthetic-session-team-a',
+      token: testSessionToken('synthetic-session-team-a'),
     })
     const pending = app.refreshAccessCatalog()
     await yieldToPendingWork()
     expect(teamAgentsTokens).toEqual([])
     restoreGetMe.resolve()
-    await approvals
+    await workflows
     const catalog = await pending
-    expect(teamAgentsTokens).toEqual(['synthetic-session-team-a'])
+    expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-team-a')])
     expect(catalog.teamId).toBe('team-a')
     expect(catalog.agentNames).toEqual(['direct-agent', 'team-a-agent'])
   })
@@ -247,7 +246,7 @@ describe('access catalog: the session is read while it is being replaced', () =>
     await teamBGetMeStarted.promise
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
       me: 'team-a',
-      token: 'synthetic-session-team-b',
+      token: testSessionToken('synthetic-session-team-b'),
     })
     const pending = app.refreshAccessCatalog()
     await yieldToPendingWork()
@@ -256,7 +255,7 @@ describe('access catalog: the session is read while it is being replaced', () =>
     await switching
     const catalog = await pending
     expect(app.me?.teamId).toBe('team-b')
-    expect(teamAgentsTokens).toEqual(['synthetic-session-team-b'])
+    expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-team-b')])
     expect(catalog.teamId).toBe('team-b')
     expect(catalog.agentNames).toEqual(['direct-agent', 'team-b-agent'])
   })
@@ -268,23 +267,23 @@ describe('access catalog: a build in flight delays nothing else', () => {
     const { gate, started } = holdNextBuild()
     const pending = app.refreshAccessCatalog()
     await started.promise // the build is in flight, held in its team-agents request
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     // The hop's operation starts while the build is still held.
     expect(await settlesWithin(hopStarted.promise)).toBe(true)
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
       me: 'team-b',
-      token: 'synthetic-session-team-b',
+      token: testSessionToken('synthetic-session-team-b'),
     })
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     // The hop closed with a new home token; the build still holds the earlier one.
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
       me: 'team-a',
-      token: 'synthetic-session-team-a',
+      token: testSessionToken('synthetic-session-team-a'),
     })
     gate.resolve()
     const catalog = await pending
-    expect(teamAgentsTokens).toEqual(['synthetic-session-a'])
+    expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-a')])
     expect(catalog.teamId).toBe('team-a')
     expect(catalog.agentNames).toEqual(['direct-agent', 'team-a-agent'])
     expect(app.accessCatalog?.teamId).toBe('team-a')
@@ -295,15 +294,15 @@ describe('access catalog: a build in flight delays nothing else', () => {
     const { gate, started } = holdNextBuild()
     const pending = app.refreshAccessCatalog()
     await started.promise
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     expect(await settlesWithin(hopStarted.promise)).toBe(true)
     gate.resolve() // the build finishes while the hop is open
     await yieldToPendingWork()
     expect(app.me?.teamId).toBe('team-b') // the hop is still open
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     const catalog = await pending
-    expect(teamAgentsTokens).toEqual(['synthetic-session-a'])
+    expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-a')])
     expect(catalog.teamId).toBe('team-a')
     expect(catalog.agentNames).toEqual(['direct-agent', 'team-a-agent'])
     expect(app.accessCatalog?.teamId).toBe('team-a')
@@ -325,7 +324,7 @@ describe('access catalog: a build in flight delays nothing else', () => {
     await started.promise
     const rpc = app.issueRpcTokenForHostRefs(['host:invoke'], ['team-a-agent'])
     expect(await settlesWithin(rpc)).toBe(true)
-    expect(issued).toEqual(['synthetic-session-a'])
+    expect(issued).toEqual([testSessionToken('synthetic-session-a')])
     gate.resolve()
     const catalog = await pending
     expect(catalog.teamId).toBe('team-a')
@@ -362,7 +361,7 @@ describe('access catalog: a build in flight delays nothing else', () => {
     })
     expect({ team: app.me?.teamId ?? null, token: app.sessionToken }).toEqual({
       team: null,
-      token: 'synthetic-session-a',
+      token: testSessionToken('synthetic-session-a'),
     })
     const generation = app.sessionGeneration
     const { gate, started } = holdNextBuild()
@@ -370,22 +369,25 @@ describe('access catalog: a build in flight delays nothing else', () => {
     await started.promise // the build for the session with no team is in flight
     // The hops: into team-a with nothing to restore, then into team-b and back
     // to team-a.
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     await hopStarted.promise
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     // Witness: the team moved and the generation did not, so only the team
     // comparison can tell the build's session from the current one.
     expect({
       team: app.me?.teamId,
       token: app.sessionToken,
       generation: app.sessionGeneration,
-    }).toEqual({ team: 'team-a', token: 'synthetic-session-team-a', generation })
+    }).toEqual({ team: 'team-a', token: testSessionToken('synthetic-session-team-a'), generation })
     gate.resolve()
     const catalog = await pending
     expect(catalog.teamId).toBe('team-a')
     expect(app.accessCatalog?.teamId).toBe('team-a')
-    expect(userAgentsTokens).toEqual(['synthetic-session-a', 'synthetic-session-team-a'])
+    expect(userAgentsTokens).toEqual([
+      testSessionToken('synthetic-session-a'),
+      testSessionToken('synthetic-session-team-a'),
+    ])
   })
 })
 
@@ -400,7 +402,10 @@ describe('access catalog: the session is replaced during a build', () => {
     gate.resolve()
     const catalog = await pending
     // One build with the old session, then exactly one rebuild with the new one.
-    expect(teamAgentsTokens).toEqual(['synthetic-session-a', 'synthetic-session-team-b'])
+    expect(teamAgentsTokens).toEqual([
+      testSessionToken('synthetic-session-a'),
+      testSessionToken('synthetic-session-team-b'),
+    ])
     expect(catalog.teamId).toBe('team-b')
     expect(catalog.agentNames).toEqual(['direct-agent', 'team-b-agent'])
     expect(app.accessCatalog?.teamId).toBe('team-b')
@@ -417,7 +422,7 @@ describe('access catalog: the session is replaced during a build', () => {
     // Witness that the build ran to its end: its team-agents request was made
     // and released, and the request settled.
     expect(await pending).toEqual({ rejected: expect.stringContaining('stale_auth_epoch') })
-    expect(teamAgentsTokens).toEqual(['synthetic-session-a'])
+    expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-a')])
     expect(app.accessCatalog).toBeNull()
   })
 
@@ -429,14 +434,18 @@ describe('access catalog: the session is replaced during a build', () => {
     expect(await settlesWithin(app.logout())).toBe(true)
     const otherUser = testSessionMe({ id: 'user-b', email: 'user-b@example.test', name: 'User B' })
     Object.assign(app.authClient as object, {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-b', otherUser)),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(
+          testLoginResult(testSessionToken('synthetic-session-b', { userId: 'user-b' }), otherUser)
+        ),
     })
     await app.passwordLogin('user-b@example.test', 'synthetic-password')
-    expect(app.me?.id).toBe('user-b') // witness: the other user is signed in
+    expect(app.me?.id).toBe(sessionUuid('user-b')) // witness: the other user is signed in
     gate.resolve()
     expect(await pending).toEqual({ rejected: expect.stringContaining('stale_auth_epoch') })
     // One build, with the first user's token; no request was made for the other user.
-    expect(teamAgentsTokens).toEqual(['synthetic-session-a'])
+    expect(teamAgentsTokens).toEqual([testSessionToken('synthetic-session-a')])
     expect(app.accessCatalog).toBeNull()
   })
 
@@ -453,7 +462,10 @@ describe('access catalog: the session is replaced during a build', () => {
     expect(await settlesWithin(app.switchTeam('team-a'))).toBe(true)
     second.gate.resolve()
     expect(await pending).toEqual({ rejected: expect.stringContaining('stale_auth_epoch') })
-    expect(teamAgentsTokens).toEqual(['synthetic-session-a', 'synthetic-session-team-b'])
+    expect(teamAgentsTokens).toEqual([
+      testSessionToken('synthetic-session-a'),
+      testSessionToken('synthetic-session-team-b'),
+    ])
     expect(app.accessCatalog).toBeNull()
   })
 
@@ -467,18 +479,23 @@ describe('access catalog: the session is replaced during a build', () => {
     Object.assign(app.authClient as object, {
       passwordLogin: vi
         .fn()
-        .mockResolvedValue(testLoginResult('synthetic-session-a2', testSessionMe())),
+        .mockResolvedValue(
+          testLoginResult(testSessionToken('synthetic-session-a2'), testSessionMe())
+        ),
     })
     await app.passwordLogin('user-a@example.test', 'synthetic-password')
     expect({ id: app.me?.id, team: app.me?.teamId, token: app.sessionToken }).toEqual({
       id: testSessionMe().id,
       team: 'team-a',
-      token: 'synthetic-session-a2',
+      token: testSessionToken('synthetic-session-a2'),
     })
     expect(app.sessionGeneration).toBeGreaterThan(generation)
     gate.resolve()
     const catalog = await pending
-    expect(teamAgentsTokens).toEqual(['synthetic-session-a', 'synthetic-session-a2'])
+    expect(teamAgentsTokens).toEqual([
+      testSessionToken('synthetic-session-a'),
+      testSessionToken('synthetic-session-a2'),
+    ])
     expect(catalog.teamId).toBe('team-a')
     expect(app.accessCatalog?.teamId).toBe('team-a')
   })

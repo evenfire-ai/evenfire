@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { classifyGfsDeepLinkActivation } from '@lib/gfsDeepLinkState'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { GfsDeepLinkActivationOptions } from './useGfsDeepLink.types'
 
 /** Activates the confirmed GFS link, or acknowledges one that went stale. */
@@ -45,10 +46,7 @@ export function useGfsDeepLinkActivation({
       refs.activeGfsDeepLinkRef.current = null
       setActiveGfsDeepLink(null)
       void acknowledgeGfsDeepLink(pending.id)
-      vm.pushToast(
-        `Could not open EvenDrive link: ${error instanceof Error ? error.message : String(error)}`,
-        'error'
-      )
+      vm.pushToast(`Could not open EvenDrive link: ${userErrorMessage(error)}`, 'error')
     }
   }, [
     acknowledgeGfsDeepLink,

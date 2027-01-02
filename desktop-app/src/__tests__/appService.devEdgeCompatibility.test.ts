@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { getActiveEnvKey, getActiveLegacyEnvKeys } from '../config.js'
 
@@ -27,7 +28,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-const SAVED_TOKEN = 'synthetic-saved-session-token'
+const SAVED_TOKEN = testSessionToken('synthetic-saved-session-token')
 
 /**
  * Startup restore (`initialize()` -> `restoreSavedSession`) against each edge a
@@ -40,21 +41,23 @@ async function restoreAgainst(response: () => Response) {
   vi.stubGlobal('fetch', fetchSpy)
   const tokenStore = {
     getSessionToken: vi.fn().mockResolvedValue(SAVED_TOKEN),
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   }
   const service = new AppService({ tokenStore: tokenStore as never })
 
   const session = await service.initialize()
 
-  // Witness: the restore asked /me exactly once, with the saved token. Startup also asks the
-  // public desktop environment endpoint for the Profile UI origin; nothing else is requested.
+  // Witness: the restore asked /me exactly once, with the saved token. A refusal is checked with one
+  // renewal. Startup also asks the public desktop environment endpoint for the Profile UI origin.
   const calls = fetchSpy.mock.calls as unknown as Array<[string, RequestInit]>
-  const meCalls = calls.filter(([url]) => url === 'https://api.example.test/api/v1/me')
+  const sentTo = (path: string) =>
+    calls.filter(([url]) => url === `https://api.example.test/api/v1${path}`)
+  const meCalls = sentTo('/me')
   expect(meCalls).toHaveLength(1)
-  expect(calls.filter(([url]) => url !== 'https://api.example.test/api/v1/me')).toEqual(
-    calls.filter(([url]) => url === 'https://api.example.test/api/v1/desktop/environment')
-  )
+  const renewals = sentTo('/auth/session/renew')
+  expect(renewals).toHaveLength(response().status === 401 ? 1 : 0)
+  expect(calls).toHaveLength(1 + renewals.length + sentTo('/desktop/environment').length)
   const [url, init] = meCalls[0]!
   expect(url).toBe('https://api.example.test/api/v1/me')
   expect(init.method).toBe('GET')

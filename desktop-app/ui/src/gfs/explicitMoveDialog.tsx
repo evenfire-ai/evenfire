@@ -8,6 +8,7 @@ import {
 } from '@hooks/domain/queryKeys'
 import { assertGfsAuthorityRetryAllowed } from '@lib/gfsAuthorityQueryPolicy'
 import { hasGfsMoveSourcePermissions } from '@lib/gfsMovePermissions'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { GfsDragSource } from './dragSession.types'
 import type {
   GfsExplicitMoveCommitDeps,
@@ -19,7 +20,7 @@ import { runGfsMoveCommit } from './moveCommitRunner'
 import { GfsMoveDialog } from './moveDialog'
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /**

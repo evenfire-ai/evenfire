@@ -10,6 +10,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../testSupport/appService.nativeCommitTestHarness'
+import { sessionUuid, testSessionToken } from '../../../testSupport/sessionTokens'
 
 const frames: Array<{ callback: FrameRequestCallback; stack: string }> = []
 let shortcutCommand: ((commandId: string, source: string) => void) | null = null
@@ -364,16 +365,62 @@ describe('PR1087 App-root native visibility owners', () => {
     expect((window.clerum as any).sandboxUi.setVisible).toHaveBeenLastCalledWith(false)
   })
 
-  it('joins the real environment-setup producer and App-root dialog with SandboxUiPage', async () => {
+  it('covers the app, the controls of its title bar and the native view while an exit is under way', async () => {
+    compactMedia(false)
+    let tellSigningOut!: (signingOut: boolean) => void
+    const { clerum } = window as any
+    // Its dialog would hide the view too.
+    clerum.auth.getDesktopReleaseStatus.mockReturnValue(new Promise(() => {}))
+    clerum.auth.onSigningOut = vi.fn((listener: typeof tellSigningOut) => {
+      tellSigningOut = listener
+      return vi.fn()
+    })
+    renderApp()
+    for (let pass = 0; pass < 8 && !screen.queryByTestId('nav-files'); pass += 1) {
+      await flushFrames()
+      await act(async () => Promise.resolve())
+    }
+    fireEvent.click(await screen.findByTestId('nav-sandbox-ui'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Alpha' }))
+    const shown = async (visible: boolean) => {
+      await flushFrames()
+      expect(clerum.sandboxUi.setVisible).toHaveBeenLastCalledWith(visible)
+    }
+    await waitFor(() => shown(true))
+    const inert = () => ({
+      app: document.querySelector('.app-root')!.hasAttribute('inert'),
+      search: document.querySelector('.window-titlebar__actions')!.hasAttribute('inert'),
+      navigation: document.querySelector('.window-titlebar__leading')!.hasAttribute('inert'),
+      closeWindow: screen.getByLabelText('Close window').closest('[inert]') !== null,
+    })
+
+    act(() => tellSigningOut(true))
+    const overlay = await screen.findByRole('dialog', { name: 'Signing out…' })
+    expect(document.activeElement).toBe(overlay)
+    expect(inert()).toEqual({ app: true, search: true, navigation: true, closeWindow: false })
+    await waitFor(() => shown(false))
+    act(() => shortcutCommand!('commands.open', 'host'))
+    expect(screen.getAllByRole('dialog', { hidden: true })).toEqual([overlay])
+
+    // The change of environment behind it did not happen.
+    act(() => tellSigningOut(false))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(Object.values(inert())).not.toContain(true)
+    await waitFor(() => shown(true))
+    act(() => shortcutCommand!('commands.open', 'host'))
+    expect(await screen.findByRole('dialog')).toBeTruthy()
+  })
+
+  it('keeps the native view hidden from the question about another environment to the end of the sign-out', async () => {
     compactMedia(false)
     const native = await createNativeCommitTestHarness()
     const producer = native.service as any
     const newRest = 'https://api-c.example.test'
     producer.authClient = {
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'synthetic-session-a',
+        token: testSessionToken('synthetic-session-a', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'test@clerum.io',
           name: 'Test User',
           picture: null,
@@ -421,17 +468,12 @@ describe('PR1087 App-root native visibility owners', () => {
     expect((window.clerum as any).sandboxUi.setVisible).toHaveBeenLastCalledWith(false)
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign out and switch' }))
-    expect(await screen.findByText('Add desktop environment?')).toBeTruthy()
+    expect(await screen.findByRole('dialog', { name: 'Signing out…' })).toBeTruthy()
     await act(async () => {
       await environmentHandoff
     })
-    await waitFor(() => expect((window.clerum as any).sandboxUi.close).toHaveBeenCalled())
-    const sandboxCloseIndex = visibilityLifecycleEvents.indexOf('close')
-    expect(sandboxCloseIndex).toBeGreaterThanOrEqual(0)
-    expect(visibilityLifecycleEvents.slice(sandboxCloseIndex + 1)).not.toContain('visible:true')
-
-    fireEvent.click(screen.getByRole('button', { name: 'Add environment' }))
-    expect(await screen.findByText('Environment saved')).toBeTruthy()
-    expect(visibilityLifecycleEvents.slice(sandboxCloseIndex + 1)).not.toContain('visible:true')
+    // It stays hidden until the window goes away.
+    expect(producer.getCachedUserId()).toBeNull()
+    await waitFor(() => expect(visibilityLifecycleEvents.at(-1)).toBe('visible:false'))
   })
 })

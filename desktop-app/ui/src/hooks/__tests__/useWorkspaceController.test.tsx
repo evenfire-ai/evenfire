@@ -349,11 +349,6 @@ describe('useWorkspaceController', () => {
       "Sign-in isn't available right now. Please try again in a moment.",
     ],
     [
-      '426',
-      'Error: 426 Upgrade Required: desktop_update_required httpStatus=426',
-      'Login failed. Check your email and password.',
-    ],
-    [
       'a 400 whose body names 410',
       'Error: 400 Bad Request: {"error":"code 410 invitation_expired"} httpStatus=400',
       'Login failed. Check your email and password.',

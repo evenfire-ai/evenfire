@@ -50,11 +50,13 @@ export type BrokerDeps = {
   now?: () => number
 }
 
+type Asker = { envKey: string; userId: string }
 type CacheEntry = { value: unknown; expiresAt: number }
 
 export class PluginSdkBroker {
   private readonly now: () => number
   private readonly cache = new Map<string, CacheEntry>()
+  private invalidations = 0
 
   constructor(private readonly deps: BrokerDeps) {
     this.now = deps.now ?? (() => Date.now())
@@ -64,9 +66,11 @@ export class PluginSdkBroker {
     surface: PinnedPluginSurface | null,
     capability: string,
     outcome: AuditOutcome,
-    extra: Partial<AuditEntry> = {}
+    extra: Partial<AuditEntry> = {},
+    /** Who asked. By the time of writing, somebody else may be signed in. */
+    asker?: Asker
   ): Promise<void> {
-    const userId = this.deps.getUserId() ?? 'anonymous'
+    const userId = asker?.userId ?? this.deps.getUserId() ?? 'anonymous'
     const entry: AuditEntry = {
       ts: new Date(this.now()).toISOString(),
       userId,
@@ -76,7 +80,7 @@ export class PluginSdkBroker {
       ...(surface ? { surface: surface.surface } : {}),
       ...extra,
     }
-    await this.deps.audit.append(this.deps.getEnvKey(), entry)
+    await this.deps.audit.append(asker?.envKey ?? this.deps.getEnvKey(), entry)
   }
 
   /**
@@ -240,11 +244,23 @@ export class PluginSdkBroker {
       capabilities: [capability],
     })
     if (outcome.granted[capability] !== true) {
-      await this.writeAudit(surface, capability, 'denied', { consent: outcome.source[capability] })
+      await this.writeAudit(
+        surface,
+        capability,
+        'denied',
+        { consent: outcome.source[capability] },
+        grantKey
+      )
       return sdkError('permission_denied', 'the user has not granted this permission', true)
     }
 
-    const cacheKey = `${surface.pluginId}::${capability}::${JSON.stringify(params)}`
+    // The consent may have waited for the user. From here on, a provider would use the token of
+    // whoever is signed in by now.
+    const isStillTheirs = () =>
+      this.deps.getUserId() === userId && this.deps.getEnvKey() === grantKey.envKey
+    if (!isStillTheirs()) return this.refuseWhoLeft(surface, capability, grantKey)
+
+    const cacheKey = `${surface.pluginId}::${JSON.stringify([grantKey.envKey, userId, capability, params])}`
     if (descriptor.cacheTtlMs > 0) {
       const hit = this.cache.get(cacheKey)
       if (hit && hit.expiresAt > this.now()) {
@@ -259,6 +275,7 @@ export class PluginSdkBroker {
       }
     }
 
+    const invalidations = this.invalidations
     let value: unknown
     try {
       value = await descriptor.run(
@@ -271,24 +288,27 @@ export class PluginSdkBroker {
         params
       )
     } catch (err) {
-      return this.mapProviderError(surface, capability, err)
+      return this.mapProviderError(surface, capability, err, grantKey)
     }
 
     // Revocation can land while a provider call is in flight. Fail closed: the
     // user said no between the check and the answer, so the answer is not theirs
     // to receive.
     if (!(await this.deps.gate.isGranted(grantKey))) {
-      await this.writeAudit(surface, capability, 'revoked_mid_flight')
+      await this.writeAudit(surface, capability, 'revoked_mid_flight', {}, grantKey)
       return sdkError('permission_revoked', 'this permission was revoked', true)
     }
 
+    if (!isStillTheirs()) return this.refuseWhoLeft(surface, capability, grantKey)
+
     const serialized = JSON.stringify(value ?? null)
     if (Buffer.byteLength(serialized, 'utf8') > descriptor.limits.maxResponseBytes) {
-      await this.writeAudit(surface, capability, 'error', { code: 'payload_too_large' })
+      await this.writeAudit(surface, capability, 'error', { code: 'payload_too_large' }, grantKey)
       return sdkError('payload_too_large', 'the result is too large to return', false)
     }
 
-    if (descriptor.cacheTtlMs > 0) {
+    // An answer that an invalidation crossed is of before it.
+    if (descriptor.cacheTtlMs > 0 && this.invalidations === invalidations) {
       this.cache.set(cacheKey, { value, expiresAt: this.now() + descriptor.cacheTtlMs })
     }
     await this.finishAllowed(surface, capability, grantKey, value, outcome.source[capability])
@@ -306,27 +326,40 @@ export class PluginSdkBroker {
     if (descriptor?.requiresConsent) {
       await this.deps.store.touch(grantKey).catch(() => undefined)
     }
-    await this.writeAudit(surface, capability, 'allowed', {
-      consent,
-      shape: shapeOf(value),
-    })
+    await this.writeAudit(
+      surface,
+      capability,
+      'allowed',
+      { consent, shape: shapeOf(value) },
+      grantKey
+    )
+  }
+
+  private async refuseWhoLeft(
+    surface: PinnedPluginSurface,
+    capability: string,
+    asker: Asker
+  ): Promise<PluginSdkResponse> {
+    await this.writeAudit(surface, capability, 'error', { code: 'unauthenticated' }, asker)
+    return sdkError('unauthenticated', 'the session ended', true)
   }
 
   private async mapProviderError(
     surface: PinnedPluginSurface,
     capability: string,
-    err: unknown
+    err: unknown,
+    asker: Asker
   ): Promise<PluginSdkResponse> {
     if (err instanceof CapabilityInputError) {
-      await this.writeAudit(surface, capability, 'error', { code: 'invalid_request' })
+      await this.writeAudit(surface, capability, 'error', { code: 'invalid_request' }, asker)
       return sdkError('invalid_request', err.message, false)
     }
     if (err instanceof CapabilityTooLargeError) {
-      await this.writeAudit(surface, capability, 'error', { code: 'payload_too_large' })
+      await this.writeAudit(surface, capability, 'error', { code: 'payload_too_large' }, asker)
       return sdkError('payload_too_large', err.message, false)
     }
     if (err instanceof CapabilityNotFoundError) {
-      await this.writeAudit(surface, capability, 'error', { code: 'not_found' })
+      await this.writeAudit(surface, capability, 'error', { code: 'not_found' }, asker)
       return sdkError('not_found', 'not found', false)
     }
     // Upstream failures are logged locally and reported generically. An
@@ -336,15 +369,16 @@ export class PluginSdkBroker {
     console.warn(`[PluginSDK] ${capability} failed for ${surface.pluginId}:`, err)
     const message = err instanceof Error ? err.message : String(err)
     if (/\b404\b|not found/i.test(message)) {
-      await this.writeAudit(surface, capability, 'error', { code: 'not_found' })
+      await this.writeAudit(surface, capability, 'error', { code: 'not_found' }, asker)
       return sdkError('not_found', 'not found', false)
     }
-    await this.writeAudit(surface, capability, 'error', { code: 'unavailable' })
+    await this.writeAudit(surface, capability, 'error', { code: 'unavailable' }, asker)
     return sdkError('unavailable', 'the desktop app could not complete this request', true)
   }
 
   /** Drop cached provider results (logout, team switch, revocation). */
   invalidateCache(pluginId?: string): void {
+    this.invalidations += 1
     if (!pluginId) {
       this.cache.clear()
       return

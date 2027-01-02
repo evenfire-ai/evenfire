@@ -165,9 +165,10 @@ describe('useGfsWatchSubscription', () => {
   it('learns from the registration answer that the session already expired', async () => {
     await h.login(USER_A)
     await h.subscribe([K1])
+    h.verdict = 'ended'
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
-    expect(h.client.inspect().latch).not.toBeNull()
+    expect(h.client.inspect().session).toBeNull()
 
     const onEvent = vi.fn()
     const late = new ForwardingOwner(2)
@@ -261,6 +262,7 @@ it('reports editor observer failures on pushed and accepted subscription expiry 
     />
   )
   await wait(0)
+  h.verdict = 'ended'
   h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
   await act(() => h.settle())
   expect(editor).toHaveBeenCalledTimes(1)
@@ -296,9 +298,10 @@ it('reports editor observer failures on pushed and accepted subscription expiry 
 it('does not deliver an obsolete expired open reply to the editor after unmount', async () => {
   await h.login(USER_A)
   await h.subscribe([K1])
+  h.verdict = 'ended'
   h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
   await h.settle()
-  expect(h.client.inspect().latch).not.toBeNull()
+  expect(h.client.inspect().session).toBeNull()
   const open = watch.bridge.open
   let release!: () => void
   watch.bridge.open = async (listener, initial) => {
@@ -358,6 +361,7 @@ it('does not deliver an obsolete subscription expiry reply after unmount', async
     />
   )
   await wait(0)
+  h.verdict = 'ended'
   h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
   await act(() => h.settle())
   expect(editor).toHaveBeenCalledTimes(1)

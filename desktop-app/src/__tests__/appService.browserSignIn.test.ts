@@ -13,6 +13,8 @@ import {
   cleanupBrowserSignInHarness,
   createBrowserSignInHarness,
   harnessDriverUsers,
+  redeemedSessionToken,
+  signedInRedeemRecord,
 } from '../../testSupport/browserSignInHarness.js'
 import {
   type EdgeContractRecord,
@@ -22,6 +24,8 @@ import {
   edgeResponse,
   readEdgeRecord,
 } from '../../testSupport/edgeContractRecords.js'
+import { oldKindOfToken } from '../../testSupport/session/appServiceSession.js'
+import { sessionUuid } from '../../testSupport/sessionTokens.js'
 import { AuthClient } from '../authClient.js'
 import {
   BROWSER_SIGN_IN_DEADLINE_MS,
@@ -600,6 +604,7 @@ describe('tier 0 baseline', () => {
       )
     ).rejects.toThrow(/^auth_transition_in_progress$/)
     await expect(service.getSessionState()).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: false,
       me: null,
       sessionGeneration: generation,
@@ -742,7 +747,7 @@ describe('the generation hook and the test seams', () => {
     const { service } = harness
     await service.passwordLogin('user-b@example.test', 'fake-password')
     const sessionToken = harness.tokenWrites.at(-1)?.value
-    expect(sessionToken).toMatch(/^fake-password-session-token-/)
+    expect(harness.issuedBy(sessionToken ?? '')).toBe('POST /api/v1/auth/password-login')
     // The harness's spy on `console.warn`: its calls from here on are logout's.
     const warn = vi.spyOn(console, 'warn')
     const warnedBefore = warn.mock.calls.length
@@ -750,7 +755,7 @@ describe('the generation hook and the test seams', () => {
 
     // The observer throws at logout's first advance, the first statement of its owner op.
     failNext = true
-    await expect(service.logout()).resolves.toBe(before + 2)
+    await expect(service.logout()).resolves.toMatchObject({ sessionGeneration: before + 2 })
 
     expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     expect(harness.bumpLog.slice(-2).map(record => record.value)).toEqual([before + 1, before + 2])
@@ -782,7 +787,7 @@ describe('the generation hook and the test seams', () => {
     expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: true })
   })
 
-  it("shows the restore commit's half-written session at the chat-store bind", async () => {
+  it('has nothing of the restored session until the chat store is bound', async () => {
     const harness = await createBrowserSignInHarness({ keptToken: true })
     const { service } = harness
     const generation = service.getSessionGeneration()
@@ -790,8 +795,7 @@ describe('the generation hook and the test seams', () => {
 
     const restore = service.getSessionState()
     await until(harness, () => bind.reached, "the restore's chat-store bind")
-    // The token is set and the principal is not yet: the half-state `getCachedUserId` hides.
-    expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: false })
+    expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     expect(service.getCachedUserId()).toBeNull()
     expect(service.getSessionGeneration()).toBe(generation)
     expect(harness.bumpLog).toEqual([])
@@ -815,8 +819,8 @@ describe('the generation hook and the test seams', () => {
     // Both logouts ran to their end (two advances each) before the wait resolved.
     expect(service.getSessionGeneration()).toBe(before + 4)
     expect(harness.bumpLog.map(record => record.value)).toEqual(consecutive(before + 1, before + 4))
-    await expect(first).resolves.toBe(before + 2)
-    await expect(second).resolves.toBe(before + 4)
+    await expect(first).resolves.toMatchObject({ sessionGeneration: before + 2 })
+    await expect(second).resolves.toMatchObject({ sessionGeneration: before + 4 })
   })
 })
 
@@ -1585,6 +1589,16 @@ function redeemFetches(harness: BrowserSignInHarness) {
   )
 }
 
+/** The sessions that the app asked a server to end: which server, and with which token. */
+function sessionsEnded(harness: BrowserSignInHarness) {
+  return harness.fetches
+    .filter(({ value }) => value.url.endsWith('/api/v1/auth/logout'))
+    .map(({ value }) => [
+      value.url.replace('/api/v1/auth/logout', ''),
+      value.headers.authorization?.replace('Bearer ', ''),
+    ])
+}
+
 /** The code the edge recorded issuing, of the shape PR 2's link builder requires. */
 function recordedCode(): string {
   const { code } = readEdgeRecord('POST /api/v1/oidc/profile-flow/complete desktop-code-issued')
@@ -1592,17 +1606,23 @@ function recordedCode(): string {
   return code
 }
 
-/** The session token the edge recorded for `signed-in`. */
-function recordedSessionToken(): string {
-  return (readEdgeRecord(REDEEM_SIGNED_IN).body as { token: string }).token
-}
-
 /** The recorded 200 with `me.id` removed (Review Focus 4): the edge passes it; Desktop cannot install it. */
 function signedInWithoutMeId(): EdgeContractRecord {
   return deriveEdgeRecord(REDEEM_SIGNED_IN, SIGNED_IN_WITHOUT_ME_ID, body => {
     const { me, ...rest } = body as { me: Record<string, unknown> }
     const { id: _id, ...meWithoutId } = me
-    return { ...rest, me: meWithoutId }
+    return { ...rest, token: redeemedSessionToken(), me: meWithoutId }
+  })
+}
+
+/** The answer that Desktop installs, with something else in it. */
+function signedInWith(
+  label: string,
+  { token, me }: { token?: string; me?: Record<string, unknown> }
+): EdgeContractRecord {
+  return deriveEdgeRecord(REDEEM_SIGNED_IN, label, () => {
+    const good = signedInRedeemRecord().body as { token: string; me: Record<string, unknown> }
+    return { ...good, token: token ?? good.token, me: { ...good.me, ...me } }
   })
 }
 
@@ -1649,7 +1669,7 @@ function recordedRedeemRow(key: EdgeRecordKey, end: BrowserSignInEnd): RedeemRec
  * §5.2 end state. The last row is R-4's: a 200 the edge passes and Desktop cannot install.
  */
 const REDEEM_RECORDS: ReadonlyArray<RedeemRecordRow> = [
-  recordedRedeemRow(REDEEM_SIGNED_IN, { outcome: 'signed_in' }),
+  { label: REDEEM_SIGNED_IN, record: signedInRedeemRecord, end: { outcome: 'signed_in' } },
   recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem invalid', { outcome: 'failed' }),
   recordedRedeemRow(REDEEM_REFUSED, {
     outcome: 'refused',
@@ -1661,6 +1681,7 @@ const REDEEM_RECORDS: ReadonlyArray<RedeemRecordRow> = [
   }),
   recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem upgrade-required', {
     outcome: 'failed',
+    reason: 'upgrade_required',
   }),
   recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable', {
     outcome: 'failed',
@@ -1676,6 +1697,17 @@ const REDEEM_RECORDS: ReadonlyArray<RedeemRecordRow> = [
     outcome: 'failed',
   }),
   { label: SIGNED_IN_WITHOUT_ME_ID, record: signedInWithoutMeId, end: { outcome: 'failed' } },
+  {
+    label: 'signed-in-as-another-user',
+    record: () => signedInWith('signed-in-as-another-user', { me: { id: sessionUuid('user-z') } }),
+    end: { outcome: 'failed' },
+  },
+  {
+    label: 'signed-in-with-a-token-of-the-old-kind',
+    record: () =>
+      signedInWith('signed-in-with-a-token-of-the-old-kind', { token: oldKindOfToken('user-a') }),
+    end: { outcome: 'failed', reason: 'unsupported_server' },
+  },
 ]
 
 describe('browser sign-in link acceptance, redeem and install', () => {
@@ -1693,7 +1725,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
 
     expect(redeemFetches(harness)).toHaveLength(1)
     expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
-    expect(harness.tokenWrites.map(write => write.value)).toEqual([recordedSessionToken()])
+    expect(harness.tokenWrites.map(write => write.value)).toEqual([redeemedSessionToken()])
     expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: true })
     const installed = await service.getSessionState()
     expect(installed).toMatchObject({
@@ -1721,12 +1753,30 @@ describe('browser sign-in link acceptance, redeem and install', () => {
     await until(harness, () => redeem.reached, 'the redeem fetch')
     // `evenfire://logout` reaches the same `AppService.logout()` (`main.ts:120-123`).
     await service.logout()
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await harness.drain()
 
     expect(endStatesOf(harness, attemptId)).toEqual(['replaced'])
     expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     expect(harness.tokenWrites).toEqual([])
+    // Nobody else has the token that came, so its session is ended where it was issued.
+    expect(sessionsEnded(harness)).toEqual([[envs.A.restBaseUrl, redeemedSessionToken()]])
+  })
+
+  it('ends the session of a redeem where it was issued, once another server is active', async () => {
+    const harness = await createBrowserSignInHarness({ linksAvailable: true })
+    const { service, envs } = harness
+    const { attemptId, state } = await startAttempt(harness)
+    const redeem = harness.hold('redeem')
+    expect(service.acceptDesktopLoginLink(codeLink(state, envs.A.restBaseUrl))).toBe(true)
+    await until(harness, () => redeem.reached, 'the redeem fetch')
+    await service.selectRuntimeConfig(envs.B.optionId)
+    redeem.release(edgeResponse(signedInRedeemRecord()))
+    await harness.drain()
+
+    expect(endStatesOf(harness, attemptId)).toEqual(['replaced'])
+    expect(harness.tokenWrites).toEqual([])
+    expect(sessionsEnded(harness)).toEqual([[envs.A.restBaseUrl, redeemedSessionToken()]])
   })
 
   it('G2-3 replaces a waiting attempt when another starts', async () => {
@@ -1774,9 +1824,9 @@ describe('browser sign-in link acceptance, redeem and install', () => {
 
     const restore = service.getSessionState()
     await until(harness, () => bind.reached, "the restore's chat-store bind")
-    // The restore commit (`restoreSavedSessionOnce`) holds the owner with the session token set
-    // and its generation advance, which follows the chat-store bind, still ahead.
-    expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: false })
+    // The restore commit (`restoreSavedSessionOnce`) holds the owner with its session and
+    // its generation advance, which follow the chat-store bind, still ahead.
+    expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     expect(service.acceptDesktopLoginLink(codeLink(state, envs.A.restBaseUrl))).toBe(true)
     await harness.drain({ owner: false })
     bind.release()
@@ -1831,9 +1881,25 @@ describe('browser sign-in link acceptance, redeem and install', () => {
       })
       const signedIn = row.end.outcome === 'signed_in'
       expect(harness.tokenWrites.map(write => write.value)).toEqual(
-        signedIn ? [recordedSessionToken()] : []
+        signedIn ? [redeemedSessionToken()] : []
       )
       expect(service.getSessionPresence()).toEqual({ hasToken: signedIn, hasMe: signedIn })
+    }
+  )
+
+  it.each(REDEEM_RECORDS.filter(({ label }) => /^signed-in-/.test(label)).map(r => [r.label, r]))(
+    'leaves the saved session on the disk after %s',
+    async (_label, row) => {
+      const harness = await createBrowserSignInHarness({ linksAvailable: true, keptToken: true })
+      const { service, envs } = harness
+      const saved = new Map(harness.storedSessionTokens())
+      expect(saved.size).toBe(1)
+      harness.routes[REDEEM_ROUTE] = () => edgeResponse((row as RedeemRecordRow).record())
+      const { attemptId, state } = await startAttempt(harness)
+      service.acceptDesktopLoginLink(codeLink(state, envs.A.restBaseUrl))
+      await harness.drain()
+      expect(endStatesOf(harness, attemptId)).toEqual(['failed'])
+      expect(new Map(harness.storedSessionTokens())).toEqual(saved)
     }
   )
 
@@ -1878,7 +1944,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
       harness.secretsSeen.filter(text => secrets.some(secret => text.includes(secret)))
     ).toEqual([])
     // The session token left only through the one token-store write.
-    const token = recordedSessionToken()
+    const token = redeemedSessionToken()
     expect(harness.tokenWrites.map(write => write.value)).toEqual([token])
     expect(harness.secretsSeen.filter(text => text.includes(token))).toEqual([token])
   })
@@ -1895,7 +1961,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
     expect(
       service.acceptDesktopLoginLink(buildDesktopLoginErrorLink({ state, error: 'failed' }))
     ).toBe(false)
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await harness.drain()
 
     expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
@@ -1916,7 +1982,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
     // The open fails once the attempt is redeeming: only a waiting attempt ends `failed` (A3-66).
     open.release(new Error('fake browser open failure'))
     await expect(start).rejects.toThrow(/^browser_open_failed$/)
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await harness.drain()
 
     expect(endStatesOf(harness, 1)).toEqual(['signed_in'])
@@ -1934,7 +2000,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
     await harness.drain()
 
     // X1. The install ran as far as the token write.
-    expect(harness.tokenWrites.map(entry => entry.value)).toEqual([recordedSessionToken()])
+    expect(harness.tokenWrites.map(entry => entry.value)).toEqual([redeemedSessionToken()])
     expect(endStatesOf(harness, attemptId)).toEqual(['failed'])
     // Logged once, with the error class only.
     expect(harness.secretsSeen.filter(text => text.startsWith(LINK_HANDLING_FAILED))).toEqual([
@@ -1951,6 +2017,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
     // D11: the redeem's count settled on this throw path too. X1 left the session in memory, so
     // setup proceeds once a logout has cleared it.
     expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: true })
+    expect(sessionsEnded(harness)).toEqual([])
     await service.logout()
     expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     await expect(completeSetup(harness)).resolves.toMatchObject({ configured: true })
@@ -2252,6 +2319,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
       expect(answer).toStrictEqual({ status: 200, body: record.body })
       expect(seen).toHaveLength(1)
       expect(seen[0]?.['content-type']).toBe('application/json')
+      expect(seen[0]?.['x-evenfire-session-contract']).toBe('v2')
       expect(seen[0]).not.toHaveProperty('origin')
       expect(seen[0]).not.toHaveProperty('sec-fetch-site')
     } finally {
@@ -2391,7 +2459,7 @@ describe('the binding and the deadline at acceptance', () => {
     ).toBe(true)
     await until(redeeming.harness, () => redeem.reached, 'the redeem fetch')
     await switchLegacyProfileWithNoBump(redeeming)
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await redeeming.harness.drain()
 
     expect(redeemFetches(redeeming.harness).map(record => record.value.url)).toEqual([
@@ -2409,6 +2477,9 @@ describe('the binding and the deadline at acceptance', () => {
       hasMe: false,
     })
     expect(redeeming.harness.tokenWrites).toEqual([])
+    expect(sessionsEnded(redeeming.harness)).toEqual([
+      [redeeming.boundRestUrl, redeemedSessionToken()],
+    ])
   })
 
   it('G2-12b stops the deadline at acceptance', async () => {
@@ -2432,7 +2503,7 @@ describe('the binding and the deadline at acceptance', () => {
     // The handoff page's second delivery reaches the pre-match, which applies the deadline on
     // the wall clock (D12) to a waiting attempt only; this one redeems.
     expect(service.acceptDesktopLoginLink(link)).toBe(false)
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await harness.drain()
 
     expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
@@ -2559,7 +2630,7 @@ describe('redeeming: Cancel, a new start and the interactive login count', () =>
     await until(harness, () => redeem.reached, 'the redeem fetch')
     // D10: the server may already have spent the code, so Cancel leaves the redeem to finish.
     expect(service.cancelBrowserSignIn()).toEqual({ attemptId, phase: 'redeeming' })
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await harness.drain()
 
     expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
@@ -2580,7 +2651,7 @@ describe('redeeming: Cancel, a new start and the interactive login count', () =>
     expect(methodsFetches(harness)).toHaveLength(1)
     expect(service.getSessionGeneration()).toBe(generation)
     expect(harness.opens).toHaveLength(1)
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await harness.drain()
 
     expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
@@ -2613,7 +2684,7 @@ describe('redeeming: Cancel, a new start and the interactive login count', () =>
     await expect(completeSetup(harness)).rejects.toThrow(/^auth_transition_in_progress$/)
     expect(setupFetches(harness)).toBe(0)
     expect(service.getSessionGeneration()).toBe(generation)
-    redeem.release(edgeResponse(readEdgeRecord(REDEEM_SIGNED_IN)))
+    redeem.release(edgeResponse(signedInRedeemRecord()))
     await harness.drain()
 
     expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
@@ -2761,7 +2832,10 @@ describe('redeeming: Cancel, a new start and the interactive login count', () =>
     await harness.drain({ owner: false })
     expect(endStatesOf(harness, first.attemptId)).toEqual(['failed'])
     settleCommit.resolve()
-    await expect(logout).resolves.toEqual(expect.any(Number))
+    await expect(logout).resolves.toEqual({
+      sessionGeneration: expect.any(Number),
+      savedTokenLeft: expect.any(Boolean),
+    })
     const { attemptId } = await second
     await harness.drain()
 
@@ -2815,7 +2889,7 @@ describe('browser sign-in state reads, acknowledgement and the resume check', ()
       throw failure
     })
 
-    await expect(service.logout()).resolves.toBe(before + 2)
+    await expect(service.logout()).resolves.toMatchObject({ sessionGeneration: before + 2 })
     await harness.drain()
 
     expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
@@ -2823,15 +2897,22 @@ describe('browser sign-in state reads, acknowledgement and the resume check', ()
       before + 1,
       before + 2,
     ])
-    // The end reached the push target, which threw; the snapshot stays for the next read (D13).
-    const replaced = { attemptId, phase: 'ended', outcome: 'replaced' }
-    expect(pushTarget.mock.calls.slice(1)).toEqual([[replaced]])
+    // The end reached the push target, which threw. The exit then drops it, because the window that
+    // would say it goes away, and that throws too.
+    const dropped = { attemptId, phase: 'idle' }
+    expect(pushTarget.mock.calls.slice(1)).toEqual([
+      [{ attemptId, phase: 'ended', outcome: 'replaced' }],
+      [dropped],
+    ])
     expect(pushTarget.mock.results.at(-1)?.type).toBe('throw')
     // Deferred (#1668 R5-T1): the push ran after the setter returned, so the observer had logged
     // logout's first bump. A push made inside the setter runs before the observer sees it.
-    expect(bumpsAtPush, 'the push ran after the setter returned').toEqual([1])
-    expect(service.getBrowserSignInState()).toEqual(replaced)
-    expect(warn.mock.calls.slice(warnedBefore)).toEqual([[PUSH_FAILED, 'Error']])
+    expect(bumpsAtPush, 'the push ran after the setter returned').toEqual([1, 2])
+    expect(service.getBrowserSignInState()).toEqual(dropped)
+    expect(warn.mock.calls.slice(warnedBefore)).toEqual([
+      [PUSH_FAILED, 'Error'],
+      [PUSH_FAILED, 'Error'],
+    ])
     expect(
       harness.secretsSeen.filter(line => line.includes(FAILURE_DETAIL_URL)),
       "the error message's URL is not logged"

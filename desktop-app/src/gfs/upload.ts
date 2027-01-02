@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { type Readable, Transform } from 'node:stream'
+import type { SessionSend } from '../httpClient.js'
+import { SessionUnconfirmedError } from '../sessionUnconfirmed.js'
 
 const GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES = 200 * 1024 * 1024
 export const GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES = 1024 * 1024 * 1024
@@ -225,7 +227,8 @@ export interface DesktopUploadTransport {
 
 export interface DesktopUploadInput {
   baseUrl: string
-  token: string
+  /** Called once per request, so an upload that outlives a session token never presents it late. */
+  send: SessionSend
   filePath: string
   name: string
   drive: string
@@ -254,7 +257,7 @@ export interface DesktopUploadInput {
   onClearPersisted?: (uploadId: string) => void | Promise<void>
   /**
    * Main-process authentication fence. It is evaluated immediately before
-   * every network operation so a queued part can never reuse a token after
+   * every network operation so a queued part can never be sent after
    * logout, team switch, or environment switch advanced the owning epoch.
    */
   assertAuthEpoch?: () => void
@@ -295,6 +298,22 @@ function assertAuthEpoch(input: DesktopUploadInput): void {
   input.assertAuthEpoch?.()
 }
 
+function sendJson<T>(
+  input: DesktopUploadInput,
+  method: 'GET' | 'POST' | 'HEAD' | 'DELETE',
+  url: string,
+  options: { body?: unknown; timeoutMs?: number; signal?: AbortSignal }
+): Promise<T> {
+  return input.send(
+    token => {
+      // `send` may have waited, and the scope may have ended meanwhile.
+      assertAuthEpoch(input)
+      return input.transport.requestJson<T>(method, url, { ...options, token })
+    },
+    { signal: options.signal }
+  )
+}
+
 function unwrap<T>(value: unknown): T {
   const envelope = value as Envelope<T> | undefined
   if (!envelope || envelope.ok !== true || envelope.data === undefined) {
@@ -318,6 +337,8 @@ function retryable(status: number): boolean {
 }
 
 function retryableError(error: unknown): boolean {
+  // The server refused the token or the request was not sent: neither is a network failure.
+  if (error instanceof SessionUnconfirmedError) return false
   if (error instanceof Error && error.name === 'AbortError') return false
   if (error instanceof Error && error.message.startsWith('source_changed:')) return false
   if (error instanceof Error && error.message.startsWith('resume_part_mismatch:')) return false
@@ -400,6 +421,7 @@ function retryAfterOf(error: unknown): number | undefined {
 }
 
 function ambiguousLifecycleError(error: unknown): boolean {
+  if (error instanceof SessionUnconfirmedError) return false
   const status =
     error && typeof error === 'object' && typeof (error as { status?: unknown }).status === 'number'
       ? Number((error as { status: number }).status)
@@ -618,13 +640,14 @@ async function loadUploadStatus(
   await requestWithLifecycleRetries(
     input,
     () =>
-      input.transport.requestJson<Envelope<undefined>>(
+      sendJson<Envelope<undefined>>(
+        input,
         'HEAD',
         joinUrl(
           input.baseUrl,
           uploadPath(expected.drive, `/api/v1/me/gfs/uploads/${encodeURIComponent(uploadId)}`)
         ),
-        { token: input.token, timeoutMs, signal }
+        { timeoutMs, signal }
       ),
     { signal, attempts: retryAttempts }
   )
@@ -640,7 +663,8 @@ async function loadUploadStatus(
       await requestWithLifecycleRetries(
         input,
         () =>
-          input.transport.requestJson<Envelope<DesktopUploadStatus>>(
+          sendJson<Envelope<DesktopUploadStatus>>(
+            input,
             'GET',
             joinUrl(
               input.baseUrl,
@@ -650,7 +674,7 @@ async function loadUploadStatus(
                 query
               )
             ),
-            { token: input.token, timeoutMs, signal }
+            { timeoutMs, signal }
           ),
         { signal, attempts: retryAttempts }
       )
@@ -782,25 +806,26 @@ async function putPart(
     await assertSourceIdentity(input)
     const checksum = await checksumPart(input.filePath, start, start + length - 1)
     await assertSourceIdentity(input)
-    const source = createReadStream(input.filePath, {
-      start,
-      end: start + length - 1,
-      highWaterMark: 1024 * 1024,
-    })
-    let loadedBytes = 0
-    const body = new Transform({
-      transform(chunk, _encoding, callback) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-        loadedBytes += buffer.length
-        onByteProgress?.(Math.min(length, loadedBytes))
-        callback(null, buffer)
-      },
-    })
-    source.pipe(body)
-    let response: UploadPartResponse
-    try {
+    const sendPart = async (token: string): Promise<UploadPartResponse> => {
+      // `send` may have waited, and the scope may have ended meanwhile. The file is opened here
+      // for the same reason: a request that is never sent leaves nothing to close.
       assertAuthEpoch(input)
-      response = await input.transport.requestPart(
+      const source = createReadStream(input.filePath, {
+        start,
+        end: start + length - 1,
+        highWaterMark: 1024 * 1024,
+      })
+      let loadedBytes = 0
+      const body = new Transform({
+        transform(chunk, _encoding, callback) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          loadedBytes += buffer.length
+          onByteProgress?.(Math.min(length, loadedBytes))
+          callback(null, buffer)
+        },
+      })
+      source.pipe(body)
+      const answer = await input.transport.requestPart(
         joinUrl(
           input.baseUrl,
           uploadPath(
@@ -808,7 +833,7 @@ async function putPart(
             `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}/parts/${partNumber}`
           )
         ),
-        input.token,
+        token,
         {
           'content-type': 'application/offset+octet-stream',
           'upload-part-number': String(partNumber),
@@ -821,6 +846,14 @@ async function putPart(
         GFS_UPLOAD_V2_PART_TIMEOUT_MS,
         signal
       )
+      // `send` finds out what a refused token means only from an error.
+      if (answer.status === 401) throw uploadPartError(answer.status, answer.text)
+      return answer
+    }
+    let response: UploadPartResponse
+    try {
+      assertAuthEpoch(input)
+      response = await input.send(sendPart, { bodyBytes: length, signal })
     } catch (error) {
       if (signal?.aborted) throw signal.reason ?? error
       if (!retryableError(error)) throw error
@@ -886,7 +919,13 @@ async function runParts(
   committedParts: ReadonlySet<number> = new Set(),
   signal?: AbortSignal,
   shouldPause: () => boolean = () => false
-): Promise<{ paused: boolean; failed: number[]; retryableFailures: number }> {
+): Promise<{
+  paused: boolean
+  failed: number[]
+  retryableFailures: number
+  /** Why some part failed, when it was not for the part itself. */
+  unconfirmed?: SessionUnconfirmedError
+}> {
   const parts = Array.from({ length: session.partCount }, (_, partNumber) => ({
     partNumber,
     offsetBytes: partNumber * session.partBytes,
@@ -1010,7 +1049,8 @@ async function runParts(
     const retryParts = parts.filter(part => retryableFailed.has(part.partNumber))
     await execute(retryParts, fallbackConcurrency)
   }
-  return { paused: shouldPause(), failed: [...failed.keys()], retryableFailures }
+  const unconfirmed = [...failed.values()].find(error => error instanceof SessionUnconfirmedError)
+  return { paused: shouldPause(), failed: [...failed.keys()], retryableFailures, unconfirmed }
 }
 
 function uploadPartError(status: number, text: string): Error & { status: number } {
@@ -1092,7 +1132,8 @@ export class DesktopGfsUploadJob {
       this.input,
       async () =>
         unwrap<DesktopUploadSession>(
-          await this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+          await sendJson<Envelope<DesktopUploadSession>>(
+            this.input,
             'POST',
             joinUrl(
               this.input.baseUrl,
@@ -1102,7 +1143,6 @@ export class DesktopGfsUploadJob {
               )
             ),
             {
-              token: this.input.token,
               body: {},
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.authBoundaryController.signal,
@@ -1135,7 +1175,8 @@ export class DesktopGfsUploadJob {
       this.input,
       async () =>
         unwrap<DesktopUploadSession>(
-          await this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+          await sendJson<Envelope<DesktopUploadSession>>(
+            this.input,
             'POST',
             joinUrl(
               this.input.baseUrl,
@@ -1145,7 +1186,6 @@ export class DesktopGfsUploadJob {
               )
             ),
             {
-              token: this.input.token,
               body: {},
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.authBoundaryController.signal,
@@ -1181,23 +1221,21 @@ export class DesktopGfsUploadJob {
         await requestWithLifecycleRetries(
           this.input,
           () =>
-            this.input.transport
-              .requestJson(
-                'DELETE',
-                joinUrl(
-                  this.input.baseUrl,
-                  uploadPath(
-                    this.input.drive,
-                    `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}`
-                  )
-                ),
-                {
-                  token: this.input.token,
-                  timeoutMs: UPLOAD_TIMEOUT_MS,
-                  signal: this.authBoundaryController.signal,
-                }
-              )
-              .then(() => undefined),
+            sendJson(
+              this.input,
+              'DELETE',
+              joinUrl(
+                this.input.baseUrl,
+                uploadPath(
+                  this.input.drive,
+                  `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}`
+                )
+              ),
+              {
+                timeoutMs: UPLOAD_TIMEOUT_MS,
+                signal: this.authBoundaryController.signal,
+              }
+            ).then(() => undefined),
           {
             signal: this.authBoundaryController.signal,
             reconcileOnError: error =>
@@ -1391,11 +1429,11 @@ export class DesktopGfsUploadJob {
       capabilityData = await requestWithLifecycleRetries(
         this.input,
         () =>
-          this.input.transport.requestJson<UploadCapabilities>(
+          sendJson<UploadCapabilities>(
+            this.input,
             'GET',
             joinUrl(this.input.baseUrl, uploadPath(drive, '/api/v1/me/gfs/capabilities')),
             {
-              token: this.input.token,
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.abortController.signal,
             }
@@ -1403,6 +1441,7 @@ export class DesktopGfsUploadJob {
         { signal: this.abortController.signal }
       )
     } catch (error) {
+      if (error instanceof SessionUnconfirmedError) throw error
       const allowLegacyFallback = allowsLegacyCapabilityFallback(error)
       throw new DesktopUploadCapabilityError('GFS resumable upload capabilities are unavailable', {
         cause: error,
@@ -1468,11 +1507,11 @@ export class DesktopGfsUploadJob {
       await requestWithLifecycleRetries(
         this.input,
         () =>
-          this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+          sendJson<Envelope<DesktopUploadSession>>(
+            this.input,
             'POST',
             joinUrl(this.input.baseUrl, uploadPath(drive, '/api/v1/me/gfs/uploads')),
             {
-              token: this.input.token,
               body: createBody,
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.abortController.signal,
@@ -1543,7 +1582,8 @@ export class DesktopGfsUploadJob {
           await requestWithLifecycleRetries(
             this.input,
             () =>
-              this.input.transport.requestJson<Envelope<DesktopUploadStatus>>(
+              sendJson<Envelope<DesktopUploadStatus>>(
+                this.input,
                 'GET',
                 joinUrl(
                   this.input.baseUrl,
@@ -1554,7 +1594,6 @@ export class DesktopGfsUploadJob {
                   )
                 ),
                 {
-                  token: this.input.token,
                   timeoutMs: UPLOAD_TIMEOUT_MS,
                   signal: this.authBoundaryController.signal,
                 }
@@ -1568,7 +1607,7 @@ export class DesktopGfsUploadJob {
         return status.session
       }
       if (result.failed.length > 0)
-        throw new Error('One or more upload parts could not be committed.')
+        throw result.unconfirmed ?? new Error('One or more upload parts could not be committed.')
       await assertSourceIdentity(this.input)
       this.assertAuthEpoch()
       this.state = 'finalizing'
@@ -1577,7 +1616,8 @@ export class DesktopGfsUploadJob {
         this.input,
         async () =>
           unwrap<DesktopUploadSession>(
-            await this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+            await sendJson<Envelope<DesktopUploadSession>>(
+              this.input,
               'POST',
               joinUrl(
                 this.input.baseUrl,
@@ -1587,7 +1627,6 @@ export class DesktopGfsUploadJob {
                 )
               ),
               {
-                token: this.input.token,
                 body: {},
                 timeoutMs: UPLOAD_TIMEOUT_MS,
                 signal: this.abortController.signal,

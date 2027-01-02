@@ -44,6 +44,7 @@ import {
 import { SandboxUiDeepLinkQueue } from '../../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../../src/sandboxUiDeepLinks'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../../src/types'
+import { testSessionToken } from '../../../../testSupport/sessionTokens'
 import { installAppControllerClerum } from '../../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './sandboxUiMainFake'
 import { deriveSessionUnion } from './vmSessionUnion'
@@ -433,6 +434,7 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     agentLastActiveByAgent: {},
     dependencyHealth: null,
     hasDependencyOutage: false,
+    sessionRenewal: 'ok',
     desktopEnvironmentSetupComplete: false,
     pendingDesktopEnvironmentSetup: null,
     desktopReleaseStatus: null,
@@ -556,7 +558,7 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
     sessionGeneration: number
     sessionToken: string | null
     me: (Principal & { picture: null; role: string }) | null
-    getSessionState(): Promise<unknown>
+    getSessionState(options?: { restore?: boolean }): Promise<unknown>
     getSessionGeneration(): number
     savedSessionRestoreAttemptedEnvKey: string | null
     savedSessionRestoreAttemptedAtMs: number
@@ -734,7 +736,8 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
         ),
     },
     auth: {
-      getSessionState: () => ipc('auth.getSessionState', [], () => service.getSessionState()),
+      getSessionState: (options?: { restore?: boolean }) =>
+        ipc('auth.getSessionState', [], () => service.getSessionState(options)),
       getSessionGeneration: () =>
         ipc('auth.getSessionGeneration', [], () => service.getSessionGeneration()),
       getRuntimeConfigState: () =>
@@ -847,7 +850,7 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
   // --- world → controller coherence ------------------------------------
   function publish(principal: Principal | null, generation: number | null) {
     service.me = principal ? { ...principal, picture: null, role: 'member' } : null
-    service.sessionToken = principal ? `session-${principal.id}` : null
+    service.sessionToken = principal ? testSessionToken('session', { userId: principal.id }) : null
     if (!principal) {
       // Main already tried the saved-token restore when it showed the window
       // (`createWindow`), so a signed-out read answers from its state.

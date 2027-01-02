@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { SandboxUiApp, WorkflowRecipeListResult } from '../../../../src/types'
 import { summarizeWorkflowResource } from '../../lib/workflows'
 import type { WorkflowSummary } from '../../workflows.types'
@@ -9,7 +10,7 @@ const EMPTY_PLUGINS: WorkflowSummary[] = []
 const EMPTY_APPS: SandboxUiApp[] = []
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 export function useSearchPluginsAppsController() {

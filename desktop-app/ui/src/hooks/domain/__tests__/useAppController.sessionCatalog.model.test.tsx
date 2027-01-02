@@ -3567,7 +3567,7 @@ async function longCursorRejection(): Promise<Error> {
     { listCatalogSessions: async () => ({ items: [] }) } as unknown as Parameters<
       typeof registerIpcHandlers
     >[0],
-    async () => 0
+    async () => ({ sessionGeneration: 0, savedTokenLeft: false })
   )
   const handler = electron.handlers.get('catalog:listSessions')
   if (!handler) throw new Error('main registered no catalog:listSessions handler')

@@ -984,6 +984,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     agentLastActiveByAgent: {},
     dependencyHealth: null,
     hasDependencyOutage: false,
+    sessionRenewal: 'ok',
     desktopEnvironmentSetupComplete: false,
     pendingDesktopEnvironmentSetup: null,
     desktopReleaseStatus: null,
@@ -1115,7 +1116,8 @@ describe('App deep-link orchestration', () => {
     // Witness: the authenticated shell rendered, so the absence below means something.
     expect(document.querySelector('.login-shell, #email-input')).toBeNull()
     expect(document.body.textContent?.length).toBeGreaterThan(0)
-    expect(screen.queryByRole('status')).toBeNull()
+    // The session renewal notice keeps its region mounted, and empty while it has nothing to say.
+    for (const region of screen.queryAllByRole('status')) expect(region.textContent).toBe('')
     expect(screen.queryByText(/no active team/i)).toBeNull()
   })
 
@@ -4801,6 +4803,7 @@ describe('App deep-link orchestration', () => {
       handle.logout.mockResolvedValue({ ok: true, sessionGeneration: 2 })
       handle.getSessionState.mockResolvedValueOnce({ authenticated: false, me: null })
       await act(async () => realController.current?.handleLogout())
+      await act(async () => realController.current?.loadSession())
       await waitFor(() => expect(realController.current?.isAuthenticated).toBe(false))
       expect(realController.current?.workspaceTabs.tabs).toHaveLength(1)
       expect(screen.queryByRole('textbox', { name: 'Agent message composer' })).toBeNull()
@@ -5141,6 +5144,7 @@ describe('App deep-link orchestration', () => {
           handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 2 })
           handle.getSessionState.mockResolvedValueOnce({ authenticated: false, me: null })
           await act(async () => realController.current!.handleLogout())
+          await act(async () => realController.current!.loadSession())
           await waitFor(() => expect(realController.current?.isAuthenticated).toBe(false))
           expect(getComposerDraft(null, 'agent-x', restored.draftOwnerId)).toBe('')
           expect(getComposerDraft(savedId, 'agent-x')).toBe('')
@@ -5593,6 +5597,7 @@ describe('App deep-link orchestration', () => {
         real.handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 2 })
         real.handle.getSessionState.mockResolvedValueOnce({ authenticated: false, me: null })
         await act(async () => real.controller.current!.handleLogout())
+        await act(async () => real.controller.current!.loadSession())
         await waitFor(() => expect(real.controller.current?.isAuthenticated).toBe(false))
         expect(getComposerDraft(null, model.agent, real.owner)).toBe('')
         if (real.chatId) expect(getComposerDraft(real.chatId, model.agent)).toBe('')

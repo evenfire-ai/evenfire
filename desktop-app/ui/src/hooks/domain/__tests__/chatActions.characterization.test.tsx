@@ -2,7 +2,7 @@
 /**
  * Characterization tests for chat CRUD / lifecycle actions not covered by the
  * existing suites: delete (ack-first + session-state cleanup + reselect),
- * cancelTask (200 and 404), resetChat and clearActiveChat.
+ * cancelTask (200 and 404) and clearActiveChat.
  *
  * See .specs/refactor-useAgentChatController/plan.md Fase 0.
  */
@@ -111,47 +111,7 @@ describe('cancelTask', () => {
   })
 })
 
-describe('resetChat / clearActiveChat', () => {
-  it('resetChat with the sign-out wipes chat list, active chat, session-state and messages', async () => {
-    const { result, rerender } = renderController()
-    await settleMount()
-    await sendLiveTask(result, 'task-reset')
-    expect(result.current.chatList.length).toBeGreaterThan(0)
-    expect(Object.keys(result.current.sessionStateByChatKey).length).toBeGreaterThan(0)
-
-    // resetChat runs with the sign-out; the list empties with the scope.
-    await act(async () => {
-      result.current.resetChat()
-      rerender({ isAuthenticated: false })
-    })
-
-    expect(result.current.chatList).toEqual([])
-    expect(result.current.activeChatId).toBeNull()
-    expect(result.current.sessionStateByChatKey).toEqual({})
-    expect(result.current.chatMessages).toEqual([])
-  })
-
-  it('resetChat drops pending selections from the prior session', async () => {
-    const { result, rerender } = renderController({ agentNames: ['agent-x', 'agent-y'] })
-    await settleMount()
-
-    act(() => {
-      result.current.setPendingChatSelection('agent-y', 'prior-user-chat')
-      result.current.resetChat()
-    })
-    rerender({ selectedAgent: 'agent-y', agentNames: ['agent-x', 'agent-y'] })
-
-    await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalledWith('agent-y'))
-    expect(result.current.activeChatId).toBeNull()
-    expect(clerum.rpc.loadSessionMessages).not.toHaveBeenCalledWith(
-      'agent-y',
-      'agent-y',
-      'prior-user-chat',
-      undefined,
-      expect.anything()
-    )
-  })
-
+describe('clearActiveChat', () => {
   it('clearActiveChat deselects and drops the per-chat error/resend banner', async () => {
     clerum.rpc.invokeHostMessage.mockRejectedValue(new Error('network down'))
     const { result } = renderController()

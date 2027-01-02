@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   TeamDirectoryEntry,
   TeamDirectoryResult,
@@ -13,7 +14,7 @@ const EMPTY_MEMBERS: TeamMember[] = []
 const EMPTY_DIRECTORY: Record<string, TeamDirectoryEntry> = {}
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function buildTeamDirectoryMap(directory: TeamDirectoryResult | undefined) {
@@ -23,16 +24,6 @@ function buildTeamDirectoryMap(directory: TeamDirectoryResult | undefined) {
     nextMap[item.team.id] = item
   }
   return nextMap
-}
-
-function teamDirectoryError(
-  directory: TeamDirectoryResult | undefined,
-  error: unknown
-): string | null {
-  if (error) return toErrorMessage(error)
-  if (!directory?.restoreFailed) return null
-  const { message, attemptedTeamId, currentTeamId: landedTeamId } = directory.restoreFailed
-  return `Session left on team ${landedTeamId} after failing to restore ${attemptedTeamId}. Please log in again. (${message})`
 }
 
 export function useTeamsDataController() {
@@ -64,7 +55,7 @@ export function useTeamsDataController() {
   }, [fetchDirectory])
 
   const refreshInitialDirectory = useCallback(async () => {
-    await fetchDirectory(() => window.clerum.team.initialDirectory())
+    await fetchDirectory(() => window.clerum.team.directory())
   }, [fetchDirectory])
 
   const ensureHydrated = useCallback(async () => {
@@ -75,11 +66,6 @@ export function useTeamsDataController() {
     await refreshInitialDirectory()
   }, [queryClient, refreshInitialDirectory])
 
-  const reset = useCallback(() => {
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.teamsDirectory })
-    initialLastUpdatedAtRef.current = Date.now()
-  }, [queryClient])
-
   const teamDirectory = useMemo(
     () => buildTeamDirectoryMap(directoryQuery.data),
     [directoryQuery.data]
@@ -89,7 +75,7 @@ export function useTeamsDataController() {
   return useMemo(
     () => ({
       loading: directoryQuery.fetchStatus === 'fetching' || directoryQuery.status === 'pending',
-      error: teamDirectoryError(directoryQuery.data, directoryQuery.error),
+      error: directoryQuery.error ? toErrorMessage(directoryQuery.error) : null,
       teams: directoryQuery.data?.items.map(item => item.team) ?? EMPTY_TEAMS,
       teamMembers: currentTeamId
         ? (teamDirectory[currentTeamId]?.members ?? EMPTY_MEMBERS)
@@ -103,7 +89,6 @@ export function useTeamsDataController() {
       refresh,
       refreshInitialDirectory,
       ensureHydrated,
-      reset,
     }),
     [
       currentTeamId,
@@ -115,7 +100,6 @@ export function useTeamsDataController() {
       ensureHydrated,
       refresh,
       refreshInitialDirectory,
-      reset,
       teamDirectory,
     ]
   )

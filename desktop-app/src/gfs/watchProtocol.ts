@@ -27,6 +27,12 @@ export const T_ACK_MS = 15_000
 export const PUT_MAX_ATTEMPTS = 6
 export const BACKOFF_CAP_MS = 15_000
 export const SLOW_BACKOFF_MS = 60_000
+/** Wait before asking again about a session nobody could judge, and before reopening after a 426. */
+export const RECHECK_MIN_MS = 5_000
+export const RECHECK_CAP_MS = 60_000
+/** At most this many session checks per token in any window of this length. */
+export const CHECKS_PER_WINDOW = 4
+export const CHECK_WINDOW_MS = 30_000
 export const DEFERRED_RETRY_CAP_MS = 60_000
 /** Spread of the first reopen after an unannounced common failure (EOF, network, 502). */
 export const FIRST_FAILURE_SPREAD_MS = 5_000
@@ -120,7 +126,7 @@ export function normUid(x: unknown): string | null {
 }
 
 /**
- * Same normalizer control-api applies to `authGeneration`: a positive safe
+ * Same normalizer control-api applies to a session's version: a positive safe
  * integer given as a number or as canonical decimal text, nothing coerced.
  */
 export function positiveGeneration(value: unknown): number | null {
@@ -152,20 +158,24 @@ export function decodeJwtPayload(token: unknown): Record<string, unknown> | null
   }
 }
 
-export type GfsWatchBinding = { userId: string; authGeneration: number }
+/** `session` is opaque: it only compares equal to the binding of the same session. */
+export type GfsWatchBinding = { userId: string; session: string }
 
 /**
- * The server binds a watch connection to the token's user and authorization
- * generation. The team is not part of it: a team switch of the same user keeps
- * the stream. A token without both claims (opaque, or a V2 session) has no
- * binding, which compares different from every binding, null included.
+ * The server binds a watch connection to the token's user and session. A
+ * renewed token keeps `sid` and `sv`, so it keeps the stream. A token without
+ * those claims (an opaque one) has no binding, which compares different from
+ * every binding, null included.
  */
 export function bindingOf(token: string | null | undefined): GfsWatchBinding | null {
   const claims = decodeJwtPayload(token)
-  const userId = normUid(claims?.userId)
-  const authGeneration = positiveGeneration(claims?.authGeneration)
-  if (userId === null || authGeneration === null) return null
-  return { userId, authGeneration }
+  if (claims === null) return null
+  const userId = normUid(claims.sub)
+  const sid = normUid(claims.sid)
+  const sv = positiveGeneration(claims.sv)
+  if (claims.typ !== 'user_session' || claims.ver !== 2) return null
+  if (userId === null || sid === null || sv === null) return null
+  return { userId, session: `${sid}:${sv}` }
 }
 
 /** Field comparison: every hop restores a new token object with the same claims. */
@@ -173,7 +183,7 @@ export function bindingChanged(
   a: GfsWatchBinding | null | undefined,
   b: GfsWatchBinding | null | undefined
 ): boolean {
-  return a == null || b == null || a.userId !== b.userId || a.authGeneration !== b.authGeneration
+  return a == null || b == null || a.userId !== b.userId || a.session !== b.session
 }
 
 // ─── Error responses ─────────────────────────────────────────────────────────

@@ -142,7 +142,6 @@ describe('evenfire deep-link router', () => {
         payload: { authorizationToken: 'token-1', email: 'user@example.test' },
         window: 'initial',
       },
-      { channel: 'auth:externalLogout', payload: undefined, window: 'initial' },
     ])
     expect(harness.focusWindow).toHaveBeenCalledTimes(3)
     expect(harness.logout).toHaveBeenCalledOnce()

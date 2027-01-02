@@ -5,7 +5,6 @@ import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { destroyEditorDocumentOwner, editorDocumentOwner } from '@lib/editor/documentOwner'
-import { openAppTab } from '@lib/workspaceTabs'
 import {
   HARNESS_ME,
   installAppControllerClerum,
@@ -148,56 +147,7 @@ it('registers the active presentation through StrictMode replay and retires it o
   handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 11 })
   handle.getSessionState.mockResolvedValue({ authenticated: false, me: null })
   await act(async () => app.result.current.handleLogout())
+  await act(async () => app.result.current.loadSession())
   expect(lifetime.registry.begin()).toBeNull()
   expect(app.result.current.getEditorWorkspace()).toBeNull()
-})
-
-it('does not let an old unmounted controller retire a successor workspace on its delayed logout continuation', async () => {
-  const { handle } = installAppControllerClerum()
-  handle.getSessionState.mockResolvedValue({
-    authenticated: true,
-    me: HARNESS_ME,
-    sandboxUiSessionEpoch: 3,
-    sessionGeneration: 10,
-    editorService: {
-      environmentKey: 'fixture-env',
-      restRouteBase: 'https://api.example.test',
-      configuredRpcOrigin: null,
-    },
-  })
-  let finishLogout!: (value: { ok: true; sessionGeneration: number }) => void
-  handle.logout.mockReturnValueOnce(
-    new Promise(resolve => {
-      finishLogout = resolve
-    })
-  )
-  const first = renderAppController()
-  unmount = first.unmount
-  await waitFor(() => expect(first.result.current.isAuthenticated).toBe(true))
-  let pending!: Promise<unknown>
-  act(() => {
-    pending = first.result.current.handleLogout()
-  })
-  expect(handle.logout).toHaveBeenCalledOnce()
-  first.unmount()
-  unmount = undefined
-  const second = renderAppController()
-  unmount = second.unmount
-  await waitFor(() => expect(second.result.current.isAuthenticated).toBe(true))
-  const successor = second.result.current.getEditorWorkspace()
-  expect(successor).not.toBeNull()
-  act(() =>
-    second.result.current.setWorkspaceTabs(state =>
-      openAppTab(state, { id: 'successor-app', appRef: 'ns/app' })
-    )
-  )
-  expect(second.result.current.workspaceTabs.activeTabId).toBe('successor-app')
-  await act(async () => {
-    finishLogout({ ok: true, sessionGeneration: 11 })
-    await pending
-  })
-  expect(second.result.current.getEditorWorkspace()?.workspace.identity.workspaceIncarnation).toBe(
-    successor!.workspace.identity.workspaceIncarnation
-  )
-  expect(second.result.current.workspaceTabs.activeTabId).toBe('successor-app')
 })

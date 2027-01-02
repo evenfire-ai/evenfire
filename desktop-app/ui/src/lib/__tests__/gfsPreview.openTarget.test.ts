@@ -39,7 +39,11 @@ async function runtimePayload(resource: ResolvedGfsResource) {
   const send = vi.fn()
   const { PluginSdkRuntime } = await import('../../../../src/pluginSdkRuntime')
   const runtime = new PluginSdkRuntime({
-    service: { resolveGfsUri: async () => resolved } as unknown as AppService,
+    service: {
+      getTokenMetadata: () => ({ hasSession: true }),
+      getCachedUserId: () => 'member',
+      resolveGfsUri: async () => resolved,
+    } as unknown as AppService,
     getMainWindow: () => ({ isDestroyed: () => false, webContents: { send } }) as never,
     userDataDir,
   })

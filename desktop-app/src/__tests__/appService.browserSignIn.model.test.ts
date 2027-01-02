@@ -5,11 +5,14 @@ import {
   type BrowserSignInHarness,
   type HarnessHold,
   type HoldPoint,
+  SWITCH_TEAM_ROUTE,
   cleanupBrowserSignInHarness,
   createBrowserSignInHarness,
   harnessDriverUsers,
+  signedInRedeemRecord,
 } from '../../testSupport/browserSignInHarness.js'
 import {
+  type EdgeContractRecord,
   type EdgeRecordKey,
   edgeResponse,
   readEdgeRecord,
@@ -599,6 +602,8 @@ type Model = {
   stored: Who | null
   /** The restore's 5 s retry gate (`getSessionState`): the environment and wall time of its last try. */
   gate: { env: Env | null; atMs: number } | null
+  /** The environments that an exit left. No restore there until somebody signs in again. */
+  left: Set<Env | null>
   /** Logins in flight that count (D11): password and a redeem. */
   count: number
   bumps: number
@@ -712,6 +717,13 @@ const REDEEM_RECORD_KEYS: Readonly<Record<RedeemAnswer, EdgeRecordKey>> = {
   unavailable: 'POST /api/v1/oidc/desktop-sign-in/redeem unavailable',
   'rate-limited': 'POST /api/v1/oidc/desktop-sign-in/redeem rate-limited',
   'issuance-unavailable': 'POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable',
+}
+
+/** The edge's answer to a redeem; the recorded sign-in masks its token, so that one is derived. */
+function redeemRecord(answer: RedeemAnswer): EdgeContractRecord {
+  return answer === 'signed-in'
+    ? signedInRedeemRecord()
+    : readEdgeRecord(REDEEM_RECORD_KEYS[answer])
 }
 
 const METHODS_RECORD_KEYS: Readonly<Record<MethodsAnswer, EdgeRecordKey>> = {
@@ -833,6 +845,7 @@ function installOp(m: Model, attemptId: number, answer: RedeemAnswer): void {
       m.bumps += 1
       m.session = 'browser'
       m.stored = 'browser'
+      m.left.delete(m.env)
       endAttempt(m, { outcome: 'signed_in' })
     }
   }
@@ -844,17 +857,25 @@ function signIn(m: Model, who: Who): void {
   bump(m)
   m.session = who
   m.stored = who
+  m.left.delete(m.env)
 }
 
 /** Logout, or a switch to another environment: two bumps, signed out, the old token cleared. */
-function signOutWithTwoBumps(m: Model): void {
+function signOutWithTwoBumps(m: Model, { isLogout = false } = {}): void {
   bump(m)
   bump(m)
+  // Any logout, and a switch with somebody inside, takes the window with it, and nobody is left to
+  // say how the last sign-in went.
+  if (isLogout || m.session !== null) {
+    m.left.add(m.env)
+    if (m.attempt?.phase === 'ended') m.snapshot = { attemptId: m.attempt.id, phase: 'idle' }
+  }
   m.session = null
   m.stored = null
 }
 
 function restoreGated(m: Model): boolean {
+  if (m.left.has(m.env)) return true
   return m.gate !== null && m.gate.env === m.env && m.nowMs - m.gate.atMs < RESTORE_RETRY_GATE_MS
 }
 
@@ -888,16 +909,17 @@ function redeemUserId(): string {
   return (readEdgeRecord(REDEEM_RECORD_KEYS['signed-in']).body as { me: { id: string } }).me.id
 }
 
-function recordedSessionToken(): string {
-  return (readEdgeRecord(REDEEM_RECORD_KEYS['signed-in']).body as { token: string }).token
-}
-
-/** Whose token a saved token is, from the shapes the harness issues. */
-function whoOfToken(token: string | undefined, session: Who | null): Who | null {
+/** Whose token a saved token is, from what the harness issued. */
+function whoOfToken(
+  harness: BrowserSignInHarness,
+  token: string | undefined,
+  session: Who | null
+): Who | null {
   if (token === undefined) return null
-  if (token === recordedSessionToken()) return 'browser'
-  if (token.startsWith('fake-password-session-token-')) return 'password'
-  if (token.startsWith('fake-switch-session-token-')) return session
+  const issuedBy = harness.issuedBy(token)
+  if (issuedBy === REDEEM_ROUTE) return 'browser'
+  if (issuedBy === PASSWORD_LOGIN_ROUTE) return 'password'
+  if (issuedBy === SWITCH_TEAM_ROUTE) return session
   return 'kept'
 }
 
@@ -1168,7 +1190,7 @@ function checkQuiescent(real: Real, m: Model): void {
 function resyncFromObservation(real: Real, m: Model, readsBefore: number): void {
   m.session = realWho(real)
   const envKey = real.runtimeConfig.getActiveEnvKey()
-  m.stored = whoOfToken(real.harness.storedSessionTokens().get(envKey), m.session)
+  m.stored = whoOfToken(real.harness, real.harness.storedSessionTokens().get(envKey), m.session)
   m.snapshot = realSnapshot(real)
   const ids = real.harness.pushes.flatMap(record =>
     record.value.attemptId === null ? [] : [record.value.attemptId]
@@ -1811,7 +1833,7 @@ function bumpCommand(event: BumpKind) {
           break
         }
         case 'logout':
-          signOutWithTwoBumps(m)
+          signOutWithTwoBumps(m, { isLogout: true })
           break
         case 'select':
           selectEffect(m, event.target)
@@ -2062,12 +2084,11 @@ function enterCommand(point: EnterPoint) {
           const hold = makeHold(real, point)
           // The redeem answers 200; the install op's own bump and the session come first
           // (`installAuthenticatedLogin`), then the held bind or token write.
-          heldAt(real, 'redeem').release(
-            edgeResponse(readEdgeRecord(REDEEM_RECORD_KEYS['signed-in']))
-          )
+          heldAt(real, 'redeem').release(edgeResponse(redeemRecord('signed-in')))
           m.redeem = null
           m.bumps += 1
           m.session = 'browser'
+          m.left.delete(m.env)
           m.ownerHold = point
           await drain(real, m)
           expectReached(`Hold(${point})`, hold)
@@ -2139,7 +2160,7 @@ function releaseRedeemCommand(answer: RedeemAnswer) {
     async (m, real) => {
       const redeem = m.redeem
       if (!redeem) throw new Error('model: no held redeem')
-      heldAt(real, 'redeem').release(edgeResponse(readEdgeRecord(REDEEM_RECORD_KEYS[answer])))
+      heldAt(real, 'redeem').release(edgeResponse(redeemRecord(answer)))
       await drain(real, m)
       m.redeem = null
       installOp(m, redeem.attemptId, answer)
@@ -2252,7 +2273,7 @@ const releaseOwnerCommand = new ModelCommand(
           break
         }
         case 'logout':
-          signOutWithTwoBumps(m)
+          signOutWithTwoBumps(m, { isLogout: true })
           settled.push(['queued logout', item.tracked, SESSION_RESOLVES])
           break
         case 'select':
@@ -2728,11 +2749,9 @@ async function runModel(
     }
     harness.routes[REDEEM_ROUTE] = request =>
       edgeResponse(
-        readEdgeRecord(
-          REDEEM_RECORD_KEYS[
-            real.redeemAnswerByCode.get(String((request.body as { code?: unknown }).code)) ??
-              'signed-in'
-          ]
+        redeemRecord(
+          real.redeemAnswerByCode.get(String((request.body as { code?: unknown }).code)) ??
+            'signed-in'
         )
       )
     real.router = createEvenfireDeepLinkRouter({
@@ -2756,6 +2775,7 @@ async function runModel(
       session: null,
       stored: keptToken ? 'kept' : null,
       gate: null,
+      left: new Set(),
       count: 0,
       bumps: 0,
       lastId: 0,

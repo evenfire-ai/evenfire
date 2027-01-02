@@ -77,7 +77,7 @@ describe('TokenStore per-environment slots (spec §5.2)', () => {
     })
     const store = new TokenStore()
 
-    await expect(store.clearSessionToken(ENV_A)).resolves.toBeUndefined()
+    await expect(store.clearSessionToken(ENV_A)).resolves.toEqual({ tokenLeft: false })
     expect(keytar.deletePassword).toHaveBeenCalledWith(SERVICE, LEGACY_ACCOUNT)
   })
 

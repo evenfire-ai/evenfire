@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { AppService } from '../../../../../src/appService'
 import type { DesktopRuntimeConfigState } from '../../../../../src/types'
+import { sessionUuid, testSessionToken } from '../../../../../testSupport/sessionTokens'
 import { useAuthController } from '../useAuthController'
 import { wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
 
@@ -15,12 +16,12 @@ const mocks = vi.hoisted(() => ({
   completeDesktopSetup: vi.fn(),
   getRuntimeConfigState: vi.fn(),
   getSessionGeneration: vi.fn(),
-  logoutForEnvironmentMismatch: vi.fn(),
+  logout: vi.fn(),
   onDesktopEnvironmentSetup: vi.fn(),
   onDesktopSetupToken: vi.fn(),
-  onExternalLogout: vi.fn(),
-  onSessionCleared: vi.fn(),
-  onSessionEnded: vi.fn(),
+  onSigningOut: vi.fn(),
+  getLastSessionExit: vi.fn(),
+  onSessionRenewalChanged: vi.fn(),
   saveRuntimeConfig: vi.fn(),
   selectRuntimeConfig: vi.fn(),
   selectRuntimeConfigForHandoff: vi.fn(),
@@ -71,7 +72,6 @@ let setBootingForTest: ((value: boolean) => void) | null = null
 let setAuthenticatedForTest: ((value: boolean) => void) | null = null
 let runtimeConfigModule: typeof import('../../../../../src/config') | null = null
 let nativeAppService: AppService | null = null
-let mismatchLogoutGeneration: number | null = null
 let runtimeConfigDirectory = ''
 const originalOnboardingPreview = process.env.EVENFIRE_ONBOARDING_PREVIEW
 const frozenProfileIdMilliseconds = 1790000000000
@@ -80,8 +80,6 @@ function Probe() {
   const auth = useAuthController({
     setStatus: mocks.setStatus,
     onSessionNeedsLoad: mocks.loadSession,
-    onSessionEnded: mocks.onSessionEnded,
-    logoutForEnvironmentMismatch: mocks.logoutForEnvironmentMismatch,
   })
   setBootingForTest = auth.setBooting
   setAuthenticatedForTest = auth.setIsAuthenticated
@@ -149,7 +147,6 @@ beforeEach(async () => {
   setAuthenticatedForTest = null
   runtimeConfigModule = null
   nativeAppService = null
-  mismatchLogoutGeneration = null
   delete process.env.EVENFIRE_ONBOARDING_PREVIEW
   runtimeConfigDirectory = await fsp.mkdtemp(path.join(os.tmpdir(), 'evenfire-desktop-env-test-'))
   vi.doUnmock('electron')
@@ -176,7 +173,7 @@ beforeEach(async () => {
     nativeAppService as unknown as {
       tokenStore: { clearSessionToken: ReturnType<typeof vi.fn> }
     }
-  ).tokenStore.clearSessionToken = vi.fn().mockResolvedValue(undefined)
+  ).tokenStore.clearSessionToken = vi.fn().mockResolvedValue({ tokenLeft: false })
 
   mocks.getRuntimeConfigState.mockImplementation(async () =>
     runtimeConfigModule!.getDesktopRuntimeConfigState()
@@ -204,17 +201,14 @@ beforeEach(async () => {
     }
   )
   mocks.loadSession.mockImplementation(async () => setBootingForTest?.(false))
-  mocks.logoutForEnvironmentMismatch.mockImplementation(async () => {
-    setAuthenticatedForTest?.(false)
-    mismatchLogoutGeneration = await nativeAppService!.logout()
-    return mismatchLogoutGeneration
-  })
+  mocks.logout.mockImplementation(async () => void (await nativeAppService!.logout()))
   mocks.onDesktopSetupToken.mockImplementation(listener => {
     desktopSetupTokenListener = listener
     return () => undefined
   })
-  mocks.onExternalLogout.mockReturnValue(() => undefined)
-  mocks.onSessionCleared.mockReturnValue(() => undefined)
+  mocks.onSigningOut.mockReturnValue(() => undefined)
+  mocks.getLastSessionExit.mockResolvedValue(null)
+  mocks.onSessionRenewalChanged.mockReturnValue(() => undefined)
   mocks.getLoginMethods.mockResolvedValue({
     model: { kind: 'methods', provider: null, password: true },
     generation: 0,
@@ -239,8 +233,11 @@ beforeEach(async () => {
       onDesktopEnvironmentSetup: mocks.onDesktopEnvironmentSetup,
       onDesktopSetupToken: mocks.onDesktopSetupToken,
       completeDesktopSetup: mocks.completeDesktopSetup,
-      onExternalLogout: mocks.onExternalLogout,
-      onSessionCleared: mocks.onSessionCleared,
+      onSigningOut: mocks.onSigningOut,
+      isSigningOut: async () => false,
+      logout: mocks.logout,
+      getLastSessionExit: mocks.getLastSessionExit,
+      onSessionRenewalChanged: mocks.onSessionRenewalChanged,
       getLoginMethods: mocks.getLoginMethods,
       getBrowserSignInState: mocks.getBrowserSignInState,
       onBrowserSignInChanged: mocks.onBrowserSignInChanged,
@@ -317,9 +314,9 @@ describe('Desktop environment handoff', () => {
     await runtimeConfigModule!.selectDesktopRuntimeConfigOption(other.id)
     const { AuthClient } = await import('../../../../../src/authClient')
     vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue({
-      token: 'synthetic-new-session',
+      token: testSessionToken('synthetic-new-session', { userId: 'new-user' }),
       me: {
-        id: 'new-user',
+        id: sessionUuid('new-user'),
         email: 'new@example.test',
         name: 'New',
         picture: null,
@@ -338,7 +335,7 @@ describe('Desktop environment handoff', () => {
     })
     mocks.loadSession.mockClear()
     await act(async () => confirmDesktopEnvironmentSetupForTest?.())
-    expect(nativeAppService!.getCachedUserId()).toBe('new-user')
+    expect(nativeAppService!.getCachedUserId()).toBe(sessionUuid('new-user'))
     expect(mocks.loadSession).not.toHaveBeenCalled()
     expect(screen.getByTestId('pending-environment')).toHaveTextContent('none')
     expect(mocks.setStatus.mock.calls.filter(([, tone]) => tone === 'success')).toEqual([])
@@ -602,9 +599,9 @@ describe('Desktop environment handoff', () => {
     await act(async () => confirmation)
 
     finishLogin({
-      token: 'synthetic-session-during-refresh',
+      token: testSessionToken('synthetic-session-during-refresh', { userId: 'refresh-race-user' }),
       me: {
-        id: 'refresh-race-user',
+        id: sessionUuid('refresh-race-user'),
         email: 'refresh-race@example.test',
         name: 'Refresh Race User',
         picture: null,
@@ -1323,7 +1320,7 @@ describe('Desktop environment handoff', () => {
     render(<Probe />)
     await waitFor(() => expect(screen.getByTestId('configuration-loaded')).toHaveTextContent('yes'))
     await act(async () => setAuthenticatedForTest?.(true))
-    mocks.logoutForEnvironmentMismatch.mockClear()
+    mocks.logout.mockClear()
 
     let handoff!: Promise<void>
     await act(async () => {
@@ -1351,7 +1348,7 @@ describe('Desktop environment handoff', () => {
     await act(async () => handoff)
 
     expect(screen.getByTestId('pending-environment-switch')).toHaveTextContent('none')
-    expect(mocks.logoutForEnvironmentMismatch).not.toHaveBeenCalled()
+    expect(mocks.logout).not.toHaveBeenCalled()
     expect(mocks.setStatus).toHaveBeenCalledWith(
       'Desktop setup link rejected because multiple saved environments use this REST API.',
       'error'
@@ -1362,7 +1359,7 @@ describe('Desktop environment handoff', () => {
     render(<Probe />)
     await waitFor(() => expect(screen.getByTestId('configuration-loaded')).toHaveTextContent('yes'))
     await act(async () => setAuthenticatedForTest?.(true))
-    mocks.logoutForEnvironmentMismatch.mockClear()
+    mocks.logout.mockClear()
     mocks.clearQueryCache.mockClear()
 
     let handoff!: Promise<void>
@@ -1380,14 +1377,14 @@ describe('Desktop environment handoff', () => {
       )
     )
 
-    expect(mocks.logoutForEnvironmentMismatch).not.toHaveBeenCalled()
+    expect(mocks.logout).not.toHaveBeenCalled()
     expect(mocks.clearQueryCache).not.toHaveBeenCalled()
     expect(screen.getByTestId('pending-environment')).toHaveTextContent('none')
 
     await act(async () => cancelDesktopEnvironmentSwitchForTest?.())
     await act(async () => handoff)
 
-    expect(mocks.logoutForEnvironmentMismatch).not.toHaveBeenCalled()
+    expect(mocks.logout).not.toHaveBeenCalled()
     expect(mocks.selectRuntimeConfigForHandoff).not.toHaveBeenCalled()
     expect(mocks.clearQueryCache).not.toHaveBeenCalled()
     expect(screen.getByTestId('is-authenticated')).toHaveTextContent('yes')
@@ -1398,7 +1395,7 @@ describe('Desktop environment handoff', () => {
     render(<Probe />)
     await waitFor(() => expect(screen.getByTestId('configuration-loaded')).toHaveTextContent('yes'))
     await act(async () => setAuthenticatedForTest?.(true))
-    mocks.logoutForEnvironmentMismatch.mockClear()
+    mocks.logout.mockClear()
 
     let handoff!: Promise<void>
     await act(async () => {
@@ -1419,7 +1416,7 @@ describe('Desktop environment handoff', () => {
     await act(async () => confirmDesktopEnvironmentSwitchForTest?.())
     await act(async () => handoff)
 
-    expect(mocks.logoutForEnvironmentMismatch).not.toHaveBeenCalled()
+    expect(mocks.logout).not.toHaveBeenCalled()
     expect(mocks.selectRuntimeConfigForHandoff).not.toHaveBeenCalled()
     expect(screen.getByTestId('pending-environment')).toHaveTextContent('none')
     expect(mocks.setStatus).toHaveBeenCalledWith(
@@ -1479,9 +1476,9 @@ describe('Desktop environment handoff', () => {
     }
     app.authClient = {
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'synthetic-session-user-a',
+        token: testSessionToken('synthetic-session-user-a'),
         me: {
-          id: 'user-a',
+          id: sessionUuid('user-a'),
           email: 'user-a@example.test',
           name: 'User A',
           picture: null,
@@ -1505,7 +1502,7 @@ describe('Desktop environment handoff', () => {
     )
   })
 
-  it('logs out and selects the linked saved environment after switch confirmation', async () => {
+  it('logs out after switch confirmation, and leaves the linked environment to the next window', async () => {
     const state = await runtimeConfigModule!.getDesktopRuntimeConfigState()
     const otherOption = state.options.find(
       option => option.externalRestApiBaseUrl === otherEnvironment.externalRestApiBaseUrl
@@ -1533,15 +1530,20 @@ describe('Desktop environment handoff', () => {
         `${targetEnvironment.externalRestApiBaseUrl}/api/v1`
       )
     )
-    expect(mocks.logoutForEnvironmentMismatch).not.toHaveBeenCalled()
+    expect(mocks.logout).not.toHaveBeenCalled()
     await act(async () => confirmDesktopEnvironmentSwitchForTest?.())
     await act(async () => handoff)
 
-    expect(mocks.logoutForEnvironmentMismatch).toHaveBeenCalledOnce()
-    expect(mocks.selectRuntimeConfigForHandoff).toHaveBeenCalledWith(
-      await savedTargetOptionId(),
-      mismatchLogoutGeneration
-    )
+    expect(mocks.logout.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
+          appName: targetEnvironment.appName,
+        }),
+      ],
+    ])
+    expect(mocks.selectRuntimeConfigForHandoff).not.toHaveBeenCalled()
+    expect(mocks.setStatus).not.toHaveBeenCalled()
     expect(screen.getByTestId('pending-environment')).toHaveTextContent('none')
   })
 

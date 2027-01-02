@@ -359,9 +359,10 @@ function refusalReasonOf(bodyText: string): DesktopLoginRefusalReason | null {
 
 /**
  * A redeem answer other than 200, as its §5.2 row (D17): a 403 whose reason is in PR 2's set is
- * `refused` with it, a 409 is `failed(no_longer_available)`, and every other status, and no
- * answer at all, is `failed`. The parameter type leaves out the 200 arm, so `status` alone tells
- * the two arms that remain apart; a caller picks out the 200 arm with `'body' in answer`.
+ * `refused` with it, a 409 is `failed(no_longer_available)`, a 426 is `failed(upgrade_required)`,
+ * and every other status, and no answer at all, is `failed`. The parameter type leaves out the 200
+ * arm, so `status` alone tells the two arms that remain apart; a caller picks out the 200 arm with
+ * `'body' in answer`.
  */
 export function mapRedeemAnswer(
   answer: Exclude<RedeemHttpAnswer, { status: 200 }>
@@ -374,8 +375,10 @@ export function mapRedeemAnswer(
     }
     case 409:
       return { outcome: 'failed', reason: 'no_longer_available' }
+    case 426:
+      return { outcome: 'failed', reason: 'upgrade_required' }
     default:
-      // 400, 426, 429, 503 and any other status.
+      // 400, 429, 503 and any other status.
       return { outcome: 'failed' }
   }
 }

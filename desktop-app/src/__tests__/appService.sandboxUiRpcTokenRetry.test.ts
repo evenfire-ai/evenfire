@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 
 // The RPC-token retry around the sandbox-ui calls is exercised through the REAL
@@ -86,7 +87,7 @@ function bearersSent(): string[] {
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken('session-token')
   return svc
 }
 

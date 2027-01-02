@@ -69,37 +69,6 @@ it('retains a lifetime across same-account team and email changes, and replaces 
   expect(initial?.registry.begin()).toBeNull()
 })
 
-it('does not revive a retired lifetime when an older authenticated load resolves after external logout', async () => {
-  const { handle, clerum } = installAppControllerClerum()
-  handle.getSessionState.mockResolvedValue(snapshot())
-  const app = renderAppController()
-  unmount = app.unmount
-  await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
-  const initial = current(app.result.current)
-  expect(initial).toBeTruthy()
-  let release!: (value: ReturnType<typeof snapshot>) => void
-  handle.getSessionState.mockImplementationOnce(
-    () =>
-      new Promise(resolve => {
-        release = resolve
-      })
-  )
-  let loading!: Promise<void>
-  act(() => {
-    loading = app.result.current.loadSession()
-  })
-  const auth = (clerum as unknown as { auth: { onExternalLogout: ReturnType<typeof vi.fn> } }).auth
-  const externalLogout = auth.onExternalLogout.mock.calls.at(-1)?.[0] as () => void
-  expect(externalLogout).toBeTypeOf('function')
-  act(() => externalLogout())
-  expect(initial?.registry.begin()).toBeNull()
-  await act(async () => {
-    release(snapshot())
-    await loading
-  })
-  expect(current(app.result.current)).toBeNull()
-})
-
 it('ignores stale publications without hiding the current lifetime and denies a same-epoch mismatch', async () => {
   const { handle } = installAppControllerClerum()
   handle.getSessionState.mockResolvedValue(snapshot())
@@ -149,7 +118,7 @@ it('ignores invalidation at birth, retires a later invalidation, and rejects a b
   expect(current(app.result.current)?.workspace.identity.sandboxUiSessionEpoch).toBe(4)
 })
 
-it('keeps a live lifetime on failed logout and retires it on a successful logout reset', async () => {
+it('keeps a live lifetime on a failed logout', async () => {
   const { handle } = installAppControllerClerum()
   handle.getSessionState.mockResolvedValue(snapshot())
   handle.logout.mockRejectedValueOnce(new Error('fixture failure'))
@@ -160,37 +129,6 @@ it('keeps a live lifetime on failed logout and retires it on a successful logout
   expect(initial).toBeTruthy()
   await act(async () => app.result.current.handleLogout())
   expect(current(app.result.current)?.registry).toBe(initial?.registry)
-  handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 11 })
-  handle.getSessionState.mockResolvedValue({ authenticated: false, me: null })
-  await act(async () => app.result.current.handleLogout())
-  expect(initial?.registry.begin()).toBeNull()
-  expect(current(app.result.current)).toBeNull()
-})
-
-it('continues an external sign-out when an editor retirement subscriber throws', async () => {
-  const { handle, clerum } = installAppControllerClerum()
-  handle.getSessionState.mockResolvedValue(snapshot())
-  const app = renderAppController()
-  unmount = app.unmount
-  await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
-  const failure = new Error('fixture retirement listener')
-  const report = vi.fn()
-  vi.stubGlobal('reportError', report)
-  const remove = editorDocumentOwner(document).subscribe(() => {
-    throw failure
-  })
-  try {
-    const auth = (clerum as unknown as { auth: { onExternalLogout: ReturnType<typeof vi.fn> } })
-      .auth
-    const externalLogout = auth.onExternalLogout.mock.calls.at(-1)?.[0] as () => void
-    expect(() => act(() => externalLogout())).not.toThrow()
-    expect(app.result.current.isAuthenticated).toBe(false)
-    expect(current(app.result.current)).toBeNull()
-    await waitFor(() => expect(report).toHaveBeenCalledWith(failure))
-  } finally {
-    remove()
-    vi.unstubAllGlobals()
-  }
 })
 
 it('continues an authenticated publication when an editor subscriber throws', async () => {
@@ -268,45 +206,6 @@ it('keeps a newer workspace when an older authenticated load settles later', asy
   })
   expect(current(app.result.current)?.registry).toBe(newer?.registry)
   expect(current(app.result.current)?.workspace.identity.sandboxUiSessionEpoch).toBe(4)
-})
-
-it('allows a fresh local incarnation after external reset even when Main retains the same session epoch', async () => {
-  const { handle, clerum } = installAppControllerClerum()
-  handle.getSessionState.mockResolvedValue(snapshot())
-  const app = renderAppController()
-  unmount = app.unmount
-  await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
-  const oldWorkspace = current(app.result.current)
-  const auth = (clerum as unknown as { auth: { onExternalLogout: ReturnType<typeof vi.fn> } }).auth
-  const externalLogout = auth.onExternalLogout.mock.calls.at(-1)?.[0] as () => void
-  act(() => externalLogout())
-  expect(current(app.result.current)).toBeNull()
-  await act(async () => app.result.current.loadSession())
-  const fresh = current(app.result.current)
-  expect(fresh?.workspace.identity.sandboxUiSessionEpoch).toBe(3)
-  expect(fresh?.workspace.identity.workspaceIncarnation).not.toBe(
-    oldWorkspace?.workspace.identity.workspaceIncarnation
-  )
-  expect(fresh?.registry).not.toBe(oldWorkspace?.registry)
-  expect(oldWorkspace?.registry.begin()).toBeNull()
-})
-
-it('keeps the document generation floor across a logout reset', async () => {
-  const { handle, clerum } = installAppControllerClerum()
-  handle.getSessionState.mockResolvedValue(snapshot(3, 20))
-  const app = renderAppController()
-  unmount = app.unmount
-  await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
-  expect(current(app.result.current)).toBeTruthy()
-  const auth = (clerum as unknown as { auth: { onExternalLogout: ReturnType<typeof vi.fn> } }).auth
-  const externalLogout = auth.onExternalLogout.mock.calls.at(-1)?.[0] as () => void
-  act(() => externalLogout())
-  handle.getSessionState.mockResolvedValue(snapshot(3, 19))
-  await act(async () => app.result.current.loadSession())
-  expect(current(app.result.current)).toBeNull()
-  handle.getSessionState.mockResolvedValue(snapshot(3, 20))
-  await act(async () => app.result.current.loadSession())
-  expect(current(app.result.current)?.workspace.identity.birthSessionGeneration).toBe(20)
 })
 
 it('does not let an older signed-out load retire a newer authenticated workspace', async () => {
@@ -396,81 +295,6 @@ it('retires the document owner on an existing invalidation while no controller i
   await waitFor(() => expect(second.result.current.isAuthenticated).toBe(true))
   expect(current(second.result.current)?.workspace.identity.sandboxUiSessionEpoch).toBe(4)
   expect(current(second.result.current)?.registry).not.toBe(oldWorkspace?.registry)
-})
-
-it('does not let an unmounted presentation logout reset retire a newer document workspace', async () => {
-  const { handle } = installAppControllerClerum()
-  handle.getSessionState.mockResolvedValue(snapshot())
-  let release!: (value: { ok: true; sessionGeneration: number }) => void
-  handle.logout.mockImplementationOnce(
-    () =>
-      new Promise(resolve => {
-        release = resolve
-      })
-  )
-  const first = renderAppController()
-  unmount = first.unmount
-  await waitFor(() => expect(first.result.current.isAuthenticated).toBe(true))
-  expect(current(first.result.current)).toBeTruthy()
-  let oldLogout!: Promise<void>
-  act(() => {
-    oldLogout = first.result.current.handleLogout()
-  })
-  expect(handle.logout).toHaveBeenCalledOnce()
-  first.unmount()
-  unmount = undefined
-  handle.getSessionState.mockResolvedValue(snapshot(4, 12))
-  const second = renderAppController()
-  unmount = second.unmount
-  await waitFor(() => expect(second.result.current.isAuthenticated).toBe(true))
-  const fresh = current(second.result.current)
-  expect(fresh?.workspace.identity.sandboxUiSessionEpoch).toBe(4)
-  await act(async () => {
-    release({ ok: true, sessionGeneration: 11 })
-    await oldLogout
-  })
-  expect(current(second.result.current)?.registry).toBe(fresh?.registry)
-  expect(fresh?.registry.begin()).not.toBeNull()
-})
-
-it('retires the workspace installed when a still-mounted presentation commits a delayed logout reset', async () => {
-  const { handle } = installAppControllerClerum()
-  handle.getSessionState.mockResolvedValue(snapshot())
-  let release!: (value: { ok: true; sessionGeneration: number }) => void
-  handle.logout.mockImplementationOnce(
-    () =>
-      new Promise(resolve => {
-        release = resolve
-      })
-  )
-  const app = renderAppController()
-  unmount = app.unmount
-  await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
-  let logout!: Promise<void>
-  act(() => {
-    logout = app.result.current.handleLogout()
-  })
-  handle.getSessionState.mockResolvedValue(snapshot(4, 12))
-  await act(async () => app.result.current.loadSession())
-  const installed = current(app.result.current)
-  expect(installed?.workspace.identity.sandboxUiSessionEpoch).toBe(4)
-  let releaseLoad!: (value: { authenticated: false; me: null }) => void
-  handle.getSessionState.mockImplementationOnce(
-    () =>
-      new Promise(resolve => {
-        releaseLoad = resolve
-      })
-  )
-  act(() => {
-    release({ ok: true, sessionGeneration: 11 })
-  })
-  await waitFor(() => expect(releaseLoad).toBeTypeOf('function'))
-  expect(installed?.registry.begin()).toBeNull()
-  expect(current(app.result.current)).toBeNull()
-  await act(async () => {
-    releaseLoad({ authenticated: false, me: null })
-    await logout
-  })
 })
 
 it('does not let an unmounted presentation signed-out result retire the current document owner', async () => {

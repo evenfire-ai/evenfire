@@ -11,7 +11,14 @@ import type { TokenStore } from '../src/tokenStore.js'
 import type { BrowserSignInSnapshot, SessionMe } from '../src/types.js'
 import { testSessionMe, testTeamSwitchResult } from './authTestFixtures.js'
 import { FakeBrowserSignInClock } from './browserSignInClock.js'
-import { type EdgeRecordKey, edgeResponse, readEdgeRecord } from './edgeContractRecords.js'
+import {
+  type EdgeContractRecord,
+  type EdgeRecordKey,
+  deriveEdgeRecord,
+  edgeResponse,
+  readEdgeRecord,
+} from './edgeContractRecords.js'
+import { testSessionToken } from './sessionTokens.js'
 
 /**
  * The real `AppService` for the browser sign-in model (state model §7.3): a temp `userData`
@@ -91,8 +98,7 @@ export async function pushedBrowserSignInSnapshots(): Promise<BrowserSignInSnaps
  * `installTokenWrite` on the next `keytar.setPassword` of a token that is not a team switch's.
  * The store's other reads never take `restoreTokenRead`: a read of another environment's
  * account, and the fallbacks a read that finds no token goes on to, the legacy env keys' accounts
- * and the global `session-token` slot (`tokenStore.ts` `migrateLegacyEnvToken`,
- * `migrateLegacyGlobalToken`).
+ * and the global `session-token` slot (`TokenStore.getSessionTokenInternal`).
  *
  * The two chat-store holds match by user id, not by call site. `restoreChatBind` takes the next
  * bind of the restore driver's user, and `installChatBind` the next bind of the redeem answer's
@@ -173,6 +179,8 @@ export type BrowserSignInHarness = {
    * (with `realTokenStore`, before admission, as `tokenWrites`).
    */
   tokenReads: SeqRecord<string>[]
+  /** `<METHOD> <pathname>` of the route that answered this session token, if any did. */
+  issuedBy(token: string): string | undefined
   /** URLs passed to `shell.openExternal`. */
   opens: SeqRecord<string>[]
   /** Each value the generation observer was given, in order (state model §7.3, seam 1). */
@@ -296,7 +304,32 @@ export const harnessDriverUsers = Object.freeze({
   }),
 })
 
-const KEPT_SESSION_TOKEN = 'fake-kept-session-token'
+/**
+ * The edge's recorded `signed-in` answer, with a session of the kind that Desktop asks for. The
+ * recording masks the token, so its own value is not one the edge could answer.
+ */
+export function signedInRedeemRecord(): EdgeContractRecord {
+  return deriveEdgeRecord(
+    'POST /api/v1/oidc/desktop-sign-in/redeem signed-in',
+    'signed-in:session-token',
+    recorded => {
+      const body = recorded as { me: { id: string; email: string } }
+      const { id: userId, email } = body.me
+      return {
+        ...body,
+        token: testSessionToken('browser', { userId, email }),
+        // Such a session names no team, whichever kind the recording was made with.
+        me: { ...body.me, teamId: null, teamName: null, role: null },
+      }
+    }
+  )
+}
+
+/** The session token `signedInRedeemRecord` answers. */
+export function redeemedSessionToken(): string {
+  return (signedInRedeemRecord().body as { token: string }).token
+}
+
 const REST_B = 'https://api-b.example.test'
 const REST_C = 'https://api-c.example.test'
 const HUB_BASE_URL = 'https://hub.example.test'
@@ -316,7 +349,7 @@ const FETCH_HOLD_POINTS: Readonly<Record<string, HoldPoint>> = {
   'GET /api/v1/auth/methods': 'methods',
   'POST /api/v1/oidc/desktop-sign-in/redeem': 'redeem',
 }
-const SWITCH_TEAM_ROUTE = 'POST /api/v1/me/switch-team'
+export const SWITCH_TEAM_ROUTE = 'POST /api/v1/me/switch-team'
 const DRAIN_QUIET_TURNS = 3
 const DRAIN_TURN_LIMIT = 1000
 /** Real time a drain may spend on turns with real I/O in flight (see `drain`). */
@@ -502,8 +535,9 @@ export async function createBrowserSignInHarness(
   const keychain = new Map<string, string>()
   const keychainCalls: SeqRecord<KeychainCall>[] = []
   const sessionsByToken = new Map<string, SessionMe>()
-  const switchTokens = new Set<string>()
   const issued = { password: 0, switch: 0 }
+  const issuedRoutes = new Map<string, string>()
+  const keptSessionToken = testSessionToken('kept', { userId: harnessDriverUsers.restore.id })
 
   const consoleSpies = CONSOLE_LEVELS.map(level => {
     const original = console[level].bind(console)
@@ -591,9 +625,9 @@ export async function createBrowserSignInHarness(
     if (held) throw new Error(`a Response answers only a fetch hold, not ${point}`)
   }
 
-  const issueToken = (kind: keyof typeof issued) => {
+  const issueToken = (kind: keyof typeof issued, userId: string) => {
     issued[kind] += 1
-    return `fake-${kind}-session-token-${issued[kind]}`
+    return testSessionToken(`${kind}-${issued[kind]}`, { userId })
   }
 
   const routes: HarnessRoutes = {
@@ -601,11 +635,13 @@ export async function createBrowserSignInHarness(
     // this route.
     'GET /api/v1/auth/methods': () =>
       edgeResponse(readEdgeRecord('GET /api/v1/auth/methods password-and-oidc')),
-    // The edge's recorded sign-in. A test that needs another answer replaces this route.
-    'POST /api/v1/oidc/desktop-sign-in/redeem': () =>
-      edgeResponse(readEdgeRecord('POST /api/v1/oidc/desktop-sign-in/redeem signed-in')),
+    // A test that needs another answer replaces this route.
+    'POST /api/v1/oidc/desktop-sign-in/redeem': () => edgeResponse(signedInRedeemRecord()),
     'POST /api/v1/auth/password-login': () =>
-      json(200, { token: issueToken('password'), me: harnessDriverUsers.password }),
+      json(200, {
+        token: issueToken('password', harnessDriverUsers.password.id),
+        me: harnessDriverUsers.password,
+      }),
     'GET /api/v1/me': request => {
       const me = sessionsByToken.get(bearerToken(request))
       return me ? json(200, me) : json(401, { error: 'Unauthorized' })
@@ -614,7 +650,7 @@ export async function createBrowserSignInHarness(
       const me = sessionsByToken.get(bearerToken(request))
       if (!me) return json(401, { error: 'Unauthorized' })
       const teamId = String((request.body as { teamId?: unknown } | undefined)?.teamId ?? '')
-      const token = issueToken('switch')
+      const token = issueToken('switch', me.id)
       sessionsByToken.set(token, { ...me, teamId, teamName: teamId })
       return json(200, testTeamSwitchResult(teamId, token))
     },
@@ -624,6 +660,7 @@ export async function createBrowserSignInHarness(
         externalRestApiBaseUrl: new URL(request.url).origin,
         rpcProxyBaseUrl: DISCOVERED_RPC_BASE_URL,
       }),
+    'POST /api/v1/auth/logout': () => json(200, { ok: true, sessionPresented: true }),
     'GET /health': () => json(200, { status: 'ok' }),
     // The hub's answer, as `appService.setupRestoreRace.test.ts` builds it.
     'POST /api/v1/invitations-flow/desktop-setup/complete': request =>
@@ -648,7 +685,7 @@ export async function createBrowserSignInHarness(
     }
     const record = body as { token?: unknown; me?: { id?: unknown } } | null
     if (typeof record?.token !== 'string') return answer
-    if (key === SWITCH_TEAM_ROUTE) switchTokens.add(record.token)
+    issuedRoutes.set(record.token, key)
     if (record.me && typeof record.me.id === 'string') {
       sessionsByToken.set(record.token, record.me as SessionMe)
     }
@@ -724,9 +761,10 @@ export async function createBrowserSignInHarness(
       setPassword: (_service: string, account: string, password: string) => {
         recordKeychainCall('setPassword', account)
         // A team switch writes its token through the same store call (`commitSessionToken`).
-        const pending = switchTokens.has(password)
-          ? undefined
-          : holds.get('installTokenWrite')?.shift()
+        const pending =
+          issuedRoutes.get(password) === SWITCH_TEAM_ROUTE
+            ? undefined
+            : holds.get('installTokenWrite')?.shift()
         return passThroughHold(pending, 'keytar.setPassword', held => {
           refuseResponse('installTokenWrite')(held)
           keychain.set(account, password)
@@ -796,9 +834,9 @@ export async function createBrowserSignInHarness(
   await runtimeConfig.selectDesktopRuntimeConfigOption(activeOptionId)
   if (options.keptToken) {
     const activeEnvKey = runtimeConfig.getActiveEnvKey()
-    if (options.realTokenStore) keychain.set(keychainAccount(activeEnvKey), KEPT_SESSION_TOKEN)
-    else savedTokens.set(activeEnvKey, KEPT_SESSION_TOKEN)
-    sessionsByToken.set(KEPT_SESSION_TOKEN, harnessDriverUsers.restore)
+    if (options.realTokenStore) keychain.set(keychainAccount(activeEnvKey), keptSessionToken)
+    else savedTokens.set(activeEnvKey, keptSessionToken)
+    sessionsByToken.set(keptSessionToken, harnessDriverUsers.restore)
   }
 
   const fakeTokenStore = {
@@ -817,7 +855,8 @@ export async function createBrowserSignInHarness(
       tokenWrites.push({ seq: nextSeq(), value: token })
       secretsSeen.push(token)
       // A team switch writes its token through the same method (`commitSessionToken`).
-      const point: HoldPoint | null = switchTokens.has(token) ? null : 'installTokenWrite'
+      const point: HoldPoint | null =
+        issuedRoutes.get(token) === SWITCH_TEAM_ROUTE ? null : 'installTokenWrite'
       return passThrough(point, 'tokenStore.setSessionToken', held => {
         refuseResponse('installTokenWrite')(held)
         savedTokens.set(envKey, token)
@@ -826,6 +865,7 @@ export async function createBrowserSignInHarness(
     clearSessionToken: (envKey: string, clearOptions: { legacyEnvKeys?: readonly string[] } = {}) =>
       deliver('tokenStore.clearSessionToken', () => {
         for (const key of [envKey, ...(clearOptions.legacyEnvKeys ?? [])]) savedTokens.delete(key)
+        return { tokenLeft: false }
       }),
   }
 
@@ -928,6 +968,7 @@ export async function createBrowserSignInHarness(
     fetches,
     tokenWrites,
     tokenReads,
+    issuedBy: token => issuedRoutes.get(token),
     opens,
     bumpLog,
     clock,

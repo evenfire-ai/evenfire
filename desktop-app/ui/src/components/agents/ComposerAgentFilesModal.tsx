@@ -3,6 +3,7 @@ import { Button, EmptyState, IconButton } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { IconAttachFile, IconClose, IconContexts } from '@components/SidebarNav/icons'
 import { formatSharedFileSize, getSharedFileParentPath, joinSharedFilePath } from '@lib/sharedFiles'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { ComposerAgentFileReference } from '../../uiTypes'
 
 type SharedFilesystemSummary = {
@@ -68,7 +69,7 @@ export function ComposerAgentFilesModal({
       })
       .catch(err => {
         if (cancelled) return
-        setError(err instanceof Error ? err.message : String(err))
+        setError(userErrorMessage(err))
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -94,7 +95,7 @@ export function ComposerAgentFilesModal({
       })
       .catch(err => {
         if (cancelled) return
-        setError(err instanceof Error ? err.message : String(err))
+        setError(userErrorMessage(err))
       })
       .finally(() => {
         if (!cancelled) setLoading(false)

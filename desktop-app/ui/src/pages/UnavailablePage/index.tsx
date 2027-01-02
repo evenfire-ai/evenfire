@@ -1,5 +1,6 @@
 import { useAuthContext } from '@contexts/AuthContext'
 import { Button, DetailRow } from '@components/Common'
+import { userErrorMessage } from '@lib/userErrorMessage'
 
 export function UnavailablePage() {
   const { busy, dependencyHealth, setBooting, setStatus, loadSession } = useAuthContext()
@@ -7,10 +8,7 @@ export function UnavailablePage() {
   const handleRetry = () => {
     setBooting(true)
     loadSession().catch(error => {
-      setStatus(
-        `Health recheck failed: ${error instanceof Error ? error.message : String(error)}`,
-        'error'
-      )
+      setStatus(`Health recheck failed: ${userErrorMessage(error)}`, 'error')
       setBooting(false)
     })
   }

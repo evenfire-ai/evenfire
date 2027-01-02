@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AuthClient } from '../src/authClient.js'
+import { testSessionToken } from '../testSupport/sessionTokens.js'
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
@@ -206,24 +207,6 @@ describe('AuthClient — workflow triggers', () => {
         token: 'sess-token',
         body: { inputs: { topic: 'alpha' } },
         headers: { 'Idempotency-Key': 'idem-123' },
-        retryTransientOnce: true,
-      })
-    )
-  })
-
-  it('does not retry trigger POSTs when no idempotency key is present', async () => {
-    mockRequestJson.mockResolvedValueOnce({ ok: true })
-
-    const client = new AuthClient()
-    await client.triggerWorkflow('sess-token', 'mcp-server', 'recipe-a', {
-      inputs: { topic: 'alpha' },
-    })
-
-    expect(mockRequestJson).toHaveBeenCalledWith(
-      'POST',
-      'http://localhost:8091/api/v1/workflows/mcp-server/recipe-a/trigger',
-      expect.objectContaining({
-        retryTransientOnce: false,
       })
     )
   })
@@ -233,13 +216,14 @@ describe('AuthClient — workflow run artifacts', () => {
   it('lists artifacts through the run-scoped workflows route', async () => {
     mockRequestJson.mockResolvedValueOnce({ artifacts: [] })
 
+    const token = testSessionToken('session-a')
     const client = new AuthClient()
-    await client.listWorkflowRunArtifacts('sess-token', 'sandbox-recipes', 'recipe-a', 'run-1')
+    await client.listWorkflowRunArtifacts(token, 'sandbox-recipes', 'recipe-a', 'run-1')
 
     expect(mockRequestJson).toHaveBeenCalledWith(
       'GET',
       'http://localhost:8091/api/v1/workflows/sandbox-recipes/recipe-a/runs/run-1/artifacts',
-      expect.objectContaining({ token: 'sess-token', retryTransientOnce: true })
+      expect.objectContaining({ token })
     )
   })
 

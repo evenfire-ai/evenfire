@@ -409,7 +409,6 @@ describe('switchToChat transcript memo (#1091 A9)', () => {
       false,
     ],
     ['a logout and login, reopening opens blank', 'logout', true],
-    ['resetChat, reopening opens blank', 'reset', true],
     ['a confirmed revocation of the Host, reopening opens blank', 'revoked', true],
     ['an uncertain hold of the Host, reopening opens blank', 'uncertain', true],
   ] as const
@@ -441,8 +440,6 @@ describe('switchToChat transcript memo (#1091 A9)', () => {
       } else if (event === 'logout') {
         act(() => controller.rerender({ isAuthenticated: false }))
         act(() => controller.rerender({ isAuthenticated: true }))
-      } else if (event === 'reset') {
-        act(() => controller.result.current.resetChat())
       } else if (event === 'revoked' || event === 'uncertain') {
         // Witness: the denial reached the Host authority.
         expect(controller.hostAuthority.isBlocked(host)).toBe(true)

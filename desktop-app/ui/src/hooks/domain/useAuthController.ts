@@ -2,7 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { DEFAULT_TOAST_DURATION_MS } from '@constants/toasts'
 import { ipcErrorCode } from '@lib/ipcErrorCode'
 import { desktopQueryClient } from '@lib/queryClient'
-import { classifySignInFailure } from '@lib/signInFailure'
+import { sessionExitStatuses } from '@lib/sessionExitStatuses'
+import {
+  SIGN_IN_UNSUPPORTED_SERVER,
+  SIGN_IN_UPGRADE_REQUIRED,
+  classifySignInFailure,
+} from '@lib/signInFailure'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   DependencyHealth,
   DesktopReleaseStatus,
@@ -11,6 +17,7 @@ import type {
   DesktopRuntimeConfigState,
   LoginBackendHint,
   SessionMe,
+  SessionRenewalState,
 } from '../../../../src/types'
 import type { Tone } from '../../uiTypes'
 import {
@@ -25,8 +32,6 @@ import { useLoginMethods } from './useLoginMethods'
 interface UseAuthControllerParams {
   setStatus: SetStatusFn
   onSessionNeedsLoad: (options?: { preserveNav?: boolean }) => Promise<void>
-  onSessionEnded: () => void
-  logoutForEnvironmentMismatch: () => Promise<number | null>
 }
 
 // The code main raises for desktop setup, whole, bare or inside the IPC wrapper.
@@ -65,12 +70,7 @@ function getDesktopSetupErrorMessage(error: unknown) {
   return 'Desktop setup could not be completed.'
 }
 
-export function useAuthController({
-  setStatus,
-  onSessionNeedsLoad,
-  onSessionEnded,
-  logoutForEnvironmentMismatch,
-}: UseAuthControllerParams) {
+export function useAuthController({ setStatus, onSessionNeedsLoad }: UseAuthControllerParams) {
   const [booting, setBootingState] = useState(true)
   const bootingRef = useRef(true)
   const setBooting = useCallback((next: boolean) => {
@@ -83,6 +83,7 @@ export function useAuthController({
     busyRef.current = next
     setBusyState(next)
   }, [])
+  const [signingOut, setSigningOut] = useState(false)
   const [statusText, setStatusText] = useState('Ready.')
   const [statusTone, setStatusTone] = useState<Tone>('info')
   const [isAuthenticated, setIsAuthenticatedState] = useState(false)
@@ -92,6 +93,7 @@ export function useAuthController({
     setIsAuthenticatedState(next)
   }, [])
   const [me, setMe] = useState<SessionMe | null>(null)
+  const [sessionRenewal, setSessionRenewal] = useState<SessionRenewalState>('ok')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [desktopSetupAuthorizationToken, setDesktopSetupAuthorizationToken] = useState('')
@@ -224,17 +226,53 @@ export function useAuthController({
     [runBindingChange, setStatus]
   )
 
+  /** Main opens a new window when a session ends, and nothing else remains to tell why. */
+  const showLastSessionExit = async () => {
+    if (isAuthenticatedRef.current) return
+    const exit = await window.clerum.auth.getLastSessionExit()
+    if (!exit) return
+    setEmail(current => current || exit.email || '')
+    for (const { message, tone, toastDurationMs } of sessionExitStatuses(exit)) {
+      setStatus(message, tone, undefined, { toastDurationMs })
+    }
+  }
+
   // Boot effect
   useEffect(() => {
     refreshRuntimeConfigState().catch(() => undefined)
-    onSessionNeedsLoad().catch(error => {
-      setStatus(
-        `Startup failed: ${error instanceof Error ? error.message : String(error)}`,
-        'error'
-      )
+    void (async () => {
+      try {
+        await onSessionNeedsLoad()
+      } catch (error) {
+        setStatus(`Startup failed: ${userErrorMessage(error)}`, 'error')
+      }
+      try {
+        await showLastSessionExit()
+      } catch (error) {
+        console.warn('[Desktop] Could not read why the last session ended:', error)
+      }
+      // Last, because main delivers what waited for this window once it has started.
       setBooting(false)
-    })
+    })()
   }, [refreshRuntimeConfigState])
+
+  useEffect(() => window.clerum.auth.onSigningOut(setSigningOut), [])
+
+  /** Main replaces the window at the end, so nothing here cleans up or tells how it went. */
+  const endSession = useCallback(
+    async (nextEnvironment?: DesktopRuntimeConfig): Promise<void> => {
+      setSigningOut(true)
+      try {
+        await window.clerum.auth.logout(nextEnvironment)
+      } catch (error) {
+        // Another exit may be under way, and then the window goes all the same.
+        setSigningOut(await window.clerum.auth.isSigningOut().catch(() => false))
+        setStatus(`Logout failed: ${userErrorMessage(error)}`, 'error')
+      }
+    },
+    [setStatus]
+  )
+  const handleLogout = useCallback(() => endSession(), [endSession])
 
   // onDesktopSetupToken IPC listener effect
   useEffect(() => {
@@ -256,31 +294,7 @@ export function useAuthController({
     })
   }, [completeDesktopSetupWith, setStatus])
 
-  useEffect(() => {
-    return window.clerum.auth.onExternalLogout(() => {
-      onSessionEnded()
-      setIsAuthenticated(false)
-      setMe(null)
-      setPassword('')
-      setStatus('Signed out after password update.', 'info')
-    })
-  }, [onSessionEnded, setStatus])
-
-  // Main ended the committed session (control-api rejected it). Loading the
-  // session again runs the same signed-out transition as a failed restore.
-  useEffect(() => {
-    return window.clerum.auth.onSessionCleared(() => {
-      setStatus('Your session ended. Sign in again.', 'info')
-      onSessionNeedsLoad().catch(error => {
-        setStatus(
-          `Your session ended, but the desktop could not refresh it: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-          'warn'
-        )
-      })
-    })
-  }, [onSessionNeedsLoad, setStatus])
+  useEffect(() => window.clerum.auth.onSessionRenewalChanged(setSessionRenewal), [])
 
   const handlePasswordLogin = async () => {
     // Before the `try`, whose `finally` would write `busy` and `authTransitioning` (FR-C1).
@@ -296,7 +310,7 @@ export function useAuthController({
       await onSessionNeedsLoad({ preserveNav: true })
     } catch (error) {
       const failure = classifySignInFailure(error instanceof Error ? error.message : String(error))
-      // A 401 or a 429 means the backend answered, so no switch to another backend is
+      // Each of these four means the backend answered, so no switch to another backend is
       // offered.
       if (failure.kind === 'invalid_credentials') {
         setStatus('Email or password is incorrect.', 'error', undefined, {
@@ -306,6 +320,14 @@ export function useAuthController({
       }
       if (failure.kind === 'rate_limited') {
         setStatus(rateLimitedLoginMessage(failure.retryAfterSeconds), 'error')
+        return
+      }
+      if (failure.kind === 'upgrade_required') {
+        setStatus(SIGN_IN_UPGRADE_REQUIRED, 'error')
+        return
+      }
+      if (failure.kind === 'unsupported_server') {
+        setStatus(SIGN_IN_UNSUPPORTED_SERVER, 'error')
         return
       }
       setStatus(
@@ -565,7 +587,7 @@ export function useAuthController({
         handleSelectRuntimeConfig: handleSelectRuntimeConfigForHandoff,
         onSessionNeedsLoad,
         requestEnvironmentSwitchConfirmation,
-        logoutForEnvironmentMismatch,
+        logoutForEnvironmentMismatch: endSession,
         setPendingDesktopEnvironmentSetup,
         setStatus,
       })
@@ -581,7 +603,7 @@ export function useAuthController({
     getDesktopEnvironmentHandoffAuthState,
     getSessionGeneration,
     handleSelectRuntimeConfigForHandoff,
-    logoutForEnvironmentMismatch,
+    endSession,
     onSessionNeedsLoad,
     requestEnvironmentSwitchConfirmation,
     refreshRuntimeConfigState,
@@ -781,7 +803,7 @@ export function useAuthController({
           await onSessionNeedsLoad({ preserveNav: true })
         } catch (error) {
           setStatus(
-            `Could not load the selected desktop environment: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not load the selected desktop environment: ${userErrorMessage(error)}`,
             'error'
           )
         }
@@ -853,6 +875,7 @@ export function useAuthController({
   return {
     booting,
     busy,
+    signingOut,
     statusText,
     statusTone,
     isAuthenticated,
@@ -882,6 +905,7 @@ export function useAuthController({
     runtimeConfigMissing,
     showRuntimeConfigSelector,
     hasDependencyOutage,
+    sessionRenewal,
     loginScreen: loginMethods.model,
     browserSignIn: browserSignIn.view,
     refreshLoginMethods: loginMethods.refresh,
@@ -893,6 +917,7 @@ export function useAuthController({
     setStatusTone,
     setIsAuthenticated,
     setMe,
+    setSessionRenewal,
     setEmail,
     setPassword,
     setDesktopSetupAuthorizationToken,
@@ -906,6 +931,7 @@ export function useAuthController({
     setPendingDesktopEnvironmentSetup,
     setBackendSwitchHint,
     refreshRuntimeConfigState,
+    handleLogout,
     handlePasswordLogin,
     handleSwitchLoginBackend,
     handleStartDesktopSetup,

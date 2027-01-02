@@ -4,6 +4,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -69,14 +70,17 @@ describe('AppService configured custom Profile origin', () => {
       restA: customRest,
       restB: 'https://api.dev.example.test',
     })
-    const service = await authenticatedLinkService(harness, 'synthetic-session-custom')
+    const service = await authenticatedLinkService(
+      harness,
+      testSessionToken('synthetic-session-custom', { userId: 'user-1' })
+    )
 
     await expectShareLinksAt(service, 'https://profile.customer.example.test:9444')
 
     await service.selectRuntimeConfig(harness.optionB.id)
     expect(service.sessionToken).toBeNull()
     expect(service.me).toBeNull()
-    service.sessionToken = 'synthetic-session-development'
+    service.sessionToken = testSessionToken('synthetic-session-development', { userId: 'user-1' })
     service.me = { id: 'user-1', email: 'user@example.test' }
     await expectShareLinksAt(service, 'https://profile.dev.example.test')
 
@@ -84,7 +88,9 @@ describe('AppService configured custom Profile origin', () => {
     expect(service.sessionToken).toBeNull()
     expect(service.me).toBeNull()
     await expect(service.createSandboxUiDeepLink()).rejects.toThrow('Not authenticated')
-    service.sessionToken = 'synthetic-session-custom-restored'
+    service.sessionToken = testSessionToken('synthetic-session-custom-restored', {
+      userId: 'user-1',
+    })
     service.me = { id: 'user-1', email: 'user@example.test' }
     await expectShareLinksAt(service, 'https://profile.customer.example.test:9444')
   })
@@ -99,7 +105,10 @@ describe('AppService configured custom Profile origin', () => {
       restA: devRest,
       restB: otherRest,
     })
-    const service = await authenticatedLinkService(harness, 'synthetic-session-dev-pair')
+    const service = await authenticatedLinkService(
+      harness,
+      testSessionToken('synthetic-session-dev-pair', { userId: 'user-1' })
+    )
 
     // This valid but hostname-inconsistent operator pair is authoritative when its REST
     // binding matches the active deployment. Hostname naming is not deployment proof.
@@ -110,14 +119,18 @@ describe('AppService configured custom Profile origin', () => {
     expect(service.sessionToken).toBeNull()
     expect(service.me).toBeNull()
     await expect(service.createSandboxUiDeepLink()).rejects.toThrow('Not authenticated')
-    service.sessionToken = 'synthetic-session-other-deployment'
+    service.sessionToken = testSessionToken('synthetic-session-other-deployment', {
+      userId: 'user-1',
+    })
     service.me = { id: 'user-1', email: 'user@example.test' }
     await expectShareLinksAt(service, 'https://profile.other.evenfire.test')
 
     await service.selectRuntimeConfig(harness.optionA.id)
     expect(service.sessionToken).toBeNull()
     expect(service.me).toBeNull()
-    service.sessionToken = 'synthetic-session-dev-pair-restored'
+    service.sessionToken = testSessionToken('synthetic-session-dev-pair-restored', {
+      userId: 'user-1',
+    })
     service.me = { id: 'user-1', email: 'user@example.test' }
     await expectShareLinksAt(service, explicitProfile)
   })

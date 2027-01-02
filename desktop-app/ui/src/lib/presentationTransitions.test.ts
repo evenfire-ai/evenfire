@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { EditorDocumentOwner } from './editor/documentOwner'
 import { PresentationLifetime } from './presentationLifetime'
-import { publishDocumentLifetimes, resetDocumentLifetimes } from './presentationTransitions'
+import { publishDocumentLifetimes } from './presentationTransitions'
 
 const session = (epoch: number, generation: number) => ({
   authenticated: true,
@@ -77,21 +77,6 @@ it('permits a newer reentrant transition without an old batch overwriting it', (
   expect(
     presentation.publish({ epoch: 3, generation: 3, account: 'member' }, presentation.capture())
   ).toBe(presentation.current())
-})
-
-it('resets both owners before notifying either listener', () => {
-  const { editor, presentation } = setup()
-  const editorMount = Symbol('editor')
-  const presentationMount = Symbol('presentation')
-  editor.attachPresentation(editorMount)
-  presentation.attachPresentation(presentationMount)
-  const editorNotice = vi.fn(() => expect(presentation.current()).toBeNull())
-  const presentationNotice = vi.fn(() => expect(editor.getWorkspace()).toBeNull())
-  editor.subscribe(editorNotice)
-  presentation.subscribe(presentationNotice)
-  resetDocumentLifetimes(editor, presentation, editorMount, presentationMount)
-  expect(editorNotice).toHaveBeenCalledOnce()
-  expect(presentationNotice).toHaveBeenCalledOnce()
 })
 
 it('updates presentation independently when the new editor service is invalid', () => {

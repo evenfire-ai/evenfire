@@ -1,4 +1,5 @@
 import { makeTaskKey, parseTaskKey } from '@contexts/AgentTaskTrackerContext'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { ApprovalDecisionResult } from '../../../../src/types'
 import type { ApprovalNotificationState } from '../../uiTypes'
 import type { SessionFsmState, SessionFsmStore } from './sessionFsm'
@@ -188,7 +189,7 @@ export interface DecideApprovalDeps {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /**

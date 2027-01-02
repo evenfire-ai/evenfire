@@ -1172,7 +1172,7 @@ describe('GfsActionHost — review round', () => {
 
   it('a download refused with a 401 fails closed: the session is revoked and nothing is toasted', async () => {
     const unauthorized = await gfsRouteFailureMessage(
-      client => client.download('gfs://main/file-t', 'fixture-session-token'),
+      client => client.download('gfs://main/file-t', request => request('fixture-session-token')),
       401,
       { code: 'unauthorized', message: 'session is not valid' }
     )
@@ -1193,7 +1193,7 @@ describe('GfsActionHost — review round', () => {
 
   it('a download that fails for another reason toasts the error and keeps the session', async () => {
     const missing = await gfsRouteFailureMessage(
-      client => client.download('gfs://main/file-t', 'fixture-session-token'),
+      client => client.download('gfs://main/file-t', request => request('fixture-session-token')),
       404,
       { code: 'not_found', message: 'resource not found' }
     )

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildGfsResourceWebLink } from '@clerum/desktop-app-links'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { config } from '../config.js'
 import { ApiError } from '../httpClient.js'
@@ -64,6 +65,7 @@ vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => null,
   getActiveEnvKey: () => 'test-env',
   getActiveLegacyEnvKeys: () => [],
+  describeDesktopEnvironment: () => 'test environment',
   config: {
     rpcProxyBaseUrl: 'http://proxy',
     externalRestApiBaseUrl: 'http://rest',
@@ -118,7 +120,9 @@ vi.mock('../tokenStore.js', () => ({
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken('session-token', {
+    userId: 'user-1',
+  })
   return svc
 }
 
@@ -154,7 +158,7 @@ describe('AppService.listSandboxUiApps', () => {
     const result = await makeService().listSandboxUiApps()
 
     expect(mockGetOrIssue).toHaveBeenCalledWith(
-      'session-token',
+      testSessionToken('session-token', { userId: 'user-1' }),
       ['sandbox:ui:view'],
       ['sandbox-ui']
     )
@@ -175,13 +179,13 @@ describe('AppService.listSandboxUiApps', () => {
     expect(mockRpcTokenManagerClear).toHaveBeenCalledOnce()
     expect(mockGetOrIssue).toHaveBeenNthCalledWith(
       1,
-      'session-token',
+      testSessionToken('session-token', { userId: 'user-1' }),
       ['sandbox:ui:view'],
       ['sandbox-ui']
     )
     expect(mockGetOrIssue).toHaveBeenNthCalledWith(
       2,
-      'session-token',
+      testSessionToken('session-token', { userId: 'user-1' }),
       ['sandbox:ui:view'],
       ['sandbox-ui']
     )
@@ -344,7 +348,7 @@ describe('AppService sandbox UI lifecycle serialization', () => {
 
     service.clearAuthenticatedSessionState()
     // A new user is signed in by the time the stale loop fires.
-    service.sessionToken = 'next-session-token'
+    service.sessionToken = testSessionToken('next-session-token', { userId: 'user-2' })
 
     await expect(refresh('sandbox-recipes', 'first-app')).rejects.toThrow(
       'The session changed while this app request was in flight'
@@ -593,7 +597,7 @@ describe('AppService profile UI link authority', () => {
       me: { id: string; email: string }
       sessionGeneration: number
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-      logout: () => Promise<number>
+      logout: () => Promise<unknown>
       createGfsResourceDeepLink: (uri: string) => Promise<{ url: string }>
     }
     service.me = { id: 'user-1', email: 'user@tenant.example' }

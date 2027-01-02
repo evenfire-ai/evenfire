@@ -1,24 +1,25 @@
 /**
  * The session catalog read against the team queue of main. A transient team
- * hop (`runWithTeamContext` to another team: workflow approvals, workflows,
- * RPC tokens of another team's hosts) installs that team's session token
- * between two `switch-team` calls without any change the renderer can see.
- * control-api filters a catalog page by the token's team, so a read that
- * leaves inside the hop lists the other team's sessions, and a tail cursor
- * (hashed with the team) is refused.
+ * hop (`runWithTeamContext` to another team: workflows, RPC tokens of another
+ * team's hosts) gives the session that team between two `switch-team` calls,
+ * without any change the renderer can see.
  *
- * Only `fetch` is faked: AppService and AuthClient are real. The fake answers
- * as external-rest-api does: `switch-team` mints a new token per call
- * (`testTeamSwitchResult`, the shape of external-rest-api's `switchTeam`),
- * catalog pages come from the contract's `buildSessionCatalogPage`, and a
- * cursor is checked with the contract's `decodeSessionCatalogCursor` against
- * the token's team, as control-api's read service does.
+ * The fake server lists the sessions of the user with the agents of every team,
+ * and its cursors name no team, so it answers the same inside a hop and outside.
+ * What this file holds is the order: a read takes its turn behind the hops
+ * already queued, asks for no team of its own and never leaves after a logout.
+ *
+ * Only `fetch` is faked (`createFakeExternalRest`): AppService and AuthClient
+ * are real. The fake gives a token of its own to each `switch-team`, which is
+ * how the tests tell where a request left. This file adds the catalog route: its
+ * pages and cursors come from the contract.
  *
  * Invariants:
- * - S-T1: every catalog request carries a token of the session's deliberate
- *   team at that instant (the last team fixed by sign-in or a deliberate
- *   switch, or the target of a deliberate switch in flight).
- * - K-T1: no `switch-team` call is caused by a catalog read.
+ * - S-T1: every catalog request leaves with the session in its deliberate team
+ *   at that instant (the last team fixed by sign-in or a deliberate switch, or
+ *   the target of a deliberate switch in flight), and so outside any hop.
+ * - K-T1: no `switch-team` call is caused by a catalog read, nor by a listing of
+ *   workflow approvals.
  *
  * Seed: CATALOG_HOP_MODEL_SEED, runs: CATALOG_HOP_MODEL_RUNS.
  */
@@ -33,8 +34,20 @@ import {
   buildSessionCatalogPage,
   decodeSessionCatalogCursor,
 } from '@clerum/session-catalog-contract'
-import { testSessionMe, testTeamSwitchResult } from '../../testSupport/authTestFixtures.js'
+import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import {
+  type FakeExternalRest,
+  type FakePrincipal,
+  type FakeTeam,
+  type LoggedRequest,
+  type RouteContext,
+  type RouteReply,
+  createFakeExternalRest,
+  isTeamSwitch,
+  isWorkflowsListing,
+} from '../../testSupport/fakeExternalRest.js'
 import { AppService } from '../appService.js'
+import { config } from '../config.js'
 import type { CatalogSessionsPage, CatalogSessionsQuery } from '../types.js'
 
 vi.mock('../chatStoreBinding.js', () => ({
@@ -47,17 +60,15 @@ const RUNS = Number(process.env.CATALOG_HOP_MODEL_RUNS ?? 100)
 const SEED = Number(process.env.CATALOG_HOP_MODEL_SEED ?? 16_101)
 
 const USER_ID = '0b9f6a4e-6d1c-4c3e-9a51-2f0d3c8e7a10'
-// control-api only scopes a cursor by a team id that is a UUID.
 const TEAM_A = '11111111-1111-4111-8111-111111111111'
 const TEAM_B = '22222222-2222-4222-8222-222222222222'
 const TEAM_C = '33333333-3333-4333-8333-333333333333'
 const TEAM_NAMES: Record<string, string> = { [TEAM_A]: 'a', [TEAM_B]: 'b', [TEAM_C]: 'c' }
+const teamsOf = (...ids: string[]): FakeTeam[] => ids.map(id => ({ id, name: TEAM_NAMES[id]! }))
 
 type Cause = 'catalog' | 'approvals' | 'workflows' | 'deliberate' | 'logout'
 const causes = new AsyncLocalStorage<Cause>()
-
-type FakeRequest = { method: string; path: string; teamId: string | null; cause: Cause | null }
-type Hold = { matches: (req: FakeRequest) => boolean; hit: () => void; released: Promise<void> }
+const causedBy = <T>(cause: Cause, operation: () => Promise<T>) => causes.run(cause, operation)
 
 function catalogRow(chatId: string, at: number): SessionCatalogDbRow {
   return {
@@ -79,11 +90,11 @@ const CATALOG_ROWS = [
   catalogRow('chat-3', Date.UTC(2026, 11, 1, 10)),
 ]
 
-/** The cursor control-api issues for team `teamId` after the first row. */
-function cursorFor(teamId: string): string {
+/** The cursor of the fake server after the first row. */
+function cursorAfterFirst(): string {
   const page = buildSessionCatalogPage(CATALOG_ROWS.slice(0, 2), {
     userId: USER_ID,
-    teamId,
+    teamId: null,
     agent: null,
     limit: 1,
   })
@@ -91,117 +102,62 @@ function cursorFor(teamId: string): string {
   return page.nextCursor
 }
 
-/** A stand-in for external-rest-api behind the real AuthClient. */
-function createFakeRest(gate: (label: string) => Promise<void>) {
-  const tokenTeam = new Map<string, string>()
-  let minted = 0
-  const mint = (teamId: string) => {
-    minted += 1
-    const token = `fixture-session-${TEAM_NAMES[teamId]}-${minted}`
-    tokenTeam.set(token, teamId)
-    return token
-  }
-  const holds: Hold[] = []
-  const fake = {
-    teams: [TEAM_A, TEAM_B, TEAM_C],
-    switches: [] as Array<{ from: string; to: string; cause: Cause | null }>,
-    sessions: [] as Array<{ token: string; teamId: string | null; cause: Cause | null }>,
-    /** Checked at the instant a catalog request leaves (S-T1). */
-    onCatalogRequest: (_teamId: string | null) => {},
-    mint,
-    teamOf: (token: string) => tokenTeam.get(token) ?? null,
-    /** The next request matching `matches` waits for `release()`. */
-    hold(matches: (req: FakeRequest) => boolean) {
-      let release!: () => void
-      let hit!: () => void
-      const reached = new Promise<void>(resolve => {
-        hit = resolve
-      })
-      const released = new Promise<void>(resolve => {
-        release = resolve
-      })
-      holds.push({ matches, hit, released })
-      return { reached, release }
-    },
-  }
+const CATALOG_PATH = '/api/v1/me/sessions'
 
-  const json = (status: number, body: unknown) =>
-    new Response(JSON.stringify(body), {
-      status,
-      headers: { 'content-type': 'application/json' },
-    })
-
-  const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
-    const url = new URL(String(input))
-    const method = String(init?.method ?? 'GET')
-    const headers = (init?.headers ?? {}) as Record<string, string>
-    const token = String(headers.authorization ?? headers.Authorization ?? '').replace(
-      /^Bearer /,
-      ''
-    )
-    const teamId = tokenTeam.get(token) ?? null
-    const cause = causes.getStore() ?? null
-    const req: FakeRequest = { method, path: url.pathname, teamId, cause }
-    const known = [
-      '/api/v1/me',
-      '/api/v1/me/switch-team',
-      '/api/v1/me/teams',
-      '/api/v1/me/sessions',
-      '/api/v1/workflow-approvals',
-      '/api/v1/workflows',
-    ]
-    if (!known.includes(url.pathname)) {
-      return json(404, { error: `unrouted ${url.pathname}` })
-    }
-    if (url.pathname === '/api/v1/me/sessions') {
-      fake.sessions.push({ token, teamId, cause })
-      fake.onCatalogRequest(teamId)
-    }
-    let switchTarget: string | null = null
-    if (url.pathname === '/api/v1/me/switch-team') {
-      switchTarget = String((JSON.parse(String(init?.body)) as { teamId?: unknown }).teamId)
-      fake.switches.push({ from: teamId ?? '?', to: switchTarget, cause })
-    }
-    const holdIndex = holds.findIndex(hold => hold.matches(req))
-    if (holdIndex >= 0) {
-      const [hold] = holds.splice(holdIndex, 1)
-      hold!.hit()
-      await hold!.released
-    }
-    await gate(`${method} ${url.pathname} ${teamId ? TEAM_NAMES[teamId] : '-'}`)
-    if (!teamId) return json(401, { error: 'invalid_session' })
-    switch (url.pathname) {
-      case '/api/v1/me':
-        return json(200, testSessionMe({ id: USER_ID, teamId, teamName: TEAM_NAMES[teamId] }))
-      case '/api/v1/me/switch-team':
-        return json(200, testTeamSwitchResult(switchTarget!, mint(switchTarget!)))
-      case '/api/v1/me/teams':
-        return json(200, {
-          currentTeamId: teamId,
-          items: fake.teams.map(id => ({ id, name: TEAM_NAMES[id], role: 'member' })),
-        })
-      case '/api/v1/workflow-approvals':
-      case '/api/v1/workflows':
-        return json(200, { items: [] })
-      default: {
-        const limit = Number(url.searchParams.get('limit') ?? 50)
-        const cursor = url.searchParams.get('cursor')
-        const query = { userId: USER_ID, teamId, agent: null }
-        let rows = CATALOG_ROWS
-        if (cursor !== null) {
-          const position = decodeSessionCatalogCursor(cursor, query)
-          if (!position.ok) return json(400, { error: 'invalid_cursor' })
-          rows = rows.filter(row => row.lastActivityAt < position.t)
-        }
-        return json(200, buildSessionCatalogPage(rows.slice(0, limit + 1), { ...query, limit }))
-      }
-    }
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  return fake
+function catalogRoute({ userId, url }: RouteContext): RouteReply {
+  const limit = Number(url.searchParams.get('limit') ?? 50)
+  const cursor = url.searchParams.get('cursor')
+  const query = { userId, teamId: null, agent: null }
+  let rows = CATALOG_ROWS
+  if (cursor !== null) {
+    const position = decodeSessionCatalogCursor(cursor, query)
+    if (!position.ok) return { status: 400, body: { error: 'invalid_cursor' } }
+    rows = rows.filter(row => row.lastActivityAt < position.t)
+  }
+  return {
+    status: 200,
+    body: buildSessionCatalogPage(rows.slice(0, limit + 1), { ...query, limit }),
+  }
 }
 
-type FakeRest = ReturnType<typeof createFakeRest>
+type FakeRest = { rest: FakeExternalRest<Cause>; user: FakePrincipal }
+
+/** One user, a member of `teams`, whose session starts on team A. */
+function createFakeRest(
+  teams: string[],
+  model: {
+    gate?: (request: LoggedRequest<Cause>) => Promise<void>
+    onRequest?: (request: LoggedRequest<Cause>) => void
+  } = {}
+): FakeRest {
+  const user: FakePrincipal = {
+    id: USER_ID,
+    email: 'user-a@example.test',
+    homeTeam: teamsOf(TEAM_A)[0]!,
+    teams: teamsOf(...teams),
+    approvals: [],
+  }
+  const rest = createFakeExternalRest<Cause>({
+    principals: [user],
+    cause: () => causes.getStore() ?? null,
+    routes: { [`GET ${CATALOG_PATH}`]: catalogRoute },
+    ...model,
+  })
+  return { rest, user }
+}
+
+const catalogTeams = ({ rest }: FakeRest) =>
+  rest.log.filter(request => request.path === CATALOG_PATH).map(request => request.teamId)
+
+const switches = ({ rest }: FakeRest) =>
+  rest.log.filter(isTeamSwitch).map(request => ({
+    from: request.teamId ?? '?',
+    to: (request.body as { teamId: string }).teamId,
+    cause: request.cause,
+  }))
+
+const workflowsOfTeam = (teamId: string) => (request: LoggedRequest) =>
+  isWorkflowsListing(request) && request.teamId === teamId
 
 type ServiceInternals = {
   sessionToken: string | null
@@ -225,152 +181,145 @@ afterEach(async () => {
 })
 
 /** Signed in on team A, as a completed sign-in leaves the session. */
-function signedIn(fake: FakeRest): AppService {
+function signedIn({ rest, user }: FakeRest): AppService {
   const service = new AppService()
   const internals = service as unknown as ServiceInternals
   internals.tokenStore = {
     setSessionToken: vi.fn().mockResolvedValue(undefined),
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     getSessionToken: vi.fn().mockResolvedValue(null),
   }
   internals.desktopGfsUploadStatePath = async () => path.join(stateDir, 'gfs-upload-sessions.json')
-  internals.sessionToken = fake.mint(TEAM_A)
+  internals.sessionToken = rest.mint(
+    user,
+    user.homeTeam,
+    new URL(config.externalRestApiBaseUrl).origin
+  )
   internals.me = testSessionMe({ id: USER_ID, teamId: TEAM_A, teamName: 'a' })
   internals.activateGfsAuthScope()
   return service
 }
 
 const readCatalog = (service: AppService, query: CatalogSessionsQuery = { limit: 2 }) =>
-  causes.run('catalog', () => service.listCatalogSessions(query))
-const listApprovals = (service: AppService) =>
-  causes.run('approvals', () => service.listPendingWorkflowApprovals())
+  causedBy('catalog', () => service.listCatalogSessions(query))
+const listWorkflows = (service: AppService) => causedBy('workflows', () => service.listWorkflows())
 
 async function ticks(ms = 20) {
   await new Promise(resolve => setTimeout(resolve, ms))
 }
 
-const ungated = () => Promise.resolve()
-
 describe('the catalog read across a transient team hop', () => {
   it('S-16-1a: a head asked during a hop waits for it and leaves with the home team token', async () => {
-    const fake = createFakeRest(ungated)
-    fake.teams = [TEAM_A, TEAM_B]
+    const fake = createFakeRest([TEAM_A, TEAM_B])
     const service = signedIn(fake)
-    // The approvals of team B run inside the hop, between the two switches.
-    const inHop = fake.hold(
-      req => req.path === '/api/v1/workflow-approvals' && req.teamId === TEAM_B
-    )
-    const approvals = listApprovals(service)
+    // The workflows of team B are listed inside the hop, between the two switches.
+    const inHop = fake.rest.hold(workflowsOfTeam(TEAM_B))
+    const workflows = listWorkflows(service)
     await inHop.reached
 
     const read = readCatalog(service)
     await ticks()
-    const sentDuringHop = fake.sessions.length
+    const sentDuringHop = catalogTeams(fake).length
 
     inHop.release()
     const page = await read
-    await approvals
+    await workflows
 
     expect(sentDuringHop).toBe(0)
     // Liveness witness: the hop really went to team B and back.
-    expect(fake.switches.map(s => `${TEAM_NAMES[s.from]}->${TEAM_NAMES[s.to]}`)).toEqual([
+    expect(switches(fake).map(s => `${TEAM_NAMES[s.from]}->${TEAM_NAMES[s.to]}`)).toEqual([
       'a->b',
       'b->a',
     ])
-    expect(fake.sessions.map(s => s.teamId)).toEqual([TEAM_A])
+    expect(catalogTeams(fake)).toEqual([TEAM_A])
     expect(page.items.map(item => item.chatId)).toEqual(['chat-1', 'chat-2'])
   })
 
-  it('S-16-1b: a tail asked during a hop keeps its cursor valid', async () => {
-    const fake = createFakeRest(ungated)
-    fake.teams = [TEAM_A, TEAM_B]
+  it('S-16-1b: a tail asked during a hop waits for it too, and goes on from its cursor', async () => {
+    const fake = createFakeRest([TEAM_A, TEAM_B])
     const service = signedIn(fake)
-    const inHop = fake.hold(
-      req => req.path === '/api/v1/workflow-approvals' && req.teamId === TEAM_B
-    )
-    const approvals = listApprovals(service)
+    const inHop = fake.rest.hold(workflowsOfTeam(TEAM_B))
+    const workflows = listWorkflows(service)
     await inHop.reached
 
-    const tail = readCatalog(service, { limit: 2, cursor: cursorFor(TEAM_A) })
+    const tail = readCatalog(service, { limit: 2, cursor: cursorAfterFirst() })
     await ticks()
     inHop.release()
     const page = await tail
-    await approvals
+    await workflows
 
-    expect(fake.sessions.map(s => s.teamId)).toEqual([TEAM_A])
+    expect(catalogTeams(fake)).toEqual([TEAM_A])
     expect(page.items.map(item => item.chatId)).toEqual(['chat-2', 'chat-3'])
   })
 
   it('S-16-1c: a read waiting for the queue when the user logs out fails without a request', async () => {
-    const fake = createFakeRest(ungated)
-    fake.teams = [TEAM_A]
+    const fake = createFakeRest([TEAM_A])
     const service = signedIn(fake)
-    // Team A's own approvals hold the queue without the auth lock, so the
+    // Team A's own workflows hold the queue without the auth lock, so the
     // logout can finish while the read still waits.
-    const queued = fake.hold(req => req.path === '/api/v1/workflow-approvals')
-    const approvals = listApprovals(service)
+    const queued = fake.rest.hold(isWorkflowsListing)
+    const workflows = listWorkflows(service)
     await queued.reached
 
     const read = readCatalog(service)
-    await causes.run('logout', () => service.logout())
+    await causedBy('logout', () => service.logout())
     queued.release()
     const outcome = await read.then(
       () => 'resolved',
       (error: Error) => error.message
     )
-    await approvals
+    // The workflow listing belongs to the session that ended, so it rejects.
+    await workflows.catch(() => undefined)
 
     // Liveness witness: the logout ran to the end.
     expect((service as unknown as ServiceInternals).sessionToken).toBeNull()
     expect(outcome).toBe('Not authenticated')
-    expect(fake.sessions).toEqual([])
+    expect(catalogTeams(fake)).toEqual([])
   })
 
   it('S-16-1d: a deliberate switch while the read waits costs no switch of the read', async () => {
-    const fake = createFakeRest(ungated)
-    fake.teams = [TEAM_A]
+    const fake = createFakeRest([TEAM_A])
     const service = signedIn(fake)
-    const queued = fake.hold(req => req.path === '/api/v1/workflow-approvals')
-    const approvals = listApprovals(service)
+    const queued = fake.rest.hold(isWorkflowsListing)
+    const workflows = listWorkflows(service)
     await queued.reached
 
     const read = readCatalog(service)
-    await causes.run('deliberate', () => service.switchTeam(TEAM_C))
+    // The listing in flight read its teams before the user joined team C.
+    fake.user.teams = teamsOf(TEAM_A, TEAM_C)
+    await causedBy('deliberate', () => service.switchTeam(TEAM_C))
     queued.release()
     await read
-    await approvals
+    await workflows
 
-    expect(fake.switches.map(s => s.cause)).toEqual(['deliberate'])
-    expect(fake.sessions.map(s => s.teamId)).toEqual([TEAM_C])
+    expect(switches(fake).map(s => s.cause)).toEqual(['deliberate'])
+    expect(catalogTeams(fake)).toEqual([TEAM_C])
   })
 
   it('S-16-1d: a hop queued after the read was asked does not delay it', async () => {
-    const fake = createFakeRest(ungated)
-    fake.teams = [TEAM_A]
+    const fake = createFakeRest([TEAM_A])
     const service = signedIn(fake)
-    const first = fake.hold(req => req.path === '/api/v1/workflow-approvals')
-    const before = listApprovals(service)
+    const first = fake.rest.hold(isWorkflowsListing)
+    const before = listWorkflows(service)
     await first.reached
 
     const read = readCatalog(service)
-    // Queued after the read: approvals over A and B hop to B.
-    fake.teams = [TEAM_A, TEAM_B]
-    const later = fake.hold(
-      req => req.path === '/api/v1/workflow-approvals' && req.teamId === TEAM_B
-    )
-    const after = listApprovals(service)
+    // Queued after the read: workflows over A and B hop to B.
+    fake.user.teams = teamsOf(TEAM_A, TEAM_B)
+    const later = fake.rest.hold(workflowsOfTeam(TEAM_B))
+    const after = listWorkflows(service)
     await ticks()
 
     first.release()
     await read
-    const sessionsWhileLaterHopWaits = fake.sessions.map(s => s.teamId)
+    const sessionsWhileLaterHopWaits = catalogTeams(fake)
     await later.reached
     later.release()
     await Promise.all([before, after])
 
     expect(sessionsWhileLaterHopWaits).toEqual([TEAM_A])
     // Liveness witness: the later hop did run.
-    expect(fake.switches.map(s => `${TEAM_NAMES[s.to]}`)).toEqual(['b', 'a'])
+    expect(switches(fake).map(s => `${TEAM_NAMES[s.to]}`)).toEqual(['b', 'a'])
   })
 })
 
@@ -434,7 +383,11 @@ class Approvals extends Step {
     return 'approvals'
   }
   start(real: Real) {
-    track(real, listApprovals(real.service))
+    track(
+      real,
+      causedBy('approvals', () => real.service.listPendingWorkflowApprovals()),
+      ok => count(ok ? 'approvals ok' : 'approvals failed')
+    )
   }
 }
 
@@ -443,10 +396,7 @@ class Workflows extends Step {
     return 'workflows'
   }
   start(real: Real) {
-    track(
-      real,
-      causes.run('workflows', () => real.service.listWorkflows())
-    )
+    track(real, listWorkflows(real.service))
   }
 }
 
@@ -464,10 +414,9 @@ class CatalogTail extends Step {
     return 'tail'
   }
   start(real: Real) {
-    // Issued for the team the renderer sees now, as the feed's cursor would be.
     const read: Promise<CatalogSessionsPage> = readCatalog(real.service, {
       limit: 2,
-      cursor: cursorFor(real.deliberate),
+      cursor: cursorAfterFirst(),
     })
     track(real, read)
   }
@@ -488,7 +437,7 @@ class DeliberateSwitch extends Step {
     real.switching.add(team)
     track(
       real,
-      causes.run('deliberate', () => real.service.switchTeam(team)),
+      causedBy('deliberate', () => real.service.switchTeam(team)),
       ok => {
         real.switching.delete(team)
         if (ok) real.deliberate = team
@@ -504,7 +453,7 @@ class Logout extends Step {
   start(real: Real) {
     track(
       real,
-      causes.run('logout', () => real.service.logout()),
+      causedBy('logout', () => real.service.logout()),
       ok => {
         if (ok) real.loggedOut = true
       }
@@ -515,7 +464,7 @@ class Logout extends Step {
 const teamArb = fc.constantFrom(TEAM_A, TEAM_B, TEAM_C)
 const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   settleArb.map(s => new Approvals(s)),
-  settleArb.map(s => new Approvals(s)),
+  settleArb.map(s => new Workflows(s)),
   settleArb.map(s => new Workflows(s)),
   settleArb.map(s => new CatalogHead(s)),
   settleArb.map(s => new CatalogHead(s)),
@@ -553,8 +502,7 @@ async function runModel(seed: number, numRuns: number, replayPath?: string) {
           pending: [],
           violations: [],
         }
-        real.fake = createFakeRest(label => scheduler.schedule(Promise.resolve(), label))
-        real.fake.onCatalogRequest = teamId => {
+        const onCatalogRequest = (teamId: string | null) => {
           count('catalog request')
           if (real.loggedOut) {
             real.violations.push('S-T1: a catalog request left after the logout ended')
@@ -568,16 +516,26 @@ async function runModel(seed: number, numRuns: number, replayPath?: string) {
             )
           }
         }
+        real.fake = createFakeRest([TEAM_A, TEAM_B, TEAM_C], {
+          gate: ({ method, path: route, teamId }) =>
+            scheduler.schedule(
+              Promise.resolve(),
+              `${method} ${route} ${teamId ? TEAM_NAMES[teamId] : '-'}`
+            ),
+          onRequest: request => {
+            if (request.path === CATALOG_PATH) onCatalogRequest(request.teamId)
+          },
+        })
         real.service = signedIn(real.fake)
         await fc.asyncModelRun(() => ({ model: {}, real }), commands)
         await drainAll(real)
-        const fromCatalog = real.fake.switches.filter(s => s.cause === 'catalog')
-        if (fromCatalog.length > 0) {
-          real.violations.push(
-            `K-T1: ${fromCatalog.length} switch-team calls caused by a catalog read`
-          )
+        for (const cause of ['catalog', 'approvals'] as const) {
+          const caused = switches(real.fake).filter(s => s.cause === cause).length
+          if (caused > 0) {
+            real.violations.push(`K-T1: ${caused} switch-team calls caused by a read of ${cause}`)
+          }
         }
-        for (const s of real.fake.switches) count(`switch by ${s.cause}`)
+        for (const s of switches(real.fake)) count(`switch by ${s.cause}`)
         expect(real.violations, `${commands.toString()}`).toEqual([])
       }
     ),
@@ -590,8 +548,9 @@ describe('catalog reads and team hops — reference model', () => {
     tally.clear()
     await runModel(SEED, RUNS, process.env.CATALOG_HOP_MODEL_PATH)
     // Liveness witnesses: hops happened, and catalog reads went out among them.
-    expect(tally.get('switch by approvals') ?? 0).toBeGreaterThan(0)
+    expect(tally.get('switch by workflows') ?? 0).toBeGreaterThan(0)
     expect(tally.get('switch by deliberate') ?? 0).toBeGreaterThan(0)
     expect(tally.get('catalog request') ?? 0).toBeGreaterThan(0)
+    expect(tally.get('approvals ok') ?? 0).toBeGreaterThan(0)
   }, 120_000)
 })

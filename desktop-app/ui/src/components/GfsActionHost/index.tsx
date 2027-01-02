@@ -19,6 +19,7 @@ import {
 } from '@lib/gfsSessionAuthority'
 import type { GfsAccessState } from '@lib/gfsSessionAuthority.types'
 import { sanitizeAppTabTitle } from '@lib/sanitizeAppTabTitle'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import { GfsExplicitMoveDialog, commitGfsExplicitMove } from '@/gfs/explicitMoveDialog'
 import type { GfsExplicitMoveCommit } from '@/gfs/explicitMoveDialog.types'
 import { GfsManageAccessDialog } from '@/gfs/manageAccessDialog'
@@ -46,7 +47,7 @@ import type {
 const DIALOG_ACTIONS = new Set<GfsHostActionId>(['share', 'rename', 'move', 'new-folder', 'delete'])
 
 function toMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function displayName(name: string): string {

@@ -6,6 +6,7 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import type { EditorRequestReceipt, EditorWorkspaceFence } from '../gfs/editorAuthority.js'
 
 afterEach(async () => {
@@ -13,7 +14,7 @@ afterEach(async () => {
   await cleanupNativeCommitTestHarness()
 })
 
-async function setup() {
+async function setup(sessionToken: (label: string) => string = testSessionToken) {
   const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
   const probe = service as unknown as {
     sessionToken: string | null
@@ -41,7 +42,7 @@ async function setup() {
       work: (token: string, signal: AbortSignal) => Promise<T>
     ): Promise<unknown>
   }
-  probe.sessionToken = 'fixture-token'
+  probe.sessionToken = sessionToken('fixture-token')
   probe.me = testSessionMe({ teamId: 'team-a' })
   const workspace: EditorWorkspaceFence = {
     rendererDocumentId: 'fixture-document',
@@ -58,8 +59,15 @@ async function setup() {
   return { service, probe, workspace, runtimeConfig }
 }
 
+/**
+ * The refusal that is evidence by itself. A 401 is not: the session is asked about first, and one
+ * that is over leaves no receipt to match.
+ */
+const retiredResponse = () =>
+  new Response(JSON.stringify({ error: 'desktop_user_retired' }), { status: 403 })
+
 it('retains the legacy resolve error while projecting only current original-route authority evidence', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   const uri = `gfs://main/${'a'.repeat(32)}`
   const makeResponse = (redirected = false) => {
     const response = new Response(JSON.stringify({ error: 'desktop_user_retired' }), {
@@ -105,7 +113,7 @@ it('retains the legacy resolve error while projecting only current original-rout
 })
 
 it('withholds preview evidence for lookalike errors and authority changes while a response is pending', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   const uri = `gfs://main/${'a'.repeat(32)}`
   const url = `${workspace.editorService.restRouteBase}/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`
   const response = (status: number, body: unknown) => {
@@ -126,9 +134,9 @@ it('withholds preview evidence for lookalike errors and authority changes while 
   fetcher.mockReturnValueOnce(pending.promise)
   const result = service.resolveGfsUriWithEditorEvidence(uri, workspace, () => true)
   probe.sessionGeneration += 1
-  pending.resolve(response(401, { error: 'unauthorized' }))
+  pending.resolve(response(403, { error: 'desktop_user_retired' }))
   expect((await result).editorEvidence).toBeNull()
-  fetcher.mockResolvedValueOnce(response(401, { error: 'unauthorized' }))
+  fetcher.mockResolvedValueOnce(response(403, { error: 'desktop_user_retired' }))
   expect(
     (await service.resolveGfsUriWithEditorEvidence(uri, workspace, () => true)).editorEvidence
   ).toBe('session_expired')
@@ -136,7 +144,7 @@ it('withholds preview evidence for lookalike errors and authority changes while 
 })
 
 it('preserves a successful legacy resource and declines evidence for a replaced document', async () => {
-  const { service, workspace } = await setup()
+  const { service, workspace } = await setup(testSessionToken)
   const uri = `gfs://main/${'a'.repeat(32)}`
   const url = `${workspace.editorService.restRouteBase}/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`
   const response = (status: number, value: unknown) => {
@@ -180,7 +188,7 @@ it('preserves a successful legacy resource and declines evidence for a replaced 
 })
 
 it('does not treat a preview request started with a borrowed team token as committed authority', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   const uri = `gfs://main/${'a'.repeat(32)}`
   const pending = deferred<Response>()
   const fetcher = vi.fn(() => pending.promise)
@@ -191,7 +199,7 @@ it('does not treat a preview request started with a borrowed team token as commi
   const result = service.resolveGfsUriWithEditorEvidence(uri, workspace, () => true)
   probe.me = testSessionMe({ teamId: 'team-a' })
   probe.gfsTransientTeamHopDepth = 0
-  const response = new Response('{}', { status: 401 })
+  const response = retiredResponse()
   Object.defineProperty(response, 'url', {
     value: `${workspace.editorService.restRouteBase}/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`,
   })
@@ -201,14 +209,16 @@ it('does not treat a preview request started with a borrowed team token as commi
 })
 
 it('returns the legacy preview denial promptly while a temporary team hop is active', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async (token: string) =>
-      testSessionMe({ teamId: token.startsWith('team-b') ? 'team-b' : 'team-a' })
+      testSessionMe({
+        teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
+      })
     ),
   }
   const uri = `gfs://main/${'a'.repeat(32)}`
@@ -224,7 +234,7 @@ it('returns the legacy preview denial promptly while a temporary team hop is act
     await release.promise
   })
   await entered.promise
-  const denied = new Response('{}', { status: 401 })
+  const denied = retiredResponse()
   Object.defineProperty(denied, 'url', {
     value: `${workspace.editorService.restRouteBase}/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`,
   })
@@ -232,7 +242,7 @@ it('returns the legacy preview denial promptly while a temporary team hop is act
   const result = await pending
   expect(result.legacy).toMatchObject({
     kind: 'error',
-    message: expect.stringContaining('httpStatus=401'),
+    message: expect.stringContaining('httpStatus=403'),
   })
   expect(result.editorEvidence).toBeNull()
   release.resolve()
@@ -241,20 +251,22 @@ it('returns the legacy preview denial promptly while a temporary team hop is act
 })
 
 it('does not issue editor expiry evidence for a borrowed token installed before its team identity', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async (token: string) =>
-      testSessionMe({ teamId: token.startsWith('team-b') ? 'team-b' : 'team-a' })
+      testSessionMe({
+        teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
+      })
     ),
   }
   const persisted = deferred<void>()
   const release = deferred<void>()
   service.tokenStore.setSessionToken.mockImplementation(async (token: string) => {
-    if (token === 'team-b-fixture-token') {
+    if (token === testSessionToken('team-b-fixture-token')) {
       persisted.resolve()
       await release.promise
     }
@@ -262,18 +274,18 @@ it('does not issue editor expiry evidence for a borrowed token installed before 
   const hop = probe.runWithTeamContext('team-b', async () => undefined)
   await persisted.promise
   expect(probe.me?.teamId).toBe('team-a')
-  expect(probe.sessionToken).toBe('team-b-fixture-token')
+  expect(probe.sessionToken).toBe(testSessionToken('team-b-fixture-token'))
   const uri = `gfs://main/${'a'.repeat(32)}`
   const wire = deferred<Response>()
   const fetcher = vi.fn((_url: string | URL | Request, _init?: RequestInit) => wire.promise)
   vi.stubGlobal('fetch', fetcher)
   const pending = service.resolveGfsUriWithEditorEvidence(uri, workspace, () => true)
   expect(fetcher.mock.calls[0]?.[1]?.headers).toMatchObject({
-    authorization: 'Bearer team-b-fixture-token',
+    authorization: `Bearer ${testSessionToken('team-b-fixture-token')}`,
   })
   release.resolve()
   await hop
-  const denied = new Response('{}', { status: 401 })
+  const denied = retiredResponse()
   Object.defineProperty(denied, 'url', {
     value: `${workspace.editorService.restRouteBase}/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`,
   })
@@ -281,21 +293,23 @@ it('does not issue editor expiry evidence for a borrowed token installed before 
   const result = await pending
   expect(result.legacy).toMatchObject({
     kind: 'error',
-    message: expect.stringContaining('httpStatus=401'),
+    message: expect.stringContaining('httpStatus=403'),
   })
   expect(result.editorEvidence).toBeNull()
   expect(fetcher).toHaveBeenCalledOnce()
 })
 
 it('withholds an earlier preview denial while a borrowed token is installed before the team identity', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async (token: string) =>
-      testSessionMe({ teamId: token.startsWith('team-b') ? 'team-b' : 'team-a' })
+      testSessionMe({
+        teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
+      })
     ),
   }
   const uri = `gfs://main/${'a'.repeat(32)}`
@@ -306,7 +320,7 @@ it('withholds an earlier preview denial while a borrowed token is installed befo
   const persisted = deferred<void>()
   const release = deferred<void>()
   service.tokenStore.setSessionToken.mockImplementation(async (token: string) => {
-    if (token === 'team-b-fixture-token') {
+    if (token === testSessionToken('team-b-fixture-token')) {
       persisted.resolve()
       await release.promise
     }
@@ -314,8 +328,8 @@ it('withholds an earlier preview denial while a borrowed token is installed befo
   const hop = probe.runWithTeamContext('team-b', async () => undefined)
   await persisted.promise
   expect(probe.me?.teamId).toBe('team-a')
-  expect(probe.sessionToken).toBe('team-b-fixture-token')
-  const denied = new Response('{}', { status: 401 })
+  expect(probe.sessionToken).toBe(testSessionToken('team-b-fixture-token'))
+  const denied = retiredResponse()
   Object.defineProperty(denied, 'url', {
     value: `${workspace.editorService.restRouteBase}/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`,
   })
@@ -325,7 +339,7 @@ it('withholds an earlier preview denial while a borrowed token is installed befo
     expect(result.editorEvidence).toBeNull()
     expect(result.legacy).toMatchObject({
       kind: 'error',
-      message: expect.stringContaining('httpStatus=401'),
+      message: expect.stringContaining('httpStatus=403'),
     })
     expect(fetcher).toHaveBeenCalledOnce()
   } finally {
@@ -335,10 +349,10 @@ it('withholds an earlier preview denial while a borrowed token is installed befo
 })
 
 it('accepts current preview expiry while a later deliberate team switch is only queued', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async () => testSessionMe({ teamId: 'team-b' })),
@@ -355,8 +369,8 @@ it('accepts current preview expiry while a later deliberate team switch is only 
     service as unknown as { switchTeam(teamId: string): Promise<unknown> }
   ).switchTeam('team-b')
   expect(probe.gfsTransientTeamHopDepth).toBeGreaterThan(0)
-  expect(probe.sessionToken).toBe('fixture-token')
-  const denied = new Response('{}', { status: 401 })
+  expect(probe.sessionToken).toBe(testSessionToken('fixture-token'))
+  const denied = retiredResponse()
   Object.defineProperty(denied, 'url', {
     value: `${workspace.editorService.restRouteBase}/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`,
   })
@@ -365,7 +379,7 @@ it('accepts current preview expiry while a later deliberate team switch is only 
     const result = await pending
     expect(result.legacy).toMatchObject({
       kind: 'error',
-      message: expect.stringContaining('httpStatus=401'),
+      message: expect.stringContaining('httpStatus=403'),
     })
     expect(result.editorEvidence).toBe('session_expired')
   } finally {
@@ -376,10 +390,10 @@ it('accepts current preview expiry while a later deliberate team switch is only 
 })
 
 it('accepts preview expiry when the resolve starts after a switch queues but before it owns the transition', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async () => testSessionMe({ teamId: 'team-b' })),
@@ -390,11 +404,11 @@ it('accepts preview expiry when the resolve starts after a switch queues but bef
     service as unknown as { switchTeam(teamId: string): Promise<unknown> }
   ).switchTeam('team-b')
   expect(probe.gfsTransientTeamHopDepth).toBeGreaterThan(0)
-  expect(probe.sessionToken).toBe('fixture-token')
+  expect(probe.sessionToken).toBe(testSessionToken('fixture-token'))
   expect(probe.captureEditorReceipt(workspace, () => true)).toBeNull()
   const uri = `gfs://main/${'a'.repeat(32)}`
   const fetcher = vi.fn(async (url: string | URL | Request) => {
-    const response = new Response('{}', { status: 401 })
+    const response = retiredResponse()
     Object.defineProperty(response, 'url', { value: String(url) })
     return response
   })
@@ -403,7 +417,7 @@ it('accepts preview expiry when the resolve starts after a switch queues but bef
     const result = await service.resolveGfsUriWithEditorEvidence(uri, workspace, () => true)
     expect(result.legacy).toMatchObject({
       kind: 'error',
-      message: expect.stringContaining('httpStatus=401'),
+      message: expect.stringContaining('httpStatus=403'),
     })
     expect(result.editorEvidence).toBe('session_expired')
     expect(fetcher).toHaveBeenCalledOnce()
@@ -415,10 +429,10 @@ it('accepts preview expiry when the resolve starts after a switch queues but bef
 })
 
 it('withholds preview evidence while a deliberate switch is still fencing uploads', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async () => testSessionMe({ teamId: 'team-b' })),
@@ -439,7 +453,7 @@ it('withholds preview evidence while a deliberate switch is still fencing upload
   expect(probe.me?.teamId).toBe('team-b')
   const uri = `gfs://main/${'a'.repeat(32)}`
   const fetcher = vi.fn(async (url: string | URL | Request) => {
-    const response = new Response('{}', { status: 401 })
+    const response = retiredResponse()
     Object.defineProperty(response, 'url', { value: String(url) })
     return response
   })
@@ -448,7 +462,7 @@ it('withholds preview evidence while a deliberate switch is still fencing upload
     const result = await service.resolveGfsUriWithEditorEvidence(uri, workspace, () => true)
     expect(result.legacy).toMatchObject({
       kind: 'error',
-      message: expect.stringContaining('httpStatus=401'),
+      message: expect.stringContaining('httpStatus=403'),
     })
     expect(result.editorEvidence).toBeNull()
     expect(fetcher).toHaveBeenCalledOnce()
@@ -459,16 +473,16 @@ it('withholds preview evidence while a deliberate switch is still fencing upload
 })
 
 it('releases transition evidence fencing after a switch fails before issuing a token', async () => {
-  const { service, probe, workspace } = await setup()
+  const { service, probe, workspace } = await setup(testSessionToken)
   probe.authClient = { switchTeam: vi.fn().mockRejectedValue(new Error('fixture-switch-failure')) }
   await expect(
     (service as unknown as { switchTeam(teamId: string): Promise<unknown> }).switchTeam('team-b')
   ).rejects.toThrow('fixture-switch-failure')
-  expect(probe.sessionToken).toBe('fixture-token')
+  expect(probe.sessionToken).toBe(testSessionToken('fixture-token'))
   expect(probe.me?.teamId).toBe('team-a')
   const uri = `gfs://main/${'a'.repeat(32)}`
   const fetcher = vi.fn(async (url: string | URL | Request) => {
-    const response = new Response('{}', { status: 401 })
+    const response = retiredResponse()
     Object.defineProperty(response, 'url', { value: String(url) })
     return response
   })
@@ -477,7 +491,7 @@ it('releases transition evidence fencing after a switch fails before issuing a t
   expect(result.editorEvidence).toBe('session_expired')
   expect(result.legacy).toMatchObject({
     kind: 'error',
-    message: expect.stringContaining('httpStatus=401'),
+    message: expect.stringContaining('httpStatus=403'),
   })
   expect(fetcher).toHaveBeenCalledOnce()
 })
@@ -608,11 +622,13 @@ describe('editor receipt authority', () => {
     const { probe, workspace } = await setup()
     probe.authClient = {
       switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-        token: `${teamId}-fixture-token`,
+        token: testSessionToken(`${teamId}-fixture-token`),
         team: { id: teamId, name: teamId, role: 'member' },
       })),
       getMe: vi.fn(async (token: string) =>
-        testSessionMe({ teamId: token.startsWith('team-b') ? 'team-b' : 'team-a' })
+        testSessionMe({
+          teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
+        })
       ),
     }
     const entered = deferred<void>()
@@ -632,7 +648,7 @@ describe('editor receipt authority', () => {
     await hop
     await expect(pending).resolves.toEqual({
       kind: 'settled',
-      outcome: { status: 'fulfilled', value: 'team-a-fixture-token' },
+      outcome: { status: 'fulfilled', value: testSessionToken('team-a-fixture-token') },
     })
     expect(dispatch).toHaveBeenCalledOnce()
   })
@@ -641,11 +657,13 @@ describe('editor receipt authority', () => {
     const { probe, workspace } = await setup()
     probe.authClient = {
       switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-        token: `${teamId}-fixture-token`,
+        token: testSessionToken(`${teamId}-fixture-token`),
         team: { id: teamId, name: teamId, role: 'member' },
       })),
       getMe: vi.fn(async (token: string) =>
-        testSessionMe({ teamId: token.startsWith('team-b') ? 'team-b' : 'team-a' })
+        testSessionMe({
+          teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
+        })
       ),
     }
     const receipt = probe.captureEditorReceipt(workspace, () => true)!
@@ -684,14 +702,16 @@ describe('editor receipt authority', () => {
         if (teamId === 'team-a' && failure === 'before-issuance')
           throw new Error('fixture-restore-failure')
         return {
-          token: `${teamId}-fixture-token`,
+          token: testSessionToken(`${teamId}-fixture-token`),
           team: { id: teamId, name: teamId, role: 'member' },
         }
       })
       const getMe = vi.fn(async (token: string) => {
-        if (token.startsWith('team-a') && failure === 'after-issuance')
+        if (token === testSessionToken('team-a-fixture-token') && failure === 'after-issuance')
           throw new Error('fixture-restore-failure')
-        return testSessionMe({ teamId: token.startsWith('team-b') ? 'team-b' : 'team-a' })
+        return testSessionMe({
+          teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
+        })
       })
       probe.authClient = { switchTeam, getMe }
       const receipt = probe.captureEditorReceipt(workspace, () => true)!
@@ -787,7 +807,7 @@ describe('editor receipt authority', () => {
   })
 
   it.each(['upload-state', 'token-clear'] as const)(
-    'fences an old Save and permits a fresh one after logout fails at %s',
+    'fences an old Save, and a fresh one after a logout that fails at %s',
     async fault => {
       const { service, probe, workspace } = await setup()
       const internals = service as unknown as {
@@ -835,25 +855,18 @@ describe('editor receipt authority', () => {
       }
       const gate = deferred<void>()
       const held = probe.withNativeAuthEnvironmentCommit(() => gate.promise)
-      const logout = service.logout().then(
-        () => 'unexpected-success',
-        error => (error as Error).message
-      )
+      const logout = service.logout()
       const stale = service.saveEditorFile(input, () => true)
       gate.resolve()
       await held
-      expect(await logout).toBe(
-        fault === 'upload-state' ? 'fixture-write-failure' : 'fixture-clear-failure'
-      )
+      expect(await logout).toMatchObject({ savedTokenLeft: fault === 'token-clear' })
       await expect(stale).resolves.toEqual({ kind: 'no_launch' })
-      expect(fetcher).not.toHaveBeenCalled()
       await expect(
         service.saveEditorFile({ ...input, requestId: 'fresh-request' }, () => true)
-      ).resolves.toEqual({ kind: 'saved', version: 1, authorityTupleCurrent: true })
-      expect(fetcher).toHaveBeenCalledOnce()
-      expect(fetcher.mock.calls[0]?.[1]).toMatchObject({
-        headers: expect.objectContaining({ authorization: 'Bearer fixture-token' }),
-      })
+      ).resolves.toEqual({ kind: 'no_launch' })
+      expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        '/api/v1/auth/logout',
+      ])
     }
   )
 
@@ -883,7 +896,7 @@ describe('editor receipt authority', () => {
       outcome: { status: 'fulfilled', value: 'value' },
     })
     expect(dispatch).toHaveBeenCalledOnce()
-    expect(dispatch.mock.calls[0]?.[0]).toBe('fixture-token')
+    expect(dispatch.mock.calls[0]?.[0]).toBe(testSessionToken('fixture-token'))
   })
 
   it('expires a stalled read even if its transport ignores abort', async () => {

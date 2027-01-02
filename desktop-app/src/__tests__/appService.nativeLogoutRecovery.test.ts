@@ -7,8 +7,8 @@ import { testLoginResult } from '../../testSupport/authTestFixtures.js'
 
 afterEach(cleanupNativeCommitTestHarness)
 
-describe('AppService logout recovery ownership', () => {
-  it('keeps the current session when token removal fails on the same runtime boundary', async () => {
+describe('AppService logout when the saved token stays', () => {
+  it('ends the session anyway, and says that the token is left', async () => {
     const { service } = await createNativeCommitTestHarness()
     service.authClient = {
       passwordLogin: vi.fn().mockResolvedValue(testLoginResult()),
@@ -18,10 +18,10 @@ describe('AppService logout recovery ownership', () => {
       .fn()
       .mockRejectedValue(new Error('keychain unavailable'))
 
-    await expect(service.logout()).rejects.toThrow('keychain unavailable')
+    await expect(service.logout()).resolves.toMatchObject({ savedTokenLeft: true })
 
-    expect(service.getCachedUserId()).toBe('user-a')
-    expect(service.sessionToken).toBe('synthetic-session-a')
-    await expect(service.listGfsUploadSessions()).resolves.toEqual([])
+    expect(service.getCachedUserId()).toBeNull()
+    expect(service.sessionToken).toBeNull()
+    await expect(service.listGfsUploadSessions()).rejects.toThrow(/Not authenticated|unavailable/)
   })
 })

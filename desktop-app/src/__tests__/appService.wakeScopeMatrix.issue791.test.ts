@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 
 // Electron is mocked so `new AppService()` constructs without Keychain/app
@@ -39,7 +40,7 @@ async function flushAsyncWork(iterations = 16): Promise<void> {
 function scopeHarness() {
   const issueRpcTokenForHostRefs = vi.fn().mockResolvedValue({ token: 'rpc-token' })
   const service = new AppService() as any
-  service.sessionToken = 'session-token'
+  service.sessionToken = testSessionToken('session-token', { userId: '7' })
   service.me = { id: 7, teamId: 'team-1' }
   service.issueRpcTokenForHostRefs = issueRpcTokenForHostRefs
   service.rpcClient = {

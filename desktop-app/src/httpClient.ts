@@ -85,6 +85,33 @@ function isTransientNetworkError(error: unknown): boolean {
   )
 }
 
+/**
+ * Sends one request with the session token it hands over. Every call reads the token again, so an
+ * operation that makes several requests, or repeats one, calls it once per request and never keeps
+ * the token: a token that a renewal replaced ends the whole session when it is presented late.
+ */
+export type SessionSend = <T>(
+  request: (sessionToken: string) => Promise<T>,
+  options?: SessionSendOptions
+) => Promise<T>
+
+export type SessionSendOptions = {
+  /**
+   * Size of the request's body. A large one may still be on its way when the server checks the
+   * token, so main does not replace the token meanwhile.
+   */
+  bodyBytes?: number
+  /** Also ends the waits before and after the request: for a token, and for what a 401 means. */
+  signal?: AbortSignal
+}
+
+/** Room for the other fields of a JSON body whose size is that of one base64 field. */
+const JSON_FIELDS_BYTES = 1024
+
+/** `bodyBytes` of a JSON body that carries a file as `encodedData`. */
+export const encodedBodyBytes = (encodedData: string): number =>
+  encodedData.length + JSON_FIELDS_BYTES
+
 async function sleep(ms: number): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, ms))
 }
@@ -121,7 +148,6 @@ export async function requestJson<T>(
     signal?: AbortSignal
     /** Per-call deadline override (ms); defaults to config.requestTimeoutMs. */
     timeoutMs?: number
-    retryTransientOnce?: boolean
     /** Editor operations must retain original-route response evidence. */
     redirect?: 'error'
     /** Optional Main-only provenance for the existing request; does not change its redirect policy. */
@@ -136,55 +162,57 @@ export async function requestJson<T>(
     headers.authorization = `Bearer ${options.token}`
   }
 
-  const performRequest = async (): Promise<T> => {
-    const response = await fetch(url, {
-      method,
-      headers,
-      body: options?.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: withTimeout(options?.signal, options?.timeoutMs),
-      ...(options?.redirect ? { redirect: options.redirect } : {}),
-    })
+  const response = await fetch(url, {
+    method,
+    headers,
+    body: options?.body === undefined ? undefined : JSON.stringify(options.body),
+    signal: withTimeout(options?.signal, options?.timeoutMs),
+    ...(options?.redirect ? { redirect: options.redirect } : {}),
+  })
 
-    options?.observeResponse?.(
-      !response.redirected && response.url === new URL(url).href,
-      response.status
-    )
+  options?.observeResponse?.(
+    !response.redirected && response.url === new URL(url).href,
+    response.status
+  )
 
-    const raw = await response.text()
-    if (!response.ok) {
-      const retryAfter = response.headers.get('retry-after')
-      const hostAccessMessage = hostAccessDenialMessage(response.status, raw)
-      if (hostAccessMessage) {
-        throw new ApiError(hostAccessMessage, response.status, raw, retryAfter)
-      }
-      let msg = raw || response.statusText
-      try {
-        const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown }
-        if (parsed.error) msg = errorMessageFrom(parsed.error)
-        if (parsed.message) msg = `${msg} - ${String(parsed.message)}`
-      } catch {
-        // Keep raw text as message.
-      }
-      // The full body stays on `bodyText`; the message carries a bounded excerpt.
-      throw new ApiError(
-        `${response.status} ${response.statusText}: ${boundedErrorExcerpt(msg)}`,
-        response.status,
-        raw,
-        retryAfter
-      )
+  const raw = await response.text()
+  if (!response.ok) {
+    const retryAfter = response.headers.get('retry-after')
+    const hostAccessMessage = hostAccessDenialMessage(response.status, raw)
+    if (hostAccessMessage) {
+      throw new ApiError(hostAccessMessage, response.status, raw, retryAfter)
     }
-
-    if (!raw) return {} as T
-    return JSON.parse(raw) as T
+    let msg = raw || response.statusText
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown; message?: unknown }
+      if (parsed.error) msg = errorMessageFrom(parsed.error)
+      if (parsed.message) msg = `${msg} - ${String(parsed.message)}`
+    } catch {
+      // Keep raw text as message.
+    }
+    // The full body stays on `bodyText`; the message carries a bounded excerpt.
+    throw new ApiError(
+      `${response.status} ${response.statusText}: ${boundedErrorExcerpt(msg)}`,
+      response.status,
+      raw,
+      retryAfter
+    )
   }
 
+  if (!raw) return {} as T
+  return JSON.parse(raw) as T
+}
+
+/**
+ * Runs `send`, and once more if the network failed. It repeats the whole send rather than the bare
+ * request, so that the second one goes out with the session token and URL of its own moment.
+ */
+export async function retryTransientOnce<T>(send: () => Promise<T>): Promise<T> {
   try {
-    return await performRequest()
+    return await send()
   } catch (error) {
-    if (!options?.retryTransientOnce || !isTransientNetworkError(error)) {
-      throw error
-    }
+    if (!isTransientNetworkError(error)) throw error
     await sleep(TRANSIENT_RETRY_DELAY_MS)
-    return performRequest()
+    return send()
   }
 }

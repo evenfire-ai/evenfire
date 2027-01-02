@@ -118,11 +118,14 @@ describe('showNotificationAndAwaitDelivery', () => {
 })
 
 describe('PluginSdkRuntime notification delivery mapping', () => {
-  async function createNotificationSource(): Promise<PluginSdkDataSource> {
+  async function createNotificationSource(userId: string | null = 'ana') {
     const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'evenfire-plugin-notification-'))
     tempDirs.push(userDataDir)
     const runtime = new PluginSdkRuntime({
-      service: {} as unknown as AppService,
+      service: {
+        getTokenMetadata: () => ({ hasSession: userId !== null }),
+        getCachedUserId: () => userId,
+      } as unknown as AppService,
       getMainWindow: () => null,
       userDataDir,
     })
@@ -134,6 +137,14 @@ describe('PluginSdkRuntime notification delivery mapping', () => {
     if (!notification) throw new Error('runtime notification was not created')
     return notification
   }
+
+  it('shows nothing once the session is over', async () => {
+    const source = await createNotificationSource(null)
+    expect(
+      await source.showPluginNotification({ pluginId: 'p', pluginTitle: 'Demo', title: 'Hello' })
+    ).toEqual({ delivered: false, reason: 'failed' })
+    expect(runtimeNotifications()).toHaveLength(0)
+  })
 
   it('maps a native failed outcome to reason failed', async () => {
     const source = await createNotificationSource()

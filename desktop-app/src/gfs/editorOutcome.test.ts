@@ -168,8 +168,9 @@ describe('editor read evidence', () => {
         'content'
       )
     ).toBe('inconclusive')
+    // With its session in place, main makes a `SessionUnconfirmedError` of every 401.
     expect(classifyEditorReadFailure(new ApiError('fixture', 401, '{}'), 'resolve')).toBe(
-      'session_expired'
+      'inconclusive'
     )
   })
 })

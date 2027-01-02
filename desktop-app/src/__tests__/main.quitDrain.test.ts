@@ -51,7 +51,6 @@ const harness = vi.hoisted(() => {
     nativeDelete: vi.fn(),
     sessionGeneration: 0,
     invalidateSandboxUiSession: null as null | (() => void),
-    sessionCleared: null as null | (() => void),
     parseSandboxUiDeepLink: vi.fn(() => null),
     registeredLogout: null as null | (() => Promise<unknown>),
     createWindow: null as null | ((options?: Record<string, unknown>) => Record<string, any>),
@@ -61,6 +60,7 @@ const harness = vi.hoisted(() => {
       options,
       webContents: {
         id: 41,
+        mainFrame: { frameToken: 'document-1' },
         on: vi.fn(),
         send: vi.fn(),
         setWindowOpenHandler: vi.fn(),
@@ -152,12 +152,8 @@ vi.mock('electron', () => ({
 
 vi.mock('../appService.js', () => ({
   AppService: class {
-    constructor(options?: {
-      onSandboxUiSessionInvalidated?: () => void
-      onSessionCleared?: () => void
-    }) {
+    constructor(options?: { onSandboxUiSessionInvalidated?: () => void }) {
       harness.invalidateSandboxUiSession = options?.onSandboxUiSessionInvalidated ?? null
-      harness.sessionCleared = options?.onSessionCleared ?? null
     }
     initialize = harness.initialize
     logout = harness.logout
@@ -192,7 +188,6 @@ vi.mock('../ipc.js', async importOriginal => {
     }),
   }
 })
-vi.mock('../mainWindowReadiness.js', () => ({ wireMainWindowRendererReadiness: vi.fn() }))
 vi.mock('../pluginSdkRuntime.js', () => ({ initPluginSdkRuntime: vi.fn() }))
 vi.mock('../protocolLaunchArgs.js', async importOriginal => {
   const original = await importOriginal<typeof import('../protocolLaunchArgs.js')>()
@@ -233,7 +228,6 @@ describe('macOS Quit drain', () => {
     harness.logout.mockReset().mockResolvedValue(7)
     harness.sessionGeneration = 0
     harness.invalidateSandboxUiSession = null
-    harness.sessionCleared = null
     harness.registeredLogout = null
   })
 
@@ -287,7 +281,6 @@ describe('macOS Quit drain', () => {
       harness.nativeDelete.mockReset().mockResolvedValue(true)
       harness.sessionGeneration = 0
       harness.invalidateSandboxUiSession = null
-      harness.sessionCleared = null
       harness.registeredLogout = null
     } finally {
       if (originalPlatformDescriptor) {

@@ -458,6 +458,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     agentLastActiveByAgent: {},
     dependencyHealth: null,
     hasDependencyOutage: false,
+    sessionRenewal: 'ok',
     desktopEnvironmentSetupComplete: false,
     pendingDesktopEnvironmentSetup: null,
     desktopReleaseStatus: null,
@@ -607,7 +608,7 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     const page = screen.getByTestId('chat-page-surface')
     expect(page.getAttribute('data-semantic-successes')).toBe('neighbor')
     expect(page.getAttribute('data-semantic-failures')).toBe('broken')
-    expect(screen.getByRole('status').textContent).toBe('Could not display Markdown.')
+    expect(screen.getByText('Could not display Markdown.')).toBeTruthy()
     expect(document.getElementById('chat-message-broken')).not.toBeNull()
     expect(screen.getByText('neighbor remains')).toBeTruthy()
     expect(screen.getAllByRole('button', { name: 'Copy text' })).toHaveLength(2)
@@ -641,7 +642,7 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
       { role: 'assistant', items: currentController.activeMessages },
     ]
     view.rerender(<App />)
-    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByText('Could not display Markdown.')).toBeNull()
     expect(screen.getByText('recovered message')).toBeTruthy()
     act(() => lifetime.reset())
   })

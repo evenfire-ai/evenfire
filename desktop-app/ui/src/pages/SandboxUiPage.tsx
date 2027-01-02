@@ -4,6 +4,7 @@ import { Button, StatusBanner } from '@components/Common'
 import { SandboxUiTitlebarLeadingActions } from '@components/SandboxUiTitlebarLeadingActions'
 import { useEmbedOwnership } from '@hooks/useEmbedOwnership'
 import { embedFailureMessage, embedViewState, httpStatusOf } from '@lib/embedOwnershipView'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import SandboxCurrentContentSearch from '../components/SandboxCurrentContentSearch'
 import type { AppFindState } from '../components/SandboxCurrentContentSearch/types'
 import { IconSandboxUi } from '../components/SidebarNav/icons'
@@ -50,7 +51,7 @@ function phasePill(phase: string | null): { label: string; tone: PhasePillTone }
 const CAPTURE_PREVIEW_TIMEOUT_MS = 500
 
 function statusFromError(err: unknown): { status: number | null; message: string } {
-  const message = err instanceof Error ? err.message : String(err)
+  const message = userErrorMessage(err)
   return { status: httpStatusOf(message), message }
 }
 
@@ -350,7 +351,7 @@ export function SandboxUiPage({
       await window.clerum.sandboxUi.copyDeepLink(currentTeamId || undefined)
       onNotify?.('App link copied to clipboard.', 'success')
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
+      const message = userErrorMessage(err)
       onNotify?.(`Could not copy app link: ${message}`, 'error')
     }
   }, [currentTeamId, onNotify])

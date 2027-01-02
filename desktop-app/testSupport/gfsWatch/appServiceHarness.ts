@@ -1,5 +1,5 @@
 import { vi } from 'vitest'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,12 +7,14 @@ import { AppService } from '../../src/appService.js'
 import { config, saveDesktopRuntimeConfig } from '../../src/config.js'
 import type { GfsWatchLogger } from '../../src/gfs/watchClient.js'
 import { decodeJwtPayload } from '../../src/gfs/watchProtocol.js'
-import { requestJson } from '../../src/httpClient.js'
+import { ApiError, requestJson } from '../../src/httpClient.js'
+import type { RenewalReply } from '../../src/session/sessionRenewal.js'
 import type { SessionMe } from '../../src/types.js'
+import { exitsTo } from '../sessionExits.js'
+import { testSessionToken } from '../sessionTokens.js'
 import { currentTest } from './currentTest.js'
 import { FakeOwner } from './fakeOwner.js'
 import { FakeWatchServer } from './fakeWatchServer.js'
-import { signV1SessionToken } from './sessionTokens.js'
 import { VirtualClock, seededRandom } from './virtualClock.js'
 import { settle, wireLedger } from './wireLedger.js'
 
@@ -27,15 +29,42 @@ type Mock = ReturnType<typeof vi.fn>
 const tokenDigest = (token: string | null): string | null =>
   token === null ? null : createHash('sha256').update(token).digest('hex').slice(0, 16)
 
+/** The team each token was issued for; the claims of a V2 token name none. */
+const teamOfToken = new Map<string, string | null>()
+
 /**
- * `/me` for a session token, as ERA resolves it: the user and team come from
- * the token's own claims (`me.id` is the `userId` claim). An undecodable token
- * belongs to the user the test names.
+ * A session token of `userId` whose `/me` answers `teamId`. Every call is a
+ * distinct token. Without a `sid` it is a session of its own, as a sign-in
+ * issues it; with the `sid` of another token it is a renewal of that session.
+ */
+export function sessionTokenFor(
+  userId: string,
+  teamId: string | null = null,
+  { sid = randomUUID(), sv = 1 }: { sid?: string; sv?: number } = {}
+): string {
+  const token = testSessionToken('watch', { userId, sid, sv, jti: randomUUID() })
+  teamOfToken.set(token, teamId)
+  return token
+}
+
+/** Another token of the session `token` belongs to, as a renewal or a team exchange issues it. */
+export function successorOf(token: string, teamId = teamOfToken.get(token) ?? null): string {
+  const claims = decodeJwtPayload(token)
+  return sessionTokenFor(String(claims?.sub), teamId, {
+    sid: String(claims?.sid),
+    sv: Number(claims?.sv),
+  })
+}
+
+/**
+ * `/me` for a session token: the user comes from its claims and the team
+ * from the one it was issued for. An undecodable token belongs to the user the
+ * test names.
  */
 export function meOf(token: string, fallbackUserId = 'opaque-user'): SessionMe {
   const claims = decodeJwtPayload(token)
-  const id = typeof claims?.userId === 'string' ? claims.userId : fallbackUserId
-  const teamId = typeof claims?.teamId === 'string' && claims.teamId ? claims.teamId : null
+  const id = typeof claims?.sub === 'string' ? claims.sub : fallbackUserId
+  const teamId = teamOfToken.get(token) ?? null
   return {
     id,
     email: typeof claims?.email === 'string' ? claims.email : `${id.slice(0, 8)}@example.test`,
@@ -73,7 +102,7 @@ export class AppServiceWatchHarness {
   clock = new VirtualClock()
   server = new FakeWatchServer()
   service!: ServiceInternals
-  onSessionCleared = vi.fn()
+  onSessionEnded = vi.fn()
   logs: Array<{ level: string; message: string; meta?: Record<string, unknown> }> = []
   owners = new Map<number, FakeOwner>()
   private originalBaseUrl = config.externalRestApiBaseUrl
@@ -81,6 +110,16 @@ export class AppServiceWatchHarness {
   private configDirectory: string | null = null
   /** Answer of `/me` per token; defaults to the token's claims. */
   meAnswer: (token: string) => Promise<SessionMe> = async token => meOf(token)
+  /** The renewal of a V2 session. The server that answers `/me` answers it, so they fail together. */
+  renewAnswer: (token: string) => Promise<RenewalReply> = async token => {
+    try {
+      await this.meAnswer(token)
+      return { status: 200, token: successorOf(token) }
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error
+      return { status: [403, 410].includes(error.status) ? 401 : error.status }
+    }
+  }
 
   async start(): Promise<this> {
     await this.server.start()
@@ -99,12 +138,18 @@ export class AppServiceWatchHarness {
     }
     const tokenStore = {
       setSessionToken: vi.fn().mockResolvedValue(undefined),
-      clearSessionToken: vi.fn().mockResolvedValue(undefined),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
       getSessionToken: vi.fn().mockResolvedValue(null),
     }
     this.service = new AppService({
       tokenStore: tokenStore as never,
-      onSessionCleared: this.onSessionCleared,
+      ...exitsTo(this.onSessionEnded),
+      sessionClock: {
+        now: () => Date.now() + this.clock.elapsed,
+        monotonic: () => this.clock.elapsed,
+        setTimeout: (fn, ms) => this.clock.setTimeout(fn, ms),
+        clearTimeout: handle => this.clock.clearTimeout(handle),
+      },
       // The real fetch, explicitly: the suite-wide default is an inert one. Both
       // transports are tagged so `settle()` sees their requests on the wire.
       gfsWatch: {
@@ -121,19 +166,12 @@ export class AppServiceWatchHarness {
       getDesktopEnvironment: vi.fn().mockRejectedValue(new Error('no discovery in tests')),
       passwordLogin: vi.fn(),
       getMe: vi.fn((token: string) => this.meAnswer(token)),
-      // The auth service mints a token of the same user and auth generation
-      // for the target team, as the external team exchange does.
-      switchTeam: vi.fn(async (token: string, teamId: string) => {
-        const claims = decodeJwtPayload(token)
-        return {
-          token: signV1SessionToken({
-            userId: String(claims?.userId),
-            authGeneration: Number(claims?.authGeneration),
-            teamId,
-          }),
-          team: { id: teamId, name: teamId, role: 'member' },
-        }
-      }),
+      renewSession: vi.fn((token: string) => this.renewAnswer(token)),
+      // The team exchange answers with a token of the same session.
+      switchTeam: vi.fn(async (token: string, teamId: string) => ({
+        token: successorOf(token, teamId),
+        team: { id: teamId, name: teamId, role: 'member' },
+      })),
       listWorkflows: vi.fn(),
     }
     return this
@@ -156,6 +194,9 @@ export class AppServiceWatchHarness {
   get client() {
     return this.service.gfsWatch
   }
+
+  /** For the renderer suites, which load this module at run time only. */
+  readonly sessionTokenFor = sessionTokenFor
 
   /** The real interactive login: `installAuthenticatedLogin` publishes the token. */
   async login(token: string, me: SessionMe = meOf(token)) {
@@ -222,8 +263,9 @@ export class AppServiceWatchHarness {
       [...this.owners.values()].map(o => o.events.length),
       this.clock.pending().length,
       tokenDigest(this.service.sessionToken),
-      this.onSessionCleared.mock.calls.length,
+      this.onSessionEnded.mock.calls.length,
       this.service.authClient.getMe?.mock.calls.length,
+      st.stop?.cause,
     ])
   }
 }

@@ -29,6 +29,7 @@ import {
   revokeGfsSessionAccess,
 } from '@lib/gfsSessionAuthority'
 import type { GfsAccessState } from '@lib/gfsSessionAuthority.types'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import {
   desktopQueryKeys,
   hasGfsSessionGeneration,
@@ -168,7 +169,7 @@ export interface GfsRowPermissionStatus {
 }
 
 function toMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /**

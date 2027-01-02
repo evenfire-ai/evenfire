@@ -6,7 +6,8 @@ import type { SessionInvalidationReplayOptions } from './useSessionInvalidation.
 /**
  * While a session-invalidation barrier is up, re-reads the session and the
  * main-process queues, retires the links that no longer belong to it, and
- * re-queues the ones the replacement session may still open.
+ * re-queues the ones the replacement session may still open. It only reads the
+ * session: nothing here would show one that main brought back.
  */
 export function useSessionInvalidationReplay({
   vm,
@@ -69,10 +70,22 @@ export function useSessionInvalidationReplay({
       return true
     }
 
+    const offerApps = (links: Awaited<ReturnType<typeof listHeldQueues>>['apps']) => {
+      for (const link of links) {
+        const next = enqueuePendingSandboxUiDeepLink(
+          refs.pendingSandboxUiDeepLinksRef.current,
+          link,
+          refs.activeConversationOriginRef.current,
+          vm.authenticatedPrincipalIdentity
+        )
+        setPendingSandboxUiDeepLinkState(next)
+      }
+    }
+
     void (async () => {
       try {
         const [session, liveSessionGeneration, runtimeConfig] = await Promise.all([
-          window.clerum.auth.getSessionState(),
+          window.clerum.auth.getSessionState({ restore: false }),
           window.clerum.auth.getSessionGeneration(),
           window.clerum.auth.getRuntimeConfigState(),
         ])
@@ -107,15 +120,13 @@ export function useSessionInvalidationReplay({
             (vm.sessionGeneration !== null && vm.sessionGeneration !== undefined)
           )
             return
-          // A confirmed signed-out snapshot retires only the exact IDs that
-          // belonged to this barrier. A later invalidation can never be
-          // acknowledged by this batch because queue IDs are monotonic.
-          if (!(await retireHeldQueues(heldQueues, retirementAuthority))) return
+          // Main has dropped the links from before the invalidation. Those it still
+          // holds came after it, and wait for whoever signs in.
           const queueRevisionBeforeFinalSnapshot = refs.sessionInvalidationQueueRevisionRef.current
           const [finalQueues, finalSession, finalSessionGeneration, finalRuntimeConfig] =
             await Promise.all([
               listHeldQueues(),
-              window.clerum.auth.getSessionState(),
+              window.clerum.auth.getSessionState({ restore: false }),
               window.clerum.auth.getSessionGeneration(),
               window.clerum.auth.getRuntimeConfigState(),
             ])
@@ -142,6 +153,7 @@ export function useSessionInvalidationReplay({
           refs.sandboxUiDeepLinkMinimumIdRef.current = barrier.appDeepLinkMinimumId
           refs.gfsDeepLinkMinimumIdRef.current = barrier.gfsDeepLinkMinimumId
           refs.gfsDeepLinkAcceptingRef.current = true
+          offerApps(finalQueues.apps)
           return
         }
         if (vm.sessionGeneration !== liveSessionGeneration) return
@@ -213,7 +225,7 @@ export function useSessionInvalidationReplay({
           crossTeamApps.length ? window.clerum.team.directory() : Promise.resolve(null),
         ])
         const [latestSession, latestSessionGeneration, latestRuntimeConfig] = await Promise.all([
-          window.clerum.auth.getSessionState(),
+          window.clerum.auth.getSessionState({ restore: false }),
           window.clerum.auth.getSessionGeneration(),
           window.clerum.auth.getRuntimeConfigState(),
         ])
@@ -273,7 +285,7 @@ export function useSessionInvalidationReplay({
         const [finalQueues, finalSession, finalSessionGeneration, finalRuntimeConfig] =
           await Promise.all([
             listHeldQueues(),
-            window.clerum.auth.getSessionState(),
+            window.clerum.auth.getSessionState({ restore: false }),
             window.clerum.auth.getSessionGeneration(),
             window.clerum.auth.getRuntimeConfigState(),
           ])
@@ -301,15 +313,7 @@ export function useSessionInvalidationReplay({
         refs.sessionInvalidationRef.current = null
         setSessionInvalidation(null)
         setSessionInvalidationReadFailed(false)
-        for (const link of finalApps.filter(link => finalAppIds.has(link.id))) {
-          const next = enqueuePendingSandboxUiDeepLink(
-            refs.pendingSandboxUiDeepLinksRef.current,
-            link,
-            refs.activeConversationOriginRef.current,
-            vm.authenticatedPrincipalIdentity
-          )
-          setPendingSandboxUiDeepLinkState(next)
-        }
+        offerApps(finalApps.filter(link => finalAppIds.has(link.id)))
         finalResources.filter(link => finalResourceIds.has(link.id)).forEach(enqueueGfsDeepLink)
       } catch {
         if (stillOwnsBarrier()) setSessionInvalidationReadFailed(true)

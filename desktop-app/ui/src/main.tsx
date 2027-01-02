@@ -18,7 +18,7 @@ const editorOwner = editorDocumentOwner(document)
 editorOwner.bindReadRestrictionIngress(desktopQueryClient, () => {
   globalThis.reportError(new Error('Editor access restriction could not be applied'))
 })
-installEditorCloseGuard(window, editorOwner)
+installEditorCloseGuard(window, editorOwner, window.clerum.window.onEditorCloseRefused)
 editorOwner.bindInvalidation(callback =>
   window.clerum.sandboxUi.onSessionInvalidated(
     wrapPresentationInvalidation(editorOwner, presentationLifetimeFor(document), callback)

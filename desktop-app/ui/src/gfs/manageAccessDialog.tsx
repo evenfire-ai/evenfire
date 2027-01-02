@@ -9,6 +9,7 @@ import { desktopQueryKeys } from '@hooks/domain/queryKeys'
 import { useGfsResourceAccess } from '@hooks/domain/useGfsResourceAccess'
 import { describeGfsGrantError } from '@lib/gfsGrantErrors'
 import { watchGfsAccessRevocation } from '@lib/gfsSessionAuthority'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import { GfsGrantList } from '@/gfs/GfsGrantList'
 import type { GfsAccessRole } from '@/gfs/GfsGrantList'
 import type { GfsMergedAccessRow } from '@/gfs/GfsGrantList/types'
@@ -142,7 +143,7 @@ function agentSubjectOptions(agents: MyAgentEntry[] | undefined): GfsAgentSubjec
 
 function pickErrorMessage(error: unknown): string | null {
   if (!error) return null
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function mergeErrorMessages(...errors: unknown[]): string | null {

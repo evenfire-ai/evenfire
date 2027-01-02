@@ -433,18 +433,6 @@ export type TeamDirectoryResult = {
   currentTeamId: string
   truncated?: boolean
   items: TeamDirectoryEntry[]
-  /**
-   * Populated when the best-effort attempt to restore the session to the
-   * originally selected team fails. The server-side session has already
-   * advanced to `currentTeamId` (which differs from `attemptedTeamId`) and
-   * the in-memory session token has been updated accordingly, but callers
-   * should prompt the user to re-authenticate to recover cleanly.
-   */
-  restoreFailed?: {
-    message: string
-    attemptedTeamId: string
-    currentTeamId: string
-  }
 }
 
 export type UserContexts = {
@@ -746,7 +734,15 @@ export type SessionState = {
   /** The authenticated lifetime and service fence for editor work. */
   sandboxUiSessionEpoch?: number
   editorService?: EditorServiceBinding | null
+  /** Only `getSessionState` carries it. `auth:sessionRenewal` reports each change after that. */
+  sessionRenewal?: SessionRenewalState
 }
+
+/**
+ * Whether main can renew the session, a state and not a reason to sign out. `unrenewed`: its token
+ * expired and requests are not sent until a renewal works. `upgrade`: the server wants a newer app.
+ */
+export type SessionRenewalState = 'ok' | 'unrenewed' | 'upgrade'
 
 /** Why a browser sign-in ended as `failed`, when main knows. */
 export type BrowserSignInFailureReason =
@@ -754,6 +750,8 @@ export type BrowserSignInFailureReason =
   | 'unavailable'
   | 'no_longer_available'
   | 'environment_changed'
+  | 'upgrade_required'
+  | 'unsupported_server'
 
 /** The one end state an attempt reaches. A refusal carries a reason from PR 2's closed set. */
 export type BrowserSignInEnd =
@@ -785,6 +783,13 @@ export type LoginMethodsAnswer = { model: LoginMethodsModel; generation: number 
 export type BrowserSignInStartResult = { attemptId: number }
 
 export type PasswordLoginResult = SessionState
+
+/** The session is over in the app whenever a logout answers. */
+export type LogoutResult = {
+  sessionGeneration: number
+  /** The saved token could not be removed from this computer, and the app may sign in with it. */
+  savedTokenLeft: boolean
+}
 
 /**
  * Actionable diagnosis returned after a login failure when the app is pointed at

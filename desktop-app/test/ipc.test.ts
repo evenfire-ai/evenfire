@@ -30,19 +30,27 @@ vi.mock('electron', () => ({
   app: { getPath: () => testState.downloadsDir },
 }))
 
+/** The main window shows the document of the last trusted event. */
+let mainContents: unknown = null
+const mainWindow = () => ({ isDestroyed: () => false, webContents: mainContents })
+
 function makeTrustedEvent(senderId = 77) {
   const destroyedCallbacks: Array<() => void> = []
   const sender = {
     id: senderId,
     isDestroyed: vi.fn(() => false),
+    isCrashed: () => false,
+    mainFrame: { frameToken: `document-${senderId}` },
     send: vi.fn(),
-    once: vi.fn((eventName: string, callback: () => void) => {
+    on: vi.fn((eventName: string, callback: () => void) => {
       if (eventName === 'destroyed') destroyedCallbacks.push(callback)
     }),
+    off: vi.fn(),
   }
+  mainContents = sender
   return {
     event: {
-      senderFrame: { url: 'file:///index.html' },
+      senderFrame: { url: 'file:///index.html', ...sender.mainFrame },
       sender,
     },
     sender,
@@ -103,10 +111,10 @@ describe('ipc host status stream handlers', () => {
     deleteRuntimeConfig: vi.fn(),
     openProfileSettings: vi.fn(),
     logout: vi.fn(),
-    listTeams: vi.fn(),
-    listTeamMembers: vi.fn(),
+    watchSession: () => () => true,
     listPendingWorkflowApprovals: vi.fn(),
     decideWorkflowApproval: vi.fn(),
+    getInitialTeamsDirectory: vi.fn(),
     switchTeam: vi.fn(),
     getAccessCatalog: vi.fn(),
     refreshAccessCatalog: vi.fn(),
@@ -118,17 +126,14 @@ describe('ipc host status stream handlers', () => {
     getTokenMetadata: vi.fn(),
     startHostStatusStream: vi.fn(),
     stopHostStatusStream: vi.fn(),
-    stopHostStatusStreamsForOwner: vi.fn(),
+    stopStreamsForOwner: vi.fn(),
     startHostActivityStream: vi.fn(),
     stopHostActivityStream: vi.fn(),
-    stopHostActivityStreamsForOwner: vi.fn(),
     getTaskResult: vi.fn(),
     startTaskProgressStream: vi.fn(),
     stopTaskProgressStream: vi.fn(),
-    stopTaskProgressStreamsForOwner: vi.fn(),
     startWorkflowNotificationStream: vi.fn(),
     stopWorkflowNotificationStream: vi.fn(),
-    stopWorkflowNotificationStreamsForOwner: vi.fn(),
     getWorkflowNotificationStreamStatus: vi.fn(),
     getExternalChannelsSummary: vi.fn(),
     listArtifacts: vi.fn(),
@@ -172,10 +177,33 @@ describe('ipc host status stream handlers', () => {
       sessionGeneration: 7,
     })
     service.stopHostStatusStream.mockReturnValue(true)
-    registerIpcHandlers(service as never, async () => {
-      await service.logout()
-      return 0
-    })
+    registerIpcHandlers(
+      service as never,
+      async () => {
+        await service.logout()
+        return 0
+      },
+      mainWindow as never
+    )
+  })
+
+  it('exposes the team directory only through team:directory', () => {
+    const channels = [...testState.handlers.keys()]
+    expect(channels).toContain('team:directory')
+    expect(
+      channels.filter(channel =>
+        ['team:list', 'team:members', 'team:initialDirectory'].includes(channel)
+      )
+    ).toEqual([])
+  })
+
+  it('answers team:directory with the directory the service returns', async () => {
+    const directory = { currentTeamId: 'team-a', items: [] }
+    service.getInitialTeamsDirectory.mockResolvedValueOnce(directory)
+    const { event } = makeTrustedEvent()
+    await expect(Promise.resolve(testState.handlers.get('team:directory')?.(event))).resolves.toBe(
+      directory
+    )
   })
 
   it('rejects legacy chat deletion without a binding fence', async () => {
@@ -813,11 +841,15 @@ describe('ipc host status stream handlers', () => {
       })
     )
 
-    expect(service.saveRuntimeConfig).toHaveBeenCalledWith({
-      externalRestApiBaseUrl: 'https://example.com',
-      rpcProxyBaseUrl: 'https://example.com',
-      appName: 'Production',
-    })
+    expect(service.saveRuntimeConfig).toHaveBeenCalledWith(
+      {
+        externalRestApiBaseUrl: 'https://example.com',
+        rpcProxyBaseUrl: 'https://example.com',
+        appName: 'Production',
+      },
+      undefined,
+      expect.any(Function)
+    )
     expect(result).toMatchObject({ configured: true, activeOptionId: 'prod-1' })
   })
 
@@ -839,7 +871,8 @@ describe('ipc host status stream handlers', () => {
         rpcProxyBaseUrl: 'https://rpc.example.com',
         appName: 'Production',
       },
-      7
+      7,
+      expect.any(Function)
     )
   })
 
@@ -1343,13 +1376,37 @@ describe('ipc host status stream handlers', () => {
       handler?.(event, { approvalId: 'approval-1', decision: 'approve', note: 'ship it' })
     )
 
-    expect(service.decideWorkflowApproval).toHaveBeenCalledWith(
-      'approval-1',
-      'approve',
-      'ship it',
-      { teamId: undefined }
-    )
+    expect(service.decideWorkflowApproval).toHaveBeenCalledWith('approval-1', 'approve', 'ship it')
     expect(result).toEqual({ ok: true })
+  })
+
+  it('passes a denied approval to main as a denial, with its note', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('approvals:decide')
+    await Promise.resolve(
+      handler?.(event, { approvalId: 'approval-1', decision: 'deny', note: 'not this release' })
+    )
+
+    expect(service.decideWorkflowApproval.mock.calls).toStrictEqual([
+      ['approval-1', 'deny', 'not this release'],
+    ])
+  })
+
+  it('does not let the renderer choose the team of an approval decision', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('approvals:decide')
+    await Promise.resolve(
+      handler?.(event, {
+        approvalId: 'approval-1',
+        decision: 'approve',
+        note: 'ship it',
+        teamId: 'team-x',
+      })
+    )
+
+    expect(service.decideWorkflowApproval.mock.calls).toStrictEqual([
+      ['approval-1', 'approve', 'ship it'],
+    ])
   })
 
   it('rejects invalid approval decisions at the IPC boundary', async () => {
@@ -1431,13 +1488,11 @@ describe('ipc host status stream handlers', () => {
   })
 
   it('cleans up streams when sender is destroyed', async () => {
-    const { event, destroy } = makeTrustedEvent()
+    const { event, destroy } = makeTrustedEvent(501)
     const startHandler = testState.handlers.get('rpc:hostStatusStreamStart')
     await Promise.resolve(startHandler?.(event, { hostRef: 'chatllm', hostRefs: ['chatllm'] }))
     destroy()
-    expect(service.stopHostStatusStreamsForOwner).toHaveBeenCalledWith(77)
-    expect(service.stopHostActivityStreamsForOwner).toHaveBeenCalledWith(77)
-    expect(service.stopWorkflowNotificationStreamsForOwner).toHaveBeenCalledWith(77)
+    expect(service.stopStreamsForOwner).toHaveBeenCalledWith(501)
   })
 
   it('starts and stops host activity stream with owner checks', async () => {

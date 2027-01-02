@@ -5,6 +5,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { GfsClient } from '../gfs/uriHandler.js'
 import { requestJson } from '../httpClient.js'
 
@@ -14,7 +15,7 @@ describe('AppService GFS Move session generation', () => {
   it('invalidates the outgoing identity with the new authoritative generation before replacement publication', async () => {
     const { service } = await createNativeCommitTestHarness()
     const userA = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'user-a@example.test',
       name: 'User A',
       picture: null,
@@ -23,7 +24,7 @@ describe('AppService GFS Move session generation', () => {
       role: 'member',
     }
     const userB = {
-      id: 'user-b',
+      id: sessionUuid('user-b'),
       email: 'user-b@example.test',
       name: 'User B',
       picture: null,
@@ -34,8 +35,11 @@ describe('AppService GFS Move session generation', () => {
     service.authClient = {
       passwordLogin: vi
         .fn()
-        .mockResolvedValueOnce({ token: 'synthetic-session-a', me: userA })
-        .mockResolvedValueOnce({ token: 'synthetic-session-b', me: userB }),
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-a'), me: userA })
+        .mockResolvedValueOnce({
+          token: testSessionToken('synthetic-session-b', { userId: 'user-b' }),
+          me: userB,
+        }),
     } as never
     const main = service as unknown as {
       getSessionGeneration(): number
@@ -62,7 +66,7 @@ describe('AppService GFS Move session generation', () => {
       releaseBinding = resolve
     })
     main.bindCurrentChatStore = async userId => {
-      if (userId === 'user-b') {
+      if (userId === sessionUuid('user-b')) {
         markBindingStarted()
         await bindingGate
       }
@@ -78,12 +82,12 @@ describe('AppService GFS Move session generation', () => {
     try {
       await bindingStarted
       expect(invalidated).toEqual([
-        { generation: main.getSessionGeneration(), outgoingUserId: 'user-a' },
+        { generation: main.getSessionGeneration(), outgoingUserId: sessionUuid('user-a') },
       ])
       expect(main.getSessionGeneration()).toBeGreaterThan(outgoingGeneration)
       expect(await service.getSessionState()).toMatchObject({
         authenticated: true,
-        me: { id: 'user-b' },
+        me: { id: sessionUuid('user-b') },
         sessionGeneration: main.getSessionGeneration(),
       })
       expect(replacementPublished).toBe(false)
@@ -97,7 +101,7 @@ describe('AppService GFS Move session generation', () => {
   it('rejects an old-generation Move after same-principal login replacement', async () => {
     const { service } = await createNativeCommitTestHarness()
     const me = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'user-a@example.test',
       name: 'User A',
       picture: null,
@@ -108,8 +112,8 @@ describe('AppService GFS Move session generation', () => {
     service.authClient = {
       passwordLogin: vi
         .fn()
-        .mockResolvedValueOnce({ token: 'synthetic-session-a', me })
-        .mockResolvedValueOnce({ token: 'synthetic-session-b', me }),
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-a'), me })
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-b'), me }),
     } as never
     const main = service as unknown as {
       getSessionGeneration(): number
@@ -142,7 +146,7 @@ describe('AppService GFS Move session generation', () => {
     async status => {
       const { service } = await createNativeCommitTestHarness()
       const me = {
-        id: 'user-a',
+        id: sessionUuid('user-a'),
         email: 'user-a@example.test',
         name: 'User A',
         picture: null,
@@ -153,8 +157,8 @@ describe('AppService GFS Move session generation', () => {
       service.authClient = {
         passwordLogin: vi
           .fn()
-          .mockResolvedValueOnce({ token: 'synthetic-session-a', me })
-          .mockResolvedValueOnce({ token: 'synthetic-session-b', me }),
+          .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-a'), me })
+          .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-b'), me }),
       } as never
       await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
@@ -224,7 +228,7 @@ describe('AppService GFS Move session generation', () => {
         expect(moveCalls[0]).toEqual({
           method: 'PATCH',
           url: `http://127.0.0.1:${address.port}/api/v1/me/gfs/resources/source-a?drive=main`,
-          token: 'synthetic-session-a',
+          token: testSessionToken('synthetic-session-a'),
         })
       } finally {
         releaseResponse()

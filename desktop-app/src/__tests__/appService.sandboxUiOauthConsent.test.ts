@@ -9,6 +9,7 @@
  *   - token refresh on 401                          → rpcTokenManager.clear + retry
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { ApiError } from '../httpClient.js'
 
@@ -39,6 +40,7 @@ vi.mock('electron', () => ({
 
 vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => null,
+  getActiveEnvKey: () => 'test-env',
   config: {
     rpcProxyBaseUrl: 'http://proxy',
     externalRestApiBaseUrl: 'http://rest',
@@ -83,7 +85,7 @@ vi.mock('../tokenStore.js', () => ({
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken('session-token')
   return svc
 }
 

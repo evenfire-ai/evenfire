@@ -21,6 +21,7 @@ import type {
   ProfileSettingsOpenOptions,
   SandboxUiDeepLinkEnvelope,
   SandboxUiReleasedEvent,
+  SessionRenewalState,
   UpdateNotificationPreferencesInput,
 } from './types.js'
 
@@ -170,7 +171,8 @@ const clerum = Object.freeze({
     },
   },
   auth: {
-    getSessionState: () => ipcRenderer.invoke('auth:getSessionState'),
+    getSessionState: (options?: { restore?: boolean }) =>
+      ipcRenderer.invoke('auth:getSessionState', options),
     getSessionGeneration: () => ipcRenderer.invoke('auth:getSessionGeneration'),
     getDependenciesHealth: () => ipcRenderer.invoke('auth:getDependenciesHealth'),
     getRuntimeConfigState: () => ipcRenderer.invoke('auth:getRuntimeConfigState'),
@@ -254,23 +256,33 @@ const clerum = Object.freeze({
     getDesktopAppInfo: () => ipcRenderer.invoke('auth:getDesktopAppInfo'),
     openDesktopRelease: (releaseUrl: string) =>
       ipcRenderer.invoke('auth:openDesktopRelease', { releaseUrl }),
-    onExternalLogout: (callback: () => void) => {
-      const listener = () => callback()
-      ipcRenderer.on('auth:externalLogout', listener)
-      return () => ipcRenderer.off('auth:externalLogout', listener)
+    getLastSessionExit: () => ipcRenderer.invoke('auth:getLastSessionExit'),
+    isSigningOut: () => ipcRenderer.invoke('auth:isSigningOut'),
+    onSigningOut: (callback: (signingOut: boolean) => void) => {
+      let subscribed = true
+      const tell = (signingOut: boolean) => {
+        if (subscribed) callback(signingOut)
+      }
+      const listener = (_event: Electron.IpcRendererEvent, signingOut: boolean) => tell(signingOut)
+      ipcRenderer.on('auth:signingOut', listener)
+      // An exit that began before this document did. Main sends the answer in order with the rest.
+      ipcRenderer.invoke('auth:isSigningOut').then(tell, () => undefined)
+      return () => {
+        subscribed = false
+        ipcRenderer.off('auth:signingOut', listener)
+      }
     },
-    onSessionCleared: (callback: () => void) => {
-      const listener = () => callback()
-      ipcRenderer.on('auth:sessionCleared', listener)
-      return () => ipcRenderer.off('auth:sessionCleared', listener)
+    onSessionRenewalChanged: (callback: (state: SessionRenewalState) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: SessionRenewalState) =>
+        callback(state)
+      ipcRenderer.on('auth:sessionRenewal', listener)
+      return () => ipcRenderer.off('auth:sessionRenewal', listener)
     },
-    logout: () => ipcRenderer.invoke('auth:logout'),
+    logout: (nextEnvironment?: { externalRestApiBaseUrl: string; appName?: string }) =>
+      ipcRenderer.invoke('auth:logout', { nextEnvironment }),
   },
   team: {
-    list: () => ipcRenderer.invoke('team:list'),
-    members: () => ipcRenderer.invoke('team:members'),
     directory: () => ipcRenderer.invoke('team:directory'),
-    initialDirectory: () => ipcRenderer.invoke('team:initialDirectory'),
     switch: (teamId: string) => ipcRenderer.invoke('team:switch', { teamId }),
   },
   gfs: {
@@ -443,12 +455,8 @@ const clerum = Object.freeze({
   },
   approvals: {
     listPending: (limit?: number) => ipcRenderer.invoke('approvals:listPending', { limit }),
-    decide: (
-      approvalId: string,
-      decision: 'approve' | 'deny',
-      note?: string,
-      options?: { teamId?: string | null }
-    ) => ipcRenderer.invoke('approvals:decide', { approvalId, decision, note, ...options }),
+    decide: (approvalId: string, decision: 'approve' | 'deny', note?: string) =>
+      ipcRenderer.invoke('approvals:decide', { approvalId, decision, note }),
   },
   notifications: {
     isSupported: () => ipcRenderer.invoke('notifications:isSupported'),
@@ -813,6 +821,11 @@ const clerum = Object.freeze({
       ipcRenderer.invoke('editor:closePrompt', { promptId }) as Promise<{
         kind: 'resolve' | 'cancelled'
       }>,
+    onEditorCloseRefused: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on('editor:closeRefused', listener)
+      return () => ipcRenderer.off('editor:closeRefused', listener)
+    },
     cancelEditorClosePrompt: (promptId: string) =>
       ipcRenderer.invoke('editor:cancelClosePrompt', { promptId }) as Promise<boolean>,
     onVisibilityChange: (callback: (state: { visible: boolean; focused: boolean }) => void) => {

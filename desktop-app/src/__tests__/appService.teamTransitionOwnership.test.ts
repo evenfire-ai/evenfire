@@ -9,53 +9,76 @@ import {
   testSessionMe,
   testTeamSwitchResult,
 } from '../../testSupport/authTestFixtures.js'
+import {
+  type FakePrincipal,
+  createFakeExternalRest,
+  isApprovalDecision,
+} from '../../testSupport/fakeExternalRest.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { pendingApproval } from '../../testSupport/workflowApprovalFixtures.js'
+import type { AuthClient } from '../authClient.js'
 
 afterEach(async () => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   await cleanupNativeCommitTestHarness()
 })
 
 describe('AppService deliberate team transition ownership', () => {
-  it('returns a committed same-team approval before a queued logout', async () => {
+  const APPROVAL_ID = 'aaaaaaaa-0000-4000-8000-000000000001'
+  type MutatingApp = {
+    authClient: AuthClient
+    sessionToken: string | null
+    decideWorkflowApproval: (id: string, decision: 'approve') => Promise<unknown>
+    runWithTeamContext: <T>(
+      teamId: string,
+      operation: (token: string) => Promise<T>,
+      options: { mutation: true }
+    ) => Promise<T>
+  }
+  it.each<[string, (app: MutatingApp) => Promise<unknown>]>([
+    ['approval decision', app => app.decideWorkflowApproval(APPROVAL_ID, 'approve')],
+    [
+      'mutation routed to the current team',
+      app =>
+        app.runWithTeamContext(
+          'team-a',
+          token => app.authClient.decideWorkflowApproval(token, APPROVAL_ID, 'approve'),
+          { mutation: true }
+        ),
+    ],
+  ])('returns a committed %s before a queued logout', async (_name, mutate) => {
+    const team = { id: 'team-a', name: 'Team A' }
+    const user: FakePrincipal = {
+      id: 'user-a',
+      email: 'user-a@example.test',
+      homeTeam: team,
+      teams: [team],
+      approvals: [pendingApproval({ id: APPROVAL_ID, target: { team } })],
+    }
+    const rest = createFakeExternalRest({ principals: [user] })
     const { service } = await createNativeCommitTestHarness()
-    const decisionResponse = deferred<{ approvalId: string; status: string }>()
-    const decisionStarted = deferred<void>()
-    const logoutCleanupStarted = vi.fn()
-    const me = testSessionMe()
-    const app = service as unknown as {
-      authClient: unknown
-      decideWorkflowApproval(
-        approvalId: string,
-        decision: 'approve' | 'reject',
-        note?: string,
-        options?: { teamId?: string | null }
-      ): Promise<{ approvalId: string; status: string }>
-      suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-    }
-    app.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', me)),
-      decideWorkflowApproval: vi.fn(() => {
-        decisionStarted.resolve()
-        return decisionResponse.promise
-      }),
-    }
-    app.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {
-      logoutCleanupStarted()
-    })
-    await service.passwordLogin('user-a@example.test', 'synthetic-password')
+    const app = service as unknown as MutatingApp
+    await service.passwordLogin(user.email, 'synthetic-password')
 
-    const decision = app.decideWorkflowApproval('approval-a', 'approve', undefined, {
-      teamId: 'team-a',
-    })
-    await decisionStarted.promise
-    const logout = service.logout()
-    await new Promise(resolve => setTimeout(resolve, 0))
-    expect(logoutCleanupStarted).not.toHaveBeenCalled()
+    const sent = rest.hold(isApprovalDecision)
+    const mutation = mutate(app)
+    await sent.reached
+    const settled: string[] = []
+    void mutation.finally(() => settled.push('mutation'))
+    const logout = service.logout().finally(() => settled.push('logout'))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    // The logout has not cleared the session while the mutation is in flight.
+    expect(app.sessionToken).not.toBeNull()
 
-    const committedResponse = { approvalId: 'approval-a', status: 'approved' }
-    decisionResponse.resolve(committedResponse)
-    await expect(decision).resolves.toEqual(committedResponse)
-    await expect(logout).resolves.toBeTypeOf('number')
+    sent.release()
+    await expect(mutation).resolves.toEqual({ ok: true })
+    await expect(logout).resolves.toMatchObject({ savedTokenLeft: false })
+    expect(settled).toEqual(['mutation', 'logout'])
+    expect(app.sessionToken).toBeNull()
+    expect(rest.log.filter(isApprovalDecision)).toEqual([
+      expect.objectContaining({ userId: 'user-a', teamId: 'team-a' }),
+    ])
   })
 
   it('keeps a saved-session restore when RPC discovery completes before getMe', async () => {
@@ -80,7 +103,7 @@ describe('AppService deliberate team transition ownership', () => {
       tokenStore: { getSessionToken: ReturnType<typeof vi.fn> }
       getDependenciesHealth(): Promise<unknown>
     }
-    app.tokenStore.getSessionToken.mockResolvedValue('saved-session-a')
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('saved-session-a'))
     const getMe = vi.fn(() => {
       getMeStarted.resolve()
       return getMeResponse.promise
@@ -111,6 +134,7 @@ describe('AppService deliberate team transition ownership', () => {
     getMeResponse.resolve(me)
 
     await expect(restore).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: true,
       me,
       sessionGeneration: 1,
@@ -171,7 +195,7 @@ describe('AppService deliberate team transition ownership', () => {
     })
     await healthRequest
     await loginStarted.promise
-    loginResponse.resolve(testLoginResult('synthetic-session-a', me))
+    loginResponse.resolve(testLoginResult(testSessionToken('synthetic-session-a'), me))
 
     await expect(login).resolves.toEqual({
       authenticated: true,
@@ -206,7 +230,7 @@ describe('AppService deliberate team transition ownership', () => {
         appName: string
       }): Promise<unknown>
     }
-    app.tokenStore.getSessionToken.mockResolvedValue('saved-session-a')
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('saved-session-a'))
     const getMe = vi.fn().mockResolvedValue(me)
     const getDesktopEnvironment = vi.fn(() => {
       discoveryStarted.resolve()
@@ -235,6 +259,7 @@ describe('AppService deliberate team transition ownership', () => {
     })
     await save
     await expect(restore).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: true,
       me,
       sessionGeneration: 3,
@@ -269,7 +294,9 @@ describe('AppService deliberate team transition ownership', () => {
     }
     let currentTeamId = 'team-a'
     app.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', meA)),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(testLoginResult(testSessionToken('synthetic-session-a'), meA)),
       switchTeam: vi.fn(async (_token: string, teamId: string) => {
         currentTeamId = teamId
         return testTeamSwitchResult(teamId)
@@ -327,7 +354,9 @@ describe('AppService deliberate team transition ownership', () => {
     }
     let currentTeamId = 'team-a'
     app.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', meA)),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(testLoginResult(testSessionToken('synthetic-session-a'), meA)),
       switchTeam: vi.fn(async (_token: string, teamId: string) => {
         if (teamId === 'team-a' && currentTeamId === 'team-b') {
           throw new Error('restore rejected')
@@ -353,7 +382,7 @@ describe('AppService deliberate team transition ownership', () => {
     await expect(app.readWorkflow('team-a', 'flow-a')).rejects.toThrow('restore rejected')
 
     expect(app.me?.teamId).toBe('team-b')
-    expect(app.sessionToken).toBe('session-team-b')
+    expect(app.sessionToken).toBe(testSessionToken('session-team-b'))
     expect(app.getSessionGeneration()).toBe(previousGeneration + 1)
     // The team-a wake answer does not carry over to the team-b session.
     await service.wakeHost('chatllm')
@@ -369,7 +398,9 @@ describe('AppService deliberate team transition ownership', () => {
     })
     const me = testSessionMe()
     const getDesktopEnvironment = vi.fn().mockRejectedValue(new Error('RPC discovery unavailable'))
-    const passwordLogin = vi.fn().mockResolvedValue(testLoginResult('password-session-a', me))
+    const passwordLogin = vi
+      .fn()
+      .mockResolvedValue(testLoginResult(testSessionToken('password-session-a'), me))
     const app = service as unknown as { authClient: unknown }
     app.authClient = { getDesktopEnvironment, passwordLogin }
 
@@ -387,7 +418,9 @@ describe('AppService deliberate team transition ownership', () => {
       selectRuntimeConfigForHandoff(optionId: string, generation: number): Promise<unknown>
     }
     app.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-session-a')),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(testLoginResult(testSessionToken('fixture-session-a'))),
     }
     const previousGeneration = service.getSessionGeneration()
     await service.passwordLogin('user-a@example.test', 'synthetic-password')
@@ -434,7 +467,7 @@ describe('AppService deliberate team transition ownership', () => {
 
     const healthRequest = app.getDependenciesHealth()
     await discoveryStarted.promise
-    await expect(service.logout()).resolves.toBeTypeOf('number')
+    await expect(service.logout()).resolves.toMatchObject({ savedTokenLeft: false })
     discovery.resolve({
       externalRestApiBaseUrl: restA,
       rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
@@ -477,7 +510,7 @@ describe('AppService deliberate team transition ownership', () => {
     })
     await requestStarted.promise
 
-    await expect(service.logout()).resolves.toBeTypeOf('number')
+    await expect(service.logout()).resolves.toMatchObject({ savedTokenLeft: false })
     request.resolve('old-session-result')
 
     await expect(operation).rejects.toThrow(/stale_(auth_epoch|session_generation)/)
@@ -507,7 +540,7 @@ describe('AppService deliberate team transition ownership', () => {
     app.authClient = {
       passwordLogin: vi.fn().mockResolvedValue(
         testLoginResult(
-          'synthetic-session-a',
+          testSessionToken('synthetic-session-a'),
           testSessionMe({
             teamId: null,
             teamName: null,
@@ -533,7 +566,7 @@ describe('AppService deliberate team transition ownership', () => {
     meResponse.resolve(testSessionMe())
 
     await expect(contextRequest).rejects.toThrow(/stale_(auth_epoch|session_generation)/)
-    await expect(logout).resolves.toBeTypeOf('number')
+    await expect(logout).resolves.toMatchObject({ savedTokenLeft: false })
     expect(logoutWasResponsive).toBe(true)
     expect(operation).not.toHaveBeenCalled()
     expect(app.sessionToken).toBeNull()
@@ -543,11 +576,15 @@ describe('AppService deliberate team transition ownership', () => {
     const { service, restA } = await createNativeCommitTestHarness()
     const teamBResponse = deferred<ReturnType<typeof testTeamSwitchResult>>()
     const switchStarted = deferred<void>()
-    const tokenTeams = new Map<string, string>([['synthetic-session-a', 'team-a']])
+    const tokenTeams = new Map<string, string>([
+      [testSessionToken('synthetic-session-a'), 'team-a'],
+    ])
     let issuedToken = 0
     const user = testSessionMe()
     const authClient = {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', user)),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(testLoginResult(testSessionToken('synthetic-session-a'), user)),
       switchTeam: vi.fn(async (_token: string, teamId: string) => {
         if (teamId === 'team-b') {
           switchStarted.resolve()
@@ -555,7 +592,7 @@ describe('AppService deliberate team transition ownership', () => {
           tokenTeams.set(response.token, teamId)
           return response
         }
-        const token = `synthetic-${teamId}-${++issuedToken}`
+        const token = testSessionToken(`synthetic-${teamId}-${++issuedToken}`)
         tokenTeams.set(token, teamId)
         return testTeamSwitchResult(teamId, token)
       }),
@@ -584,7 +621,7 @@ describe('AppService deliberate team transition ownership', () => {
     const switching = app.switchTeam('team-b')
     await switchStarted.promise
     const workflowRead = app.readWorkflow('workflows', 'approval')
-    teamBResponse.resolve(testTeamSwitchResult('team-b', 'synthetic-session-b'))
+    teamBResponse.resolve(testTeamSwitchResult('team-b', testSessionToken('synthetic-session-b')))
 
     const [switchResult, workflowResult] = await Promise.all([switching, workflowRead])
 

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { testLoginResult, testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -72,7 +73,7 @@ async function fixture() {
   discovery.mockRejectedValueOnce(new Error('initial discovery unavailable'))
   discovery.mockResolvedValue({ externalRestApiBaseUrl: rest, rpcProxyBaseUrl: rpc, appName: 'A' })
   vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue(
-    testLoginResult('synthetic-session-a', testSessionMe())
+    testLoginResult(testSessionToken('synthetic-session-a'), testSessionMe())
   )
   vi.spyOn(AuthClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
   const rpcHealth = vi.spyOn(RpcProxyClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
@@ -85,7 +86,7 @@ describe('RPC discovery lifecycle through native producers', () => {
     await service.passwordLogin('user-a@example.test', 'synthetic-password')
     await service.getDependenciesHealth()
     vi.spyOn(AuthClient.prototype, 'switchTeam').mockResolvedValue({
-      token: 'synthetic-team-b',
+      token: testSessionToken('synthetic-team-b'),
       team: { id: 'team-b', name: 'B', role: 'member' },
     })
     vi.spyOn(AuthClient.prototype, 'getMe').mockRejectedValue(
@@ -177,7 +178,10 @@ describe('RPC discovery lifecycle through native producers', () => {
   it('commits restore-held discovery before a newer interactive login captures identity', async () => {
     const { service, config, store, discovery, AuthClient, rpc } = await fixture()
     const key = config.getActiveEnvKey()
-    await store.setSessionToken('synthetic-saved-session', key)
+    await store.setSessionToken(
+      testSessionToken('synthetic-saved-session', { userId: 'restore-user' }),
+      key
+    )
     const me = pending<ReturnType<typeof testSessionMe>>()
     const started = pending<void>()
     vi.spyOn(AuthClient.prototype, 'getMe').mockImplementation(() => {
@@ -193,15 +197,21 @@ describe('RPC discovery lifecycle through native producers', () => {
     const nextKey = config.getActiveEnvKey()
     expect(nextKey).not.toBe(key)
     expect(config.config.rpcProxyBaseUrl).toBe(rpc)
-    expect(await store.getSessionToken(nextKey)).toBe('synthetic-session-a')
+    expect(await store.getSessionToken(nextKey)).toBe(testSessionToken('synthetic-session-a'))
     me.resolve(testSessionMe({ id: 'restore-user' }))
-    await expect(restore).resolves.toMatchObject({ authenticated: true, me: { id: 'user-a' } })
-    expect(service.getCachedUserId()).toBe('user-a')
+    await expect(restore).resolves.toMatchObject({
+      authenticated: true,
+      me: { id: sessionUuid('user-a') },
+    })
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
   })
 
   it('persists pending discovery only in failed password login cleanup', async () => {
     const { service, config, store, discovery, AuthClient, configPath, rpc } = await fixture()
-    await store.setSessionToken('synthetic-saved-session', config.getActiveEnvKey())
+    await store.setSessionToken(
+      testSessionToken('synthetic-saved-session'),
+      config.getActiveEnvKey()
+    )
     const me = pending<ReturnType<typeof testSessionMe>>()
     const started = pending<void>()
     vi.spyOn(AuthClient.prototype, 'getMe').mockImplementation(() => {
@@ -271,7 +281,7 @@ describe('RPC discovery lifecycle through native producers', () => {
     const oldKey = config.getActiveEnvKey()
     await service.getDependenciesHealth()
     vi.spyOn(AuthClient.prototype, 'switchTeam').mockResolvedValue({
-      token: 'synthetic-team-b',
+      token: testSessionToken('synthetic-team-b'),
       team: { id: 'team-b', name: 'B', role: 'member' },
     })
     vi.spyOn(AuthClient.prototype, 'getMe').mockRejectedValue(
@@ -303,8 +313,8 @@ describe('RPC discovery lifecycle through native producers', () => {
       expect(discovery).toHaveBeenCalledTimes(3)
       expect(config.getActiveEnvKey()).toBe(key)
       expect(service.getSessionGeneration()).toBe(activeGeneration)
-      expect(await store.getSessionToken(key)).toBe('synthetic-session-a')
-      expect(service.getCachedUserId()).toBe('user-a')
+      expect(await store.getSessionToken(key)).toBe(testSessionToken('synthetic-session-a'))
+      expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
       // The real transport provider must now supply the recovered endpoint.
       rpcHealth.mockRestore()
       const fetch = vi

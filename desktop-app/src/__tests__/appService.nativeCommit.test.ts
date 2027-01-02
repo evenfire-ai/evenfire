@@ -5,6 +5,7 @@ import {
   createNativeCommitTestHarness,
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(cleanupNativeCommitTestHarness)
 
@@ -12,7 +13,7 @@ describe('AppService native auth and environment commit ordering', () => {
   it('persists real version-2 GFS state as suspended_auth on logout', async () => {
     const { service } = await createNativeCommitTestHarness()
     const me = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'user-a@example.test',
       name: 'User A',
       picture: null,
@@ -21,7 +22,9 @@ describe('AppService native auth and environment commit ordering', () => {
       role: 'member',
     }
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-session-a'), me }),
     } as never
     await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const app = service as unknown as {
@@ -77,9 +80,11 @@ describe('AppService native auth and environment commit ordering', () => {
 
   it('rejects desktop setup while preserving the active authenticated environment', async () => {
     const { service, runtimeConfig, restA, restB } = await createNativeCommitTestHarness()
-    const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
+    const me = { id: sessionUuid('user-a'), email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-session-a'), me }),
     } as never
     const setupRequest = vi.fn().mockResolvedValue({
       valid: true,
@@ -107,8 +112,8 @@ describe('AppService native auth and environment commit ordering', () => {
     expect(setupRequest).not.toHaveBeenCalled()
     expect(runtimeConfig.getDesktopRuntimeConfigState()).toEqual(runtimeBeforeSetup)
     expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(restA)
-    expect(service.sessionToken).toBe('synthetic-session-a')
-    expect(service.getCachedUserId()).toBe('user-a')
+    expect(service.sessionToken).toBe(testSessionToken('synthetic-session-a'))
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
     await expect(service.getSessionState()).resolves.toMatchObject({ authenticated: true, me })
     expect(serviceInternals.getSessionGeneration()).toBe(generationBeforeSetup)
     expect(service.gfsScopeIdentity).toEqual(gfsScopeBeforeSetup)
@@ -121,7 +126,7 @@ describe('AppService native auth and environment commit ordering', () => {
       token: string
       me: { id: string; email: string; teamId: string }
     }>()
-    const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
+    const me = { id: sessionUuid('user-a'), email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
       passwordLogin: vi.fn(() => {
         loginStarted.resolve()
@@ -145,7 +150,7 @@ describe('AppService native auth and environment commit ordering', () => {
         error => ({ error })
       )
     const generationAfterSetup = service.getSessionGeneration()
-    loginResponse.resolve({ token: 'synthetic-session-a', me })
+    loginResponse.resolve({ token: testSessionToken('synthetic-session-a'), me })
     const loginOutcome = await login.then(
       result => ({ result, error: null as unknown }),
       error => ({ result: null, error })
@@ -162,9 +167,11 @@ describe('AppService native auth and environment commit ordering', () => {
 
   it('uses the captured generation when login wins before setup dispatch', async () => {
     const { service } = await createNativeCommitTestHarness()
-    const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
+    const me = { id: sessionUuid('user-a'), email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-session-a'), me }),
     } as never
     const setupRequest = vi.fn().mockResolvedValue({
       valid: true,
@@ -195,8 +202,8 @@ describe('AppService native auth and environment commit ordering', () => {
     ).rejects.toThrow('stale_session_generation')
 
     expect(setupRequest).not.toHaveBeenCalled()
-    expect(service.sessionToken).toBe('synthetic-session-a')
-    expect(service.getCachedUserId()).toBe('user-a')
+    expect(service.sessionToken).toBe(testSessionToken('synthetic-session-a'))
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
   })
 
   it('rejects handoff environment saves after auth changes or while auth is active', async () => {
@@ -206,7 +213,7 @@ describe('AppService native auth and environment commit ordering', () => {
       token: string
       me: { id: string; email: string; teamId: string }
     }>()
-    const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
+    const me = { id: sessionUuid('user-a'), email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
       passwordLogin: vi.fn(() => {
         loginStarted.resolve()
@@ -242,7 +249,7 @@ describe('AppService native auth and environment commit ordering', () => {
     )
     expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(restA)
 
-    loginResponse.resolve({ token: 'synthetic-session-a', me })
+    loginResponse.resolve({ token: testSessionToken('synthetic-session-a'), me })
     await expect(login).resolves.toMatchObject({ authenticated: true, me })
     const authenticatedGeneration = service.getSessionGeneration()
     await expect(
@@ -271,10 +278,19 @@ describe('AppService native auth and environment commit ordering', () => {
           loginStarted.resolve()
           await releaseLogin.promise
           return requestRest === restA
-            ? { token: 'synthetic-session-a-next', me: { id: 'user-a' } }
-            : { token: 'synthetic-session-b', me: { id: 'user-b' } }
+            ? {
+                token: testSessionToken('synthetic-session-a-next'),
+                me: { id: sessionUuid('user-a'), email: 'user-a@example.test' },
+              }
+            : {
+                token: testSessionToken('synthetic-session-b', { userId: 'user-b' }),
+                me: { id: sessionUuid('user-b'), email: 'user-b@example.test' },
+              }
         }
-        return { token: 'synthetic-session-a', me: { id: 'user-a' } }
+        return {
+          token: testSessionToken('synthetic-session-a'),
+          me: { id: sessionUuid('user-a'), email: 'user-a@example.test' },
+        }
       }),
     } as never
     await service.passwordLogin('user-a@example.test', 'initial-login')
@@ -298,15 +314,18 @@ describe('AppService native auth and environment commit ordering', () => {
 
     expect(selectionOutcome.status).toBe('fulfilled')
     expect(handoffRequestRest).toBe(restB)
-    expect(loginOutcome).toMatchObject({ authenticated: true, me: { id: 'user-b' } })
+    expect(loginOutcome).toMatchObject({
+      authenticated: true,
+      me: { id: sessionUuid('user-b'), email: 'user-b@example.test' },
+    })
     expect(runtimeConfig.getDesktopRuntimeConfigState().activeOptionId).toBe(optionB.id)
     await expect(service.getSessionState()).resolves.toMatchObject({
       authenticated: true,
-      me: { id: 'user-b' },
+      me: { id: sessionUuid('user-b') },
     })
     await expect(service.listGfsUploadSessions()).resolves.toEqual([])
     expect(service.gfsScopeIdentity).toMatchObject({
-      ownerId: 'user-b',
+      ownerId: sessionUuid('user-b'),
       environmentKey: runtimeConfig.getDesktopRuntimeConfigState().envKey,
       baseUrl: restB,
     })

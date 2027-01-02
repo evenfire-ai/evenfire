@@ -28,6 +28,8 @@ type EvenfireDeepLinkRouterOptions<TWindow extends RendererTarget> = {
   isRendererReady: () => boolean
   logout: () => Promise<unknown>
   maxPendingUrls?: number
+  /** A desktop-setup link was received, with its token. Again when it leaves the queue of pending links. */
+  onDesktopSetupLink?: (authorizationToken: string) => void
   /** Receives only the lowercased host of the evicted link, never the link itself. */
   onPendingUrlDropped?: (host: string) => void
   requestMainWindow: () => void
@@ -126,6 +128,7 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
     const target = parseDesktopSetupDeepLink(rawUrl)
     if (!target) return
     const { email, authorizationToken } = target
+    options.onDesktopSetupLink?.(authorizationToken)
 
     const window = getReadyWindow()
     if (window) {
@@ -141,9 +144,7 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
   const logout = (): void => {
     void options.logout().finally(() => {
       const window = options.getWindow()
-      if (!window || window.isDestroyed()) return
-      options.focusMainWindow()
-      window.webContents.send('auth:externalLogout')
+      if (window && !window.isDestroyed()) options.focusMainWindow()
     })
   }
 

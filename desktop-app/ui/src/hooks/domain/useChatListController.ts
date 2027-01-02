@@ -7,6 +7,7 @@ import { byUpdatedDesc } from '@lib/catalogMerge'
 import { agentChatPlaceholder } from '@lib/chatTitle'
 import { type HostWakeStore, PROBE_TIMEOUT_MS } from '@lib/hostWakeStore'
 import { sessionUnion } from '@lib/sessionUnion'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   ChatAuthorityScope,
   ChatDeleteFence,
@@ -858,7 +859,7 @@ export function useChatListController({
         .switchToChat(agentRef, latestServerSession.chatId, {
           onCurrentError: error => {
             currentHost.pushToast(
-              `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
+              `Could not open conversation: ${userErrorMessage(error)}`,
               'error'
             )
           },
@@ -1003,7 +1004,7 @@ export function useChatListController({
       // and selection revision; a newer navigation must remain authoritative.
       if (isCurrentCreate()) {
         host.current?.pushToast(
-          `Could not create conversation: ${error instanceof Error ? error.message : String(error)}`,
+          `Could not create conversation: ${userErrorMessage(error)}`,
           'error'
         )
         const restoreChatId =
@@ -1017,7 +1018,7 @@ export function useChatListController({
             ?.switchToChat(agentRef, restoreChatId, {
               onCurrentError: error => {
                 host.current?.pushToast(
-                  `Could not restore conversation: ${error instanceof Error ? error.message : String(error)}`,
+                  `Could not restore conversation: ${userErrorMessage(error)}`,
                   'error'
                 )
               },
@@ -1038,10 +1039,7 @@ export function useChatListController({
     host.current?.markAutoSelectedChat(null)
     await host.current?.switchToChat(agentRef, chatId, {
       onCurrentError: error => {
-        host.current?.pushToast(
-          `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
+        host.current?.pushToast(`Could not open conversation: ${userErrorMessage(error)}`, 'error')
       },
     })
     host.current?.scrollChatToBottom()
@@ -1557,7 +1555,7 @@ export function useChatListController({
           await host.current?.switchToChat(agentRef, sorted[0]!.id, {
             onCurrentError: error => {
               host.current?.pushToast(
-                `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
+                `Could not open conversation: ${userErrorMessage(error)}`,
                 'error'
               )
             },

@@ -176,6 +176,7 @@ describe('scope reset · logout and team change forget every wake', () => {
         handle.getSessionState.mockResolvedValue({ authenticated: false, me: null })
         handle.logout.mockResolvedValue({ ok: true, sessionGeneration: 2 })
         await act(async () => app.result.current.handleLogout())
+        await act(async () => app.result.current.loadSession())
         await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
       } else {
         await act(async () => {

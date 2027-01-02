@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   WorkflowInputContractSchema,
   WorkflowInputValues,
@@ -21,7 +22,7 @@ import {
 const EMPTY_WORKFLOW_RUNS: WorkflowRunsResult['items'] = []
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function isWorkflowApprovalRequestResult(
@@ -379,10 +380,7 @@ export function useWorkflowController(params: UseWorkflowControllerParams) {
           }
         }
       } catch (error) {
-        setStatus(
-          `Trigger failed: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
+        setStatus(`Trigger failed: ${userErrorMessage(error)}`, 'error')
       } finally {
         setWorkflowTriggerLoading(false)
       }

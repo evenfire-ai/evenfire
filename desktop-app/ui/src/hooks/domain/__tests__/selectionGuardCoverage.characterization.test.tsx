@@ -340,24 +340,6 @@ describe('selection intent and continuation guards', () => {
     controller.unmount()
   })
 
-  it('keeps resetChat blank when a prior specific index resolves', async () => {
-    await clerum.chat.create('agent-x', 'reset-chat')
-    const controller = renderController({ navItem: 'agents' })
-    await waitForListIdle(controller)
-    const { heldIndex, chatIndex } = await startSpecificIndexLoad(controller, 'reset-chat')
-
-    act(() => controller.result.current.resetChat())
-    await act(async () => {
-      heldIndex.resolve(chatIndex)
-    })
-    await waitForLocalIndexRead()
-
-    expect(controller.result.current.activeChatId).toBeNull()
-    expect(controller.result.current.chatMessages).toEqual([])
-    expect(controller.result.current.chatMessagesLoading).toBe(false)
-    controller.unmount()
-  })
-
   it('does not let an older session reconciliation clear a newer selection spinner', async () => {
     await clerum.chat.create('agent-x', 'newer-chat')
     await clerum.chat.upsertMessages('agent-x', 'newer-chat', [

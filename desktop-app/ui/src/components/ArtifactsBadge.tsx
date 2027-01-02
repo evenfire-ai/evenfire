@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Button } from '@components/Common'
+import { userErrorMessage } from '@lib/userErrorMessage'
 
 interface ArtifactInfo {
   name: string
@@ -68,7 +69,7 @@ export function ArtifactsBadge({ hostRef, artifactNames }: ArtifactsBadgeProps) 
             createdAt: '',
           }))
           setArtifacts(fallbackArtifacts)
-          setLoadError(error instanceof Error ? error.message : String(error))
+          setLoadError(userErrorMessage(error))
         }
       } finally {
         if (!cancelled) setLoading(false)

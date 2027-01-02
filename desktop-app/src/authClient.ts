@@ -1,6 +1,8 @@
 import type { LoginMethodsHttpAnswer, RedeemHttpAnswer } from './browserSignInModel.js'
 import { config } from './config.js'
+import { parseRetryAfterMs } from './gfs/watchProtocol.js'
 import { ApiError, requestJson } from './httpClient.js'
+import type { RenewalReply } from './session/sessionRenewal.js'
 import {
   CatalogHideItem,
   CatalogSessionsQuery,
@@ -16,7 +18,6 @@ import {
   TeamAgents,
   TeamContexts,
   TeamDirectoryResult,
-  TeamMember,
   TeamSummary,
   UpdateNotificationPreferencesInput,
   UserAgents,
@@ -67,6 +68,25 @@ async function readTextWithinLimit(response: Response, maxBytes: number): Promis
 /** `path` on an explicit REST URL, the one a read or an attempt was bound to. */
 function urlAt(restBaseUrl: string, path: string): string {
   return `${restBaseUrl.replace(/\/+$/, '')}${path}`
+}
+
+/**
+ * Asks a sign-in for a session that can be renewed. A server that cannot give one answers 426, and
+ * the app does not fall back to the old kind.
+ */
+const SESSION_CONTRACT_HEADER = { 'x-evenfire-session-contract': 'v2' } as const
+
+/** Ceiling for the body of a session renewal: a token takes about 1 KB. */
+const SESSION_RENEWAL_MAX_BODY_BYTES = 64 * 1024
+
+function tokenIn(body: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    return isRecord(parsed) && typeof parsed.token === 'string' ? parsed.token : undefined
+  } catch {
+    // The caller takes a 200 without a token for a failed renewal.
+    return undefined
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -311,7 +331,8 @@ async function readErrorBody(response: Response): Promise<string> {
 }
 
 /** The sign-in markers, wherever a response body printed them. */
-const UNVETTED_SIGN_IN_MARKERS = /(?:^|\s)(?:httpStatus|retryAfterSeconds|signInTransport)=\S*/g
+const UNVETTED_SIGN_IN_MARKERS =
+  /(?:^|\s)(?:httpStatus|retryAfterSeconds|signInTransport|signInSession)=\S*/g
 
 function vettedRetryAfterSeconds(value: string | undefined): number | null {
   if (!value || !/^[1-9]\d*$/.test(value)) return null
@@ -429,6 +450,7 @@ export class AuthClient {
     try {
       return await requestJson<LoginResult>('POST', url('/api/v1/auth/password-login'), {
         body: { email, password },
+        headers: SESSION_CONTRACT_HEADER,
       })
     } catch (error) {
       throw markedPasswordLoginFailure(error)
@@ -466,7 +488,7 @@ export class AuthClient {
 
   /**
    * `POST /api/v1/oidc/desktop-sign-in/redeem` at `restBaseUrl`, the attempt's bound REST URL,
-   * never the live `url()`. It is sent once, never with `retryTransientOnce`: the code is single
+   * never the live `url()`. It is sent once and never repeated: the code is single
    * use. The answer is a plain `RedeemHttpAnswer`, never an `ApiError`:
    * - a success is `{ status: 200, body }`, the parsed body, which the caller checks;
    * - an HTTP error is `{ status, bodyText }`, which `mapRedeemAnswer` reads;
@@ -481,7 +503,10 @@ export class AuthClient {
       const answer = await requestJson<unknown>(
         'POST',
         urlAt(restBaseUrl, '/api/v1/oidc/desktop-sign-in/redeem'),
-        { body: { code: body.code, codeVerifier: body.codeVerifier } }
+        {
+          body: { code: body.code, codeVerifier: body.codeVerifier },
+          headers: SESSION_CONTRACT_HEADER,
+        }
       )
       return { status: 200, body: answer }
     } catch (error) {
@@ -493,10 +518,55 @@ export class AuthClient {
     }
   }
 
-  async getMe(sessionToken: string): Promise<SessionMe> {
-    return requestJson<SessionMe>('GET', url('/api/v1/me'), {
+  async getMe(
+    sessionToken: string,
+    restBaseUrl: string = config.externalRestApiBaseUrl,
+    signal?: AbortSignal
+  ): Promise<SessionMe> {
+    return requestJson<SessionMe>('GET', urlAt(restBaseUrl, '/api/v1/me'), {
       token: sessionToken,
+      signal,
     })
+  }
+
+  /**
+   * Asks for the token that replaces `sessionToken`. Answers with any HTTP status, and rejects when
+   * there was no whole answer: the server may have replaced the token then.
+   */
+  async renewSession(
+    sessionToken: string,
+    restBaseUrl: string,
+    signal: AbortSignal
+  ): Promise<RenewalReply> {
+    const response = await fetch(urlAt(restBaseUrl, '/api/v1/auth/session/renew'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${sessionToken}` },
+      // A followed redirect would carry the session token to another place.
+      redirect: 'error',
+      signal,
+    })
+    const text = await readTextWithinLimit(response, SESSION_RENEWAL_MAX_BODY_BYTES)
+    return {
+      status: response.status,
+      token: response.status === 200 ? tokenIn(text) : undefined,
+      retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after'), Date.now()),
+    }
+  }
+
+  /**
+   * Asks the server to end the session of `sessionToken`, which may have expired. Answers with any
+   * HTTP status, and a 200 does not mean that there was a session to end.
+   */
+  async logoutAt(sessionToken: string, restBaseUrl: string, signal: AbortSignal): Promise<number> {
+    const response = await fetch(urlAt(restBaseUrl, '/api/v1/auth/logout'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${sessionToken}` },
+      // A followed redirect would carry the session token to another place.
+      redirect: 'error',
+      signal,
+    })
+    void response.body?.cancel().catch(() => undefined)
+    return response.status
   }
 
   async listTeams(sessionToken: string): Promise<{ currentTeamId: string; items: TeamSummary[] }> {
@@ -572,12 +642,6 @@ export class AuthClient {
 
   async getTeamAgents(sessionToken: string): Promise<TeamAgents> {
     return requestJson<TeamAgents>('GET', url('/api/v1/team/agents'), { token: sessionToken })
-  }
-
-  async getTeamMembers(sessionToken: string): Promise<{ items: TeamMember[] }> {
-    return requestJson<{ items: TeamMember[] }>('GET', url('/api/v1/team/members'), {
-      token: sessionToken,
-    })
   }
 
   async listPendingWorkflowApprovals(
@@ -721,7 +785,6 @@ export class AuthClient {
   async listWorkflows(sessionToken: string): Promise<WorkflowRecipeListResult> {
     return requestJson<WorkflowRecipeListResult>('GET', url('/api/v1/workflows'), {
       token: sessionToken,
-      retryTransientOnce: true,
     })
   }
 
@@ -729,7 +792,7 @@ export class AuthClient {
     return requestJson<unknown>(
       'GET',
       url(`/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}`),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 
@@ -737,7 +800,7 @@ export class AuthClient {
     return requestJson<unknown>(
       'GET',
       url(`/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/health`),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 
@@ -755,7 +818,6 @@ export class AuthClient {
         token: sessionToken,
         body,
         headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
-        retryTransientOnce: Boolean(idempotencyKey),
       }
     )
   }
@@ -774,7 +836,7 @@ export class AuthClient {
       url(
         `/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs${qs ? `?${qs}` : ''}`
       ),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 
@@ -789,7 +851,7 @@ export class AuthClient {
       url(
         `/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}/artifacts`
       ),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 

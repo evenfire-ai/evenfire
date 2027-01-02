@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService, WAKE_FRESH_MIN_INTERVAL_MS, WAKE_REQUEST_TIMEOUT_MS } from '../appService.js'
 import { ApiError } from '../httpClient.js'
 
@@ -9,6 +10,7 @@ vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => 'test-profile',
   getActiveEnvKey: () => 'test-env',
   getActiveLegacyEnvKeys: () => [],
+  describeDesktopEnvironment: () => 'test environment',
   getDesktopRuntimeConfigState: () => ({ activeOptionId: 'test-profile' }),
   config: {
     rpcProxyBaseUrl: 'http://proxy',
@@ -118,7 +120,10 @@ function deferred<T>() {
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'synthetic-session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken(
+    'synthetic-session-token',
+    { userId: '1' }
+  )
   ;(svc as unknown as { me: unknown }).me = { id: 1, teamId: 'team-1' }
   return svc
 }
@@ -156,7 +161,7 @@ describe('AppService.wakeHost', () => {
       },
     ])
     expect(mockGetOrIssue).toHaveBeenCalledWith(
-      'synthetic-session-token',
+      testSessionToken('synthetic-session-token', { userId: '1' }),
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['chatllm']
     )
@@ -594,7 +599,10 @@ describe('AppService.wakeHost', () => {
       const old = svc.wakeHost('chatllm')
       await vi.advanceTimersByTimeAsync(0)
       await svc.logout()
-      ;(svc as unknown as { sessionToken: string }).sessionToken = 'synthetic-next-session'
+      ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken(
+        'synthetic-next-session',
+        { userId: '2' }
+      )
       ;(svc as unknown as { me: unknown }).me = { id: 2, teamId: 'team-2' }
 
       await expect(svc.wakeHost('chatllm')).resolves.toMatchObject({ status: 'active' })

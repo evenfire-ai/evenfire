@@ -5,6 +5,7 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testLoginResult, testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { PresentationLifetime } from '../../ui/src/lib/presentationLifetime'
 
 afterEach(cleanupNativeCommitTestHarness)
@@ -23,7 +24,9 @@ it('fences a same-account replacement using the real Main epoch and invalidation
   probe.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => undefined)
   probe.activateGfsAuthScope = vi.fn()
   probe.authClient = {
-    passwordLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-session', testSessionMe())),
+    passwordLogin: vi
+      .fn()
+      .mockResolvedValue(testLoginResult(testSessionToken('fixture-session'), testSessionMe())),
   }
   const lifetime = new PresentationLifetime()
   const events: { generation: number; epoch: number }[] = []
@@ -84,16 +87,16 @@ it('reports the borrowed team during a real transient hop while the chat store s
     chatStoreTeamId(): string | null
     runWithTeamContext<T>(teamId: string, operation: (token: string) => Promise<T>): Promise<T>
   }
-  probe.sessionToken = 'team-a-fixture-token'
+  probe.sessionToken = testSessionToken('team-a-fixture-token')
   probe.me = testSessionMe({ teamId: 'team-a' })
   probe.authClient = {
     switchTeam: vi.fn(async (_token: string, teamId: string) => ({
-      token: `${teamId}-fixture-token`,
+      token: testSessionToken(`${teamId}-fixture-token`),
       team: { id: teamId, name: teamId, role: 'member' },
     })),
     getMe: vi.fn(async (token: string) =>
       testSessionMe({
-        teamId: token.startsWith('team-b') ? 'team-b' : 'team-a',
+        teamId: token === testSessionToken('team-b-fixture-token') ? 'team-b' : 'team-a',
       })
     ),
   }
