@@ -93,13 +93,6 @@ describe('InMemoryConversationStore', () => {
       expect(result[0].conversation).toBe(a)
     })
 
-    it('returns the same Conversation reference (not a copy)', () => {
-      const conv = makeConversation('u-1')
-      store.set('u-1:rpc:agent-x:chat-1', conv)
-      const result = store.listByPrefix('u-1:rpc:')
-      expect(result[0].conversation).toBe(conv)
-    })
-
     it('respects prefix boundaries (trailing colon matters)', () => {
       // Key "alice-extra:..." must NOT be returned for prefix "alice:".
       // This is the defense against userIds that share a prefix with another

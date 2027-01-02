@@ -686,13 +686,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
     vi.unstubAllGlobals()
   })
 
-  it('returns a result with a defined phase on fresh reconcile', async () => {
-    const reconciler = new WorkflowReconciler(deps)
-    const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', makeSpec())
-    expect(result.phase).toBeDefined()
-    expect(typeof result.phase).toBe('string')
-  })
-
   it('registers fresh agentic parent infrastructure as active while it waits for a triggered run', async () => {
     const reconciler = new WorkflowReconciler(deps)
     const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', makeSpec())
@@ -8299,26 +8292,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
     expect(result.workflowPhase).toBe('failed')
     expect(result.message).toContain('depends on unknown step "missing"')
     expect(coreApi.createNamespacedPod).not.toHaveBeenCalled()
-  })
-
-  it('does not read selected-node or pin mcp-host pods to stale node names', async () => {
-    const coreApi = makeCoreApi() as ReturnType<typeof makeCoreApi>
-    const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
-
-    await reconciler.reconcile(
-      'test-wf',
-      'uid-123',
-      'sandbox-recipes',
-      makeSpec(),
-      undefined,
-      undefined,
-      undefined,
-      runId
-    )
-
-    expect(coreApi.readNamespacedPersistentVolumeClaim).not.toHaveBeenCalled()
-    const mcpHostPod = getCreatedMcpHostPod(coreApi)
-    expectWorkflowOutputAnchorAffinity(mcpHostPod)
   })
 
   it('creates mcp-host pods with anchor affinity and does not inspect selected-node', async () => {

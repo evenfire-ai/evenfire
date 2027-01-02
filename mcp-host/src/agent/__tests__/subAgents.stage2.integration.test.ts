@@ -2288,8 +2288,13 @@ describe('helper sub-agents stage 2', () => {
       )
       expect(h.spawnOutputs).toEqual([])
       expect(h.capacity.running).toBe(8)
-      await until(() => progressText(h).includes('4 HK-ch4  running'), "C's helpers to run")
-      expect(progressText(h)).toContain('4 HK-br4  running')
+      // Each spawn reports on its own timer, so either chat's line can come first.
+      await until(
+        () =>
+          progressText(h).includes('4 HK-br4  running') &&
+          progressText(h).includes('4 HK-ch4  running'),
+        "B's and C's helpers to run"
+      )
 
       // A's card is decided; its helper needs a slot back and the Host is full.
       const alphaHelper = requests.mock.calls[0]![0].label

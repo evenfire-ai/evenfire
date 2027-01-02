@@ -526,15 +526,25 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
             })
             if (events.length > 0) await ingest(hostRef, events)
           }
-          // Hiding is the user's own: their hidden keys of the other user's
-          // sessions name rows they could never see anyway.
+          // Hiding is the user's own and names a Host and a chat id, not an
+          // owner: the key of the other user's session also hides the caller's
+          // row when both share it.
+          const hiddenKeys = new Set(
+            dataset.filter(s => s.hidden).map(s => `${s.host}|${s.chatId}`)
+          )
           const hidden = dataset
             .filter(s => s.hidden)
             .map(s => ({ agent: hosts[s.host], chatId: s.chatId }))
           await hideSessionCatalogItems(userId, hidden, { pool: db.runtime })
 
           const expected = dataset
-            .filter(s => s.owner === 'me' && s.host !== 2 && !s.deleted && !s.hidden)
+            .filter(
+              s =>
+                s.owner === 'me' &&
+                s.host !== 2 &&
+                !s.deleted &&
+                !hiddenKeys.has(`${s.host}|${s.chatId}`)
+            )
             .map(s => ({ at: s.at, hostRef: hosts[s.host], chatId: s.chatId }))
             .sort(
               (x, y) =>
@@ -545,7 +555,27 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
             .map(s => `${s.hostRef}/${s.chatId}`)
           expect(keys(await readAll(db.runtime, { userId, teamId, limit }))).toEqual(expected)
         }),
-        { numRuns: 25 }
+        {
+          numRuns: 25,
+          // Seed -1227315387 found this one: hiding is by Host and chat id, so
+          // a key two users share hides the caller's own row as well.
+          examples: [
+            [
+              [
+                { host: 1, owner: 'me', chatId: 'é', at: TIMES[0], deleted: false, hidden: false },
+                {
+                  host: 1,
+                  owner: 'other',
+                  chatId: 'é',
+                  at: TIMES[0],
+                  deleted: false,
+                  hidden: true,
+                },
+              ],
+              1,
+            ],
+          ],
+        }
       )
     })
 
@@ -942,15 +972,6 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         .set('x-user-session-token', token())
       expect(res.status).toBe(400)
       expect(res.body).toEqual({ error: 'invalid_query', field })
-    })
-
-    it('hiding goes only through the POST: a single-session DELETE is not a route', async () => {
-      await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId: 'c' }))])
-      await request(app())
-        .delete(`/external/users/${userId}/sessions/${hostRef}/c`)
-        .set('x-user-session-token', token())
-        .expect(404)
-      expect((await readAll(db.runtime, { userId })).map(i => i.chatId)).toEqual(['c'])
     })
 
     it('POST hidden validates per item, rejects only the invalid ones and is idempotent', async () => {

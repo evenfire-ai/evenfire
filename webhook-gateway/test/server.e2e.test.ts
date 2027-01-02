@@ -339,13 +339,4 @@ describe('webhook-gateway dormant (Phase 2)', () => {
     expect(body.integration).toBe('fireflies')
     expect(body.hint).toMatch(/fireflies-creds/)
   })
-
-  it('short-circuits dormant even when the verifier secret file is missing', async () => {
-    // Implicit in the test above: secretPath points at /nonexistent. If
-    // the dormant short-circuit fires after the verifier, this fails with
-    // 500 verifier_misconfigured. Asserting 410 alone is the contract;
-    // re-running explicitly here documents the invariant.
-    const result = await postDormant('POST')
-    expect(result.status).toBe(410)
-  })
 })

@@ -8,8 +8,6 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
-import { runMigrations } from '../../../db/migrate'
-import { applyPragmas } from '../../../db/pragmas'
 import type { IncomingMessage } from '../../../server'
 import { createInProcessWorker } from '../../conversation/persistence/__tests__/testHelpers'
 import { PersistQueue } from '../../conversation/persistence/persistQueue'
@@ -497,25 +495,5 @@ describe('SessionSearchService — retention sweep', () => {
       h.persistQueue.enqueueSync({ kind: 'sweep_closed_sessions', cutoffEpoch, limit: 1 })
     ).resolves.toEqual({ deleted_messages: 0, deleted_sessions: 1 })
     expect(count()).toBe(1)
-  })
-})
-
-describe('Schema invariants', () => {
-  it('FTS5 join uses sessions.id (P0-003 — no `s.session_id`)', () => {
-    // The prepared statement is built against the FTS5 schema; if a future
-    // refactor reintroduces `s.session_id`, SQLite will reject preparation.
-    const db = new Database(':memory:')
-    applyPragmas(db)
-    runMigrations(db)
-    expect(() =>
-      db.prepare(`
-        SELECT m.session_id
-        FROM messages_fts
-        JOIN messages m ON m.id = messages_fts.rowid
-        JOIN sessions s ON s.id = m.session_id
-        WHERE messages_fts MATCH 'foo'
-      `)
-    ).not.toThrow()
-    db.close()
   })
 })

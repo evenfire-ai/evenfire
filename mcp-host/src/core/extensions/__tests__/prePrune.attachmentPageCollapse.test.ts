@@ -90,13 +90,6 @@ function conversation(): ChatMessage[] {
   ]
 }
 
-describe('C17 collapseEarlierAttachmentPages — export', () => {
-  it('exports the frozen collapseEarlierAttachmentPages function', () => {
-    expect(typeof prePruneModule.collapseEarlierAttachmentPages).toBe('function')
-    expectCollapsedAt(prePruneModule.collapseEarlierAttachmentPages(conversation()), 2)
-  })
-})
-
 describe('C17 collapseEarlierAttachmentPages — direct pass', () => {
   it('collapses a genuine old-turn native page and preserves identity + paging + linkage', () => {
     const messages = conversation()

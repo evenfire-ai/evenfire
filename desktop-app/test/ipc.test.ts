@@ -490,19 +490,6 @@ describe('ipc host status stream handlers', () => {
     }
   )
 
-  it('sends a plain approve when no shellAction is given', async () => {
-    service.approveToolCall.mockResolvedValue({ success: true })
-    const { event } = makeTrustedEvent()
-    const handler = testState.handlers.get('rpc:approveToolCall')
-    await Promise.resolve(
-      handler?.(event, { hostRef: 'agent-x', taskId: 'task-1', toolCallId: 'req-1' })
-    )
-    expect(service.approveToolCall).toHaveBeenCalledWith('agent-x', 'task-1', 'req-1', undefined, {
-      teamId: undefined,
-      alwaysApprove: false,
-    })
-  })
-
   it('forwards sandbox UI visibility changes from the trusted renderer', async () => {
     const { event } = makeTrustedEvent()
     const handler = testState.handlers.get('sandboxUi:setVisible')

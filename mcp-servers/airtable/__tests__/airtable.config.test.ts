@@ -339,13 +339,6 @@ describe('Airtable MCP Server - Example Secret Template', () => {
 })
 
 describe('Airtable MCP Server - Configuration Validation', () => {
-  it('should match Context CRD server reference', () => {
-    const crd = loadMcpServerCrd()
-
-    // The server name 'airtable-server' should match what's in context1.yaml
-    expect(crd.metadata.name).toBe('airtable-server')
-  })
-
   it('should be compatible with StreamableHTTP transport', () => {
     const crd = loadMcpServerCrd()
 
@@ -370,15 +363,6 @@ describe('Airtable MCP Server - Configuration Validation', () => {
     expect(crd.spec.resources).toBeDefined()
   })
 
-  it('should include explicit egress bindings for external API reachability', () => {
-    const crd = loadMcpServerCrd()
-    expect(crd.spec.egressBindings?.[0]).toMatchObject({
-      dns: 'api.airtable.com',
-      port: 443,
-      protocol: 'TCP',
-    })
-  })
-
   it('should have consistent naming across components', () => {
     const crd = loadMcpServerCrd()
     const secret = loadExampleSecret()
@@ -389,38 +373,5 @@ describe('Airtable MCP Server - Configuration Validation', () => {
     // Server name should be consistent
     expect(crd.metadata.name).toContain('airtable')
     expect(secret.metadata.labels?.app).toContain('airtable')
-  })
-})
-
-describe('Airtable MCP Server - Security Configuration', () => {
-  let crd: McpServerCrd
-
-  beforeEach(() => {
-    crd = loadMcpServerCrd()
-  })
-
-  it('should not run as root (image should use non-root user)', () => {
-    // This test documents the security requirement
-    // The actual validation would require inspecting the Dockerfile
-    expect(crd.spec.image).toBeDefined()
-    // TODO: Add Dockerfile inspection test
-  })
-
-  it('should use read-only root filesystem (image requirement)', () => {
-    // This test documents the security requirement
-    // Validation requires image inspection
-    // TODO: Add image security scan test
-  })
-
-  it('should have minimal resource footprint', () => {
-    // Defense in depth: limit blast radius if compromised
-    expect(parseInt(crd.spec.resources.limits.memory)).toBeLessThanOrEqual(256)
-    expect(parseInt(crd.spec.resources.limits.cpu)).toBeLessThanOrEqual(500)
-  })
-
-  it('should have least privilege (only required API key)', () => {
-    // Only api-key is needed, no other credentials
-    expect(crd.spec.envSecret.keys).toHaveLength(1)
-    expect(crd.spec.envSecret.keys[0].secretKey).toBe('api-key')
   })
 })

@@ -83,18 +83,6 @@ describe('REG-02: Hyphenated step IDs in template vars', () => {
     expect(content).toMatch(/trimmed\.indexOf\(['"]:['"]\)/)
     expect(content).toContain('trimmed.substring(0, colonIdx)')
   })
-
-  it('substituteInputs regex matches hyphenated input keys', () => {
-    const text = 'Focus on {{inputs.focus-areas}} in {{inputs.target-market}}'
-    const inputs: Record<string, unknown> = {
-      'focus-areas': 'pricing',
-      'target-market': 'enterprise',
-    }
-    const result = text.replace(/\{\{inputs\.([\w-]+)\}\}/g, (_m, key: string) => {
-      return inputs[key] !== undefined ? String(inputs[key]) : `{{inputs.${key}}}`
-    })
-    expect(result).toBe('Focus on pricing in enterprise')
-  })
 })
 
 // ─── Bug: Phase Transition (workflow-fixes.md line 31-33) ─────────────────────
@@ -117,12 +105,6 @@ describe('REG-03: Workflow phase transitions', () => {
 // ─── Bug: DNS ENOTFOUND / Pod Ordering (competitive-intel-bug.md) ────────────
 // mcp-host pod must be created BEFORE coordinator pod
 describe('REG-04: Pod creation ordering', () => {
-  it('buildMcpHostPod and buildCoordinatorPod are separate functions', async () => {
-    const podFactory = await import('../../../src/workflow/podFactory')
-    expect(typeof podFactory.buildMcpHostPod).toBe('function')
-    expect(typeof podFactory.buildCoordinatorPod).toBe('function')
-  })
-
   it('workflowReconciler creates mcp-host BEFORE coordinator', () => {
     const content = readSource('workflow/workflowReconciler.ts')
     // Skip the import line — find in the reconcile body
@@ -260,44 +242,6 @@ describe('REG-08: NetworkPolicy completeness', () => {
     expect(content).not.toMatch(
       /name:\s*allow-dns-egress-sandbox-recipes[\s\S]*operator:\s*NotIn[\s\S]*workflow-coordinator/
     )
-  })
-})
-
-// ─── Bug: Input Contract Resolution (workflow-fixes.md) ──────────────────────
-describe('REG-09: Input contract substitution', () => {
-  it('substitutes inputs with defaults', () => {
-    const instruction = 'Research {{inputs.topic}} focusing on {{inputs.focus_areas}}.'
-    const inputs: Record<string, unknown> = { topic: 'AI platforms', focus_areas: 'pricing' }
-    const result = instruction.replace(/\{\{inputs\.([\w-]+)\}\}/g, (_m, key: string) =>
-      inputs[key] !== undefined ? String(inputs[key]) : `{{inputs.${key}}}`
-    )
-    expect(result).toBe('Research AI platforms focusing on pricing.')
-  })
-
-  it('preserves unresolvable placeholders', () => {
-    const result = '{{inputs.unknown}}'.replace(/\{\{inputs\.([\w-]+)\}\}/g, (_m, key: string) => {
-      const inputs: Record<string, unknown> = {}
-      return inputs[key] !== undefined ? String(inputs[key]) : `{{inputs.${key}}}`
-    })
-    expect(result).toBe('{{inputs.unknown}}')
-  })
-})
-
-// ─── Bug: mcpServer step refs must match workload IDs (2026-03-25) ───────────
-describe('REG-10: mcpServer step references match workload IDs', () => {
-  it('valid refs: step mcpServers are subset of workload IDs', () => {
-    const workloadIds = new Set(['web-search', 'doc-generator'])
-    const stepRefs = ['web-search', 'doc-generator']
-    for (const ref of stepRefs) {
-      expect(workloadIds.has(ref)).toBe(true)
-    }
-  })
-
-  it('invalid refs: detects prefixed names that dont match workloads', () => {
-    const workloadIds = new Set(['web-search', 'doc-generator'])
-    const badRefs = ['cir-web-search', 'cir-doc-generator']
-    const invalid = badRefs.filter(ref => !workloadIds.has(ref))
-    expect(invalid).toEqual(['cir-web-search', 'cir-doc-generator'])
   })
 })
 
@@ -546,72 +490,6 @@ describe('REG-21: allowedTools flows through pipeline', () => {
   })
 })
 
-// ─── Feature: allowedTools tool name format validation ──────────────────────
-describe('REG-22: allowedTools validation rules', () => {
-  it('valid: tool names with serverName__toolName format', () => {
-    const tools = ['web-search__search', 'web-search__fetch_page', 'doc-generator__generate_pdf']
-    const stepServers = new Set(['web-search', 'doc-generator'])
-    const errors: string[] = []
-    for (const tool of tools) {
-      if (!tool.includes('__')) errors.push(`${tool}: missing __ separator`)
-      else {
-        const prefix = tool.split('__')[0]
-        if (!stepServers.has(prefix)) errors.push(`${tool}: server ${prefix} not in step`)
-      }
-    }
-    expect(errors).toEqual([])
-  })
-
-  it('invalid: tool without __ separator', () => {
-    const tools = ['search', 'fetch_page']
-    const errors = tools.filter(t => !t.includes('__'))
-    expect(errors.length).toBe(2)
-  })
-
-  it('invalid: tool referencing server not in step mcpServers', () => {
-    const tools = ['unknown-server__search']
-    const stepServers = new Set(['web-search'])
-    const mismatched = tools.filter(t => {
-      const prefix = t.split('__')[0]
-      return !stepServers.has(prefix)
-    })
-    expect(mismatched).toEqual(['unknown-server__search'])
-  })
-})
-
-// ─── Feature: endpoint auto-compute (validator allows empty endpoint) ───────
-describe('REG-23: Validator allows empty endpoint for transport workloads', () => {
-  it('mcpServer with matching transport workload does not require endpoint', () => {
-    const spec = {
-      mcpServers: [{ id: 'web-search' }], // no endpoint
-      workloads: [{ id: 'web-search', transport: { type: 'streamableHttp' }, port: 3000 }],
-    }
-    const transportIds = new Set(spec.workloads.filter(w => w.transport).map(w => w.id))
-    const errors: string[] = []
-    for (const m of spec.mcpServers) {
-      if (!(m as any).endpoint && !transportIds.has(m.id)) {
-        errors.push(`${m.id}: endpoint required`)
-      }
-    }
-    expect(errors).toEqual([])
-  })
-
-  it('mcpServer without matching workload requires endpoint', () => {
-    const spec = {
-      mcpServers: [{ id: 'external-api' }], // no endpoint, no workload
-      workloads: [{ id: 'web-search', transport: { type: 'streamableHttp' }, port: 3000 }],
-    }
-    const transportIds = new Set(spec.workloads.filter(w => w.transport).map(w => w.id))
-    const errors: string[] = []
-    for (const m of spec.mcpServers) {
-      if (!(m as any).endpoint && !transportIds.has(m.id)) {
-        errors.push(`${m.id}: endpoint required`)
-      }
-    }
-    expect(errors).toEqual(['external-api: endpoint required'])
-  })
-})
-
 // ─── Feature: Templates have consistent allowedTools ────────────────────────
 describe('REG-24: All workflow templates have allowedTools', () => {
   it('all templates with mcpServers in steps also declare allowedTools', () => {
@@ -699,13 +577,6 @@ describe('REG-25: maxIterations config and graceful degradation', () => {
     expect(content).toContain('requesting proper summary')
   })
 
-  it('workflowService detects suspicious LLM outputs', () => {
-    const content = readMcpHostSource('workflow/workflowService.ts')
-    expect(content).toContain('isSuspiciousOutput')
-    expect(content).toContain('arg_key')
-    expect(content).toContain('requesting proper summary')
-  })
-
   it('validator enforces maxIterations between 1 and 100', () => {
     const content = fs.readFileSync(
       path.resolve(__dirname, '../../../../control-ui/lib/recipeValidator.ts'),
@@ -721,11 +592,6 @@ describe('REG-25: maxIterations config and graceful degradation', () => {
 // at an operator-owned external claim. Triggered child runs reuse the parent
 // claim and isolate bytes under workflow-output/<parent>/<runId>.
 describe('REG-26: Parent PVC + subPath output storage', () => {
-  it('podFactory does NOT export buildOutputPvc (removed by refactor)', async () => {
-    const pf = await import('../../../src/workflow/podFactory')
-    expect((pf as Record<string, unknown>).buildOutputPvc).toBeUndefined()
-  })
-
   it('mcp-host pod mounts the parent output PVC with workflow-output subPath', async () => {
     const { buildMcpHostPod } = await import('../../../src/workflow/podFactory')
     const pod = buildMcpHostPod(
@@ -768,12 +634,6 @@ describe('REG-26: Parent PVC + subPath output storage', () => {
       },
       { key: 'clerum.io/component', operator: 'In', values: ['workflow-output-anchor'] },
     ])
-  })
-
-  it('workflowReconciler does not use the removed buildOutputPvc helper', () => {
-    const content = readSource('workflow/workflowReconciler.ts')
-    expect(content).not.toContain('buildOutputPvc')
-    expect(content).toContain('ensureWorkflowOutputPvc')
   })
 
   it('workflowReconciler cleans recipe artifacts on delete via HTTP DELETE', () => {

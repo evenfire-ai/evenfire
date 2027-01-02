@@ -74,7 +74,7 @@ describe('GFS download metrics', () => {
     expect(scraped).toContain('clerum_gfs_download_expiry_total{outcome="remove_failed"}')
   })
 
-  it('U10: counts every expiry outcome and no longer registers the ledger-era instruments', async () => {
+  it('U10: counts every expiry outcome and exposes both instruments in the scrape', async () => {
     const outcomes = [
       'expired_removed',
       'incomplete_removed',
@@ -89,16 +89,7 @@ describe('GFS download metrics', () => {
       expect(await expiryValue(outcome)).toBe(before.get(outcome)! + 1)
 
     const scraped = await register.metrics()
-    // Witness: the scrape carries the instruments this module still registers.
     expect(scraped).toContain('# TYPE clerum_gfs_download_expiry_total counter')
     expect(scraped).toContain('# TYPE clerum_gfs_download_quota_total counter')
-    expect(scraped).not.toContain('clerum_gfs_legacy_processing_leases_discarded_total')
-    expect(scraped).not.toContain('clerum_gfs_download_store_quarantined_records')
-    expect(register.getSingleMetric('clerum_gfs_legacy_processing_leases_discarded_total')).toBe(
-      undefined
-    )
-    expect(register.getSingleMetric('clerum_gfs_download_store_quarantined_records')).toBe(
-      undefined
-    )
   })
 })

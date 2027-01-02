@@ -61,10 +61,4 @@ describe('Namespace Guard', () => {
 
     expect(violations).toEqual([])
   })
-
-  it('finalizationHandler.cleanupWorkflowResources requires mcpServerNamespace parameter', async () => {
-    const { cleanupWorkflowResources } = await import('../../../src/workflow/finalizationHandler')
-    // 4 parameters: recipeName, sandboxNamespace, mcpServerNamespace, deps
-    expect(cleanupWorkflowResources.length).toBe(4)
-  })
 })

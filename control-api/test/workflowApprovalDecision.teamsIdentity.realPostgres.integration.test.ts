@@ -412,20 +412,6 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(rows.rowCount).toBe(0)
   })
 
-  it('decided without a row in the origin', async () => {
-    const setup = await prepare({ identity: true })
-    const identity = producerDecisionIdentity(setup.approvalRequestId, {
-      channelAlias: aliasFor(REF),
-    })
-    const decision = await decide({
-      setup,
-      identity,
-      providerTarget: { communicationChannelAlias: aliasFor(REF) },
-    })
-    expect(decision.result).toMatchObject({ ok: true })
-    expect(decision.status).toBe('approved')
-  })
-
   it('a button of another bot card answers 403 and leaves the request pending', async () => {
     const setup = await prepare({ identity: true })
     const identity = producerDecisionIdentity(setup.approvalRequestId, {

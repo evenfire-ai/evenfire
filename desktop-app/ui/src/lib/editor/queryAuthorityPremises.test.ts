@@ -21,19 +21,6 @@ describe('scoped affordance-query authority premises', () => {
     expect((query.state.data as typeof fixture).held).toEqual(['read'])
   })
 
-  it('creates a different real query owner when the exact scoped key is removed and recreated', () => {
-    const client = new QueryClient()
-    const key = desktopQueryKeys.gfsAffordances('scope', 'resource', 'main', 1)
-    client.setQueryData(key, { held: ['read'] })
-    const first = client.getQueryCache().find({ queryKey: key, exact: true })!
-    client.removeQueries({ queryKey: key, exact: true })
-    expect(client.getQueryCache().find({ queryKey: key, exact: true })).toBeUndefined()
-    client.setQueryData(key, { held: ['read'] })
-    const replacement = client.getQueryCache().find({ queryKey: key, exact: true })!
-    expect(replacement).not.toBe(first)
-    expect(replacement.state).not.toBe(first.state)
-  })
-
   it('keeps other scope, generation, drive and resource updates on distinct query owners', () => {
     const client = new QueryClient()
     const key = desktopQueryKeys.gfsAffordances('scope', 'resource', 'main', 1)

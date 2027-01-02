@@ -53,14 +53,6 @@ describe('inline markdown handles nested emphasis', () => {
     expect(result.success).toBe(true)
     expect(fs.existsSync(path.join(testOutputDir, 'nested-emphasis.docx'))).toBe(true)
   })
-
-  it('inline regex matches **bold** with embedded asterisk content', () => {
-    // Direct regex check — must accept asterisks inside the bold span.
-    const re = /(\*\*[\s\S]+?\*\*|(?<!\*)\*(?!\*)[^*]+\*(?!\*)|`[^`]+`)/
-    const m = '**bold *italic***'.match(re)
-    expect(m).not.toBeNull()
-    expect(m![0]).toBe('**bold *italic**')
-  })
 })
 
 // ─── Ragged row normalization ─────────────────────────────────────

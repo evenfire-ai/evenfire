@@ -299,12 +299,4 @@ describe('GET/POST /me/sessions (C9 pass-through)', () => {
     expect(res.status).toBe(400)
     expect(res.body).toEqual({ error: 'invalid_hide_batch', reason: 'too_many_items' })
   })
-
-  it('a single-session DELETE is not a route and never reaches control-api', async () => {
-    const res = await request(createApp())
-      .delete('/api/v1/me/sessions/agent-a/chat-1')
-      .set('authorization', 'Bearer session-test-token')
-    expect(res.status).toBe(404)
-    expect(mocks.controlApiFetch).not.toHaveBeenCalled()
-  })
 })

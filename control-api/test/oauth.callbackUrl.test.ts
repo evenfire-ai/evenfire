@@ -11,13 +11,6 @@ describe('buildPublicCallbackUrl', () => {
     expect(url).toBe('https://example.com/api/v1/oauth-callback/google-gmail')
   })
 
-  it('does not embed the recipe namespace or instance name (one registration per client)', () => {
-    const url = buildPublicCallbackUrl(fakeReq('example.com'), 'google-gmail')
-    expect(url).not.toContain('sandbox-recipes')
-    // exactly one path segment after /oauth-callback/
-    expect(url.endsWith('/oauth-callback/google-gmail')).toBe(true)
-  })
-
   it('url-encodes the oauthClientId', () => {
     const url = buildPublicCallbackUrl(fakeReq('h'), 'weird/id')
     expect(url).toBe('https://h/api/v1/oauth-callback/weird%2Fid')

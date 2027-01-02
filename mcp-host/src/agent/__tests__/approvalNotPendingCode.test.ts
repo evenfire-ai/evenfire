@@ -4,12 +4,11 @@
  * request) answers with `code: 'approval_not_pending'`, so channel-reader can
  * remove its stale entry. The error text stays the text it had before.
  */
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import { MessageQueue } from '../../queue/messageQueue'
 import type { Task } from '../../queue/types'
-import type { ApprovalHandler } from '../../server/types'
 import { AgentStateMachine } from '../stateMachine'
 
 vi.mock('../../config', () => ({
@@ -151,15 +150,5 @@ describe('S20: not-pending decisions carry approval_not_pending (X13)', () => {
       content: 'done',
     })
     expect(await agent.handleApproval('user-1', requestId, false)).toEqual({ success: true })
-  })
-
-  it('the declared result types carry the code', () => {
-    type ApprovalResult = Awaited<ReturnType<AgentStateMachine['handleApproval']>>
-    type DenialResult = Awaited<ReturnType<AgentStateMachine['handleDenial']>>
-    type WireResult = Awaited<ReturnType<ApprovalHandler>>
-    expectTypeOf<'approval_not_pending'>().toMatchTypeOf<NonNullable<ApprovalResult['code']>>()
-    expectTypeOf<'approval_not_pending'>().toMatchTypeOf<NonNullable<DenialResult['code']>>()
-    expectTypeOf<'approval_not_pending'>().toMatchTypeOf<NonNullable<WireResult['code']>>()
-    expectTypeOf<'denial_not_saved'>().toMatchTypeOf<NonNullable<WireResult['code']>>()
   })
 })

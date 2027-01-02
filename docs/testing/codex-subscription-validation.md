@@ -103,14 +103,15 @@ does not certify GFS producers or retained image history.
 - **T0** — unit, schema, hash, contracts, typecheck, lint, build. The
   aggregator is `make test-codex-subscription-t0`. It fails when a required
   suite is missing, executes zero tests, reports skipped/todo cases, or
-  exits non-zero. Flag-off compatibility still uses `make test-unit-all`,
-  `make test-contracts`, and `make build-preflight`.
+  exits non-zero. Flag-off compatibility still uses `make test-unit-all`
+  and `make build-preflight`.
 - **T1** — real PostgreSQL. `CONTROL_API_REAL_PG_REQUIRED=1`. A missing DSN,
   skipped suite, or zero tests is FAIL.
 - **Manifest** — Kustomize, images, ServiceAccount/RBAC, secrets, gateways,
   NetworkPolicy. No cluster.
 - **T2** — exact-HEAD on a branch-owned Minikube profile. Full reconcile for
-  this change (CRDs, manifests, policies, image matrix).
+  this change (CRDs, manifests, policies, image matrix). `make test-contracts`
+  runs here: it fails when a service it checks does not answer.
 - **Browser/Electron** — visible login and journeys. Node 24 and
   `npm run verify:electron` first.
 - **Upstream real** — opt-in only with `CODEX_REAL_UPSTREAM_CONFIRM=1` and an

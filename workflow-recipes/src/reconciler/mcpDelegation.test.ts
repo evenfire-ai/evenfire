@@ -477,21 +477,6 @@ describe('buildMcpServerManifest', () => {
     ])
   })
 
-  it('HTTP workload — manifest still has managed: false', () => {
-    const recipe = makeRecipe() // default streamableHttp
-    const manifest = buildMcpServerManifest(recipe.spec.workloads![0], recipe, 'mcp-server')!
-    const spec = manifest.spec as Record<string, unknown>
-    expect(spec.managed).toBe(false)
-  })
-
-  it('HTTP workload — transport includes url', () => {
-    const recipe = makeRecipe() // default streamableHttp
-    const manifest = buildMcpServerManifest(recipe.spec.workloads![0], recipe, 'mcp-server')!
-    const spec = manifest.spec as { transport: Record<string, unknown> }
-    expect(spec.transport.url).toBeDefined()
-    expect(spec.transport.url).toContain('http://')
-  })
-
   it('defaults transport path to /mcp when not specified', () => {
     const recipe = makeRecipe({
       spec: {
@@ -602,13 +587,6 @@ describe('buildTransportService', () => {
     const svc = buildTransportService(recipe.spec.workloads![0], recipe, 'mcp-server')!
     // HCC creates Deployment with label app: "test-recipe-calc-mcp" (mcpServerName)
     expect(svc.spec!.selector).toEqual({ app: 'test-recipe-calc-mcp' })
-  })
-
-  it('HTTP workload — Service selector uses workload.id (matches WRC Deployment labels)', () => {
-    const recipe = makeRecipe() // streamableHttp, id: "redis-mcp"
-    const svc = buildTransportService(recipe.spec.workloads![0], recipe, 'mcp-server')!
-    // WRC creates Deployment with label app: "redis-mcp" (workload.id)
-    expect(svc.spec!.selector).toEqual({ app: 'redis-mcp' })
   })
 
   it('returns null when workload has no port', () => {
@@ -2952,12 +2930,6 @@ describe('mcpServerName label alignment (Issue #15)', () => {
     const meta = manifest.metadata as { name: string }
     expect(meta.name).toBe(mcpServerName('test-recipe', 'redis-mcp'))
     expect(meta.name).toBe('test-recipe-redis-mcp')
-  })
-
-  it('Transport Service name matches mcpServerName()', () => {
-    const recipe = makeRecipe()
-    const svc = buildTransportService(recipe.spec.workloads![0], recipe, 'mcp-server')!
-    expect(svc.metadata?.name).toBe('test-recipe-redis-mcp')
   })
 
   it('mcpServerName format is {recipeName}-{workloadId} for NetworkPolicy alignment', () => {

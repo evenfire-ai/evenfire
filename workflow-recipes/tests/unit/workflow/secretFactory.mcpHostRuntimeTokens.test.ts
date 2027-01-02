@@ -47,11 +47,6 @@ describe('Secret Factory — mcpHost Runtime Tokens', () => {
     expect(decoded).toBe('test-control-token')
   })
 
-  it('does not write retired approval token keys', () => {
-    expect(secret.data![retiredAccessKey]).toBeUndefined()
-    expect(secret.data![retiredRefreshKey]).toBeUndefined()
-  })
-
   it('has exactly 3 data keys', () => {
     expect(Object.keys(secret.data!)).toHaveLength(3)
     expect(Object.keys(secret.data!)).toEqual(

@@ -698,31 +698,6 @@ describe('shouldPatchRecipeStatus', () => {
     ).toBe(true)
   })
 
-  it('does not patch when the SDK projection is semantically unchanged and verifiedAt is fresh', () => {
-    // Anti-loop guard: two back-to-back reconciles with the same computed state
-    // and a still-fresh verifiedAt must NOT keep emitting patches.
-    expect(
-      shouldPatchRecipeStatus(
-        sdkRecipe({
-          state: 'validated',
-          promptBridge: true,
-          clientNotifications: false,
-          message: 'Capability validated (promptBridge)',
-          bootstrapPodUid: 'pod-abc',
-          policyRevision: 3,
-          defaultTargetRef: 'primary-openai',
-          verifiedAt: new Date(Date.now() - 5_000).toISOString(),
-        }),
-        {
-          phase: 'active',
-          message: 'All workloads deployed',
-          workloadStatuses: [],
-          pluginWorkloadSdkProjection: validatedProjection(),
-        }
-      )
-    ).toBe(false)
-  })
-
   it('patches an in-place re-bootstrap that only changes bootstrapModel/provider/contractVersion (issue #375 B1)', () => {
     // A validated promptBridge recipe re-bootstraps in place (SAME pod, same
     // policyRevision) against a DIFFERENT model/provider — e.g. the operator

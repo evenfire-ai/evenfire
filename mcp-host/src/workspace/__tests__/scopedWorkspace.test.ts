@@ -142,15 +142,6 @@ describe('per-user cache (mutex preservation)', () => {
       expect(content).toContain(`line-${i}`)
     }
   })
-
-  it('returns the same backing instance for the same userKey', () => {
-    // Indirect: the cache means the user dir is created once and shared. We assert
-    // identity by checking that the two views resolve to the same root via a write.
-    const a1 = provider.forUser('alice')
-    const a2 = provider.forUser('alice')
-    expect(a1).not.toBe(a2) // views differ
-    // but writes from both land in the same place (covered by the race test above)
-  })
 })
 
 describe('per-user root for file tools (F1c)', () => {

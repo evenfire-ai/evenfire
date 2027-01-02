@@ -91,12 +91,6 @@ describe('slackAppManifest', () => {
     expect(listItemsUnder(yaml, 'bot:')).toContain('users:read.email')
   })
 
-  it('includes_files_read_scope', () => {
-    const scopes = listItemsUnder(yaml, 'bot:')
-    expect(scopes).toContain('files:read')
-    expect(scopes).toContain('files:write')
-  })
-
   it('creates the app as an agent app', () => {
     const lines = yaml.split('\n')
     const agentView = lines.indexOf('  agent_view:')

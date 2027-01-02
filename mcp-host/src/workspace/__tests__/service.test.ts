@@ -299,13 +299,6 @@ describe('WorkspaceService', () => {
     }
   })
 
-  it('applyAdminIdentityFiles can re-write a 0o444 file (chmod cycle restores writability)', async () => {
-    await workspace.applyAdminIdentityFiles({ enabled: true, identity: 'first' })
-    // Second apply must succeed even though first set 0o444.
-    await workspace.applyAdminIdentityFiles({ enabled: true, identity: 'second' })
-    expect(await workspace.read('IDENTITY.md')).toBe('second')
-  })
-
   it('applyAdminIdentityFiles does not leave temporary files behind after a successful write', async () => {
     await workspace.applyAdminIdentityFiles({ enabled: true, identity: 'first' })
     await workspace.applyAdminIdentityFiles({ enabled: true, identity: 'second' })

@@ -207,14 +207,6 @@ describe('RecipesTab — actions', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Plugin SDK' }))
     expect(pushSpy).toHaveBeenCalledWith('/plugins/sdk')
   })
-
-  it('does NOT render per-row Status/Edit/Run/Uninstall buttons', () => {
-    render(<RecipesTab {...DEFAULT_PROPS} />)
-    expect(screen.queryByRole('button', { name: /^status$/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^edit$/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^run…$/i })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^uninstall$/i })).not.toBeInTheDocument()
-  })
 })
 
 describe('RecipesTab — row navigation', () => {

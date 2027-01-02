@@ -609,7 +609,7 @@ describeRealPostgres('D34 migration execution on real PostgreSQL', () => {
     expect(repaired.rows).toEqual([{ indisvalid: true }])
   })
 
-  it('cancels online index construction at 120 seconds and leaves classified state', async () => {
+  it('cancels online index construction at the online bound and leaves classified state', async () => {
     const suffix = randomBytes(4).toString('hex')
     const table = `d34_slow_index_${suffix}`
     const entry = onlineIndex({
@@ -624,10 +624,22 @@ describeRealPostgres('D34 migration execution on real PostgreSQL', () => {
     // committed the invalid catalog entry. Both sessions are fresh (initDb's
     // session bounds live on databasePool's connections): the writer has no
     // idle-in-transaction timeout and the online client no lock timeout, so
-    // only the 120 s statement bound can end that wait.
+    // only the statement bound can end that wait. The client records the bound
+    // the code asks for, which must be the 120 s of the policy, and gives
+    // PostgreSQL 2 s in its place: the cancellation path is the same one and
+    // the test does not wait two minutes.
     const writerPool = new Pool({ connectionString, max: 1 })
     const onlinePool = new Pool({ connectionString, max: 1 })
     const writer = await writerPool.connect()
+    const requestedBounds: string[] = []
+    const shortenedMs = 2_000
+    const onlineClient: DbClient = {
+      query: (sql, values) => {
+        if (!sql.startsWith('SET statement_timeout')) return onlinePool.query(sql, values)
+        requestedBounds.push(sql)
+        return onlinePool.query(sql.replace("'120000ms'", `'${shortenedMs}ms'`))
+      },
+    }
     try {
       const idleTimeout = await writer.query<{ idle_in_transaction_session_timeout: string }>(
         'SHOW idle_in_transaction_session_timeout'
@@ -639,10 +651,15 @@ describeRealPostgres('D34 migration execution on real PostgreSQL', () => {
       expect(lockTimeout.rows).toEqual([{ lock_timeout: '0' }])
 
       const started = Date.now()
-      await expect(ensureOnlineIndex(onlinePool, entry)).rejects.toMatchObject({ code: '57014' })
+      await expect(ensureOnlineIndex(onlineClient, entry)).rejects.toMatchObject({ code: '57014' })
       const elapsed = Date.now() - started
-      expect(elapsed).toBeGreaterThanOrEqual(119_000)
-      expect(elapsed).toBeLessThan(130_000)
+      // The build waited for the writer until the bound, not failed at once.
+      expect(elapsed).toBeGreaterThanOrEqual(shortenedMs - 100)
+      expect(elapsed).toBeLessThan(12_000)
+      expect(requestedBounds).toEqual([
+        "SET statement_timeout = '120000ms'",
+        "SET statement_timeout = '15000ms'",
+      ])
     } finally {
       await writer.query('ROLLBACK')
       writer.release()
@@ -657,7 +674,7 @@ describeRealPostgres('D34 migration execution on real PostgreSQL', () => {
       [entry.name]
     )
     expect(interrupted.rows).toEqual([{ indisvalid: false }])
-  }, 135_000)
+  }, 30_000)
 
   it('fails closed on a same-name non-equivalent index and releases the advisory lock', async () => {
     const entry = PR1_ONLINE_INDEX_PLAN[0]!

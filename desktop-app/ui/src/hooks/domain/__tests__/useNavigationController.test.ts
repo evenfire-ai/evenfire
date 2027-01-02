@@ -337,16 +337,4 @@ describe('useNavigationController — agent-centric navigation (Fase 2)', () => 
     expect(result.current.activeTab?.id).toBe('chat-a')
     expect(focused).toEqual({ agentRef: 'alpha', chatId: 'c1' })
   })
-
-  it('no longer exposes the removed context/teams handlers or state', () => {
-    const { result } = renderHook(() => useNavigationController())
-    const controller = result.current as Record<string, unknown>
-    expect(controller.handleOpenContextDetails).toBeUndefined()
-    expect(controller.handleBackToContexts).toBeUndefined()
-    expect(controller.handleOpenTeamDetails).toBeUndefined()
-    expect(controller.handleBackToTeams).toBeUndefined()
-    expect(controller.selectedContext).toBeUndefined()
-    expect(controller.selectedContextTab).toBeUndefined()
-    expect(controller.selectedTeam).toBeUndefined()
-  })
 })

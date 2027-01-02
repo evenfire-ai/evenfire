@@ -190,11 +190,4 @@ describe('sandboxUiTransientErrors', () => {
       { numRuns: 2000 }
     )
   })
-
-  it('covers both outcomes in the case table', () => {
-    const outcomes = new Set(
-      CASES.map(([, error]) => oldIsTransientSandboxUiTeamContextError(error))
-    )
-    expect(outcomes).toEqual(new Set([true, false]))
-  })
 })

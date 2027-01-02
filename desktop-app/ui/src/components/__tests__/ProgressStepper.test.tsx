@@ -220,13 +220,6 @@ describe('ProgressStepper — active status with steps', () => {
     expect(screen.getByText('running...')).toBeDefined()
   })
 
-  it('shows duration for completed step after expanding', () => {
-    const step = makeStep({ state: 'completed', durationMs: 1500 })
-    render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
-    expandDetails()
-    expect(screen.getByText('1.5s')).toBeDefined()
-  })
-
   it('shows error summary for errored step after expanding', () => {
     const step = makeStep({ state: 'error', errorSummary: 'Connection refused' })
     render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
@@ -1096,26 +1089,11 @@ describe('ProgressStepper — outputPreview expand', () => {
     expect(screen.queryByTestId('step-output-panel')).toBeNull()
   })
 
-  it('auto-expands error rows with outputPreview after expanding details', () => {
-    const step = makeStep({ state: 'error', outputPreview, errorSummary: 'Failed' })
-    render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
-    expandDetails()
-    expect(screen.getByTestId('step-output-panel')).toBeDefined()
-  })
-
   it('does not render output panel for running steps after expanding details', () => {
     const step = makeStep({ state: 'running', outputPreview: undefined })
     render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
     expandDetails()
     expect(screen.queryByTestId('step-output-panel')).toBeNull()
-  })
-
-  it('shows expand chevron on expandable rows after expanding details', () => {
-    const step = makeStep({ state: 'completed', outputPreview })
-    render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
-    expandDetails()
-    const row = screen.getByTestId('step-row-tc-1')
-    expect(row.querySelector('.stepper-step-chevron')).toBeDefined()
   })
 
   it('error output panel has error styling after expanding details', () => {
@@ -1219,13 +1197,6 @@ describe('ProgressStepper — cancelled terminal state', () => {
 })
 
 describe('ProgressStepper — running step with elapsed + live output', () => {
-  it('shows "running..." fallback when elapsedMs is absent after expanding', () => {
-    const step = makeStep({ state: 'running' })
-    render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
-    expandDetails()
-    expect(screen.getByText('running...')).toBeDefined()
-  })
-
   it('shows elapsed time when elapsedMs is present (seconds-only) after expanding', () => {
     const step = makeStep({ state: 'running', elapsedMs: 45_000 })
     render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
@@ -1246,20 +1217,6 @@ describe('ProgressStepper — running step with elapsed + live output', () => {
     expandDetails()
     // No step-level chevron should be rendered (details-toggle chevron is separate).
     expect(screen.queryByTestId('step-row-tc-1')?.querySelector('.stepper-step-chevron')).toBeNull()
-  })
-
-  it('running step IS expandable when liveOutputPreview is present after expanding details', () => {
-    const preview = {
-      headLines: ['npm install starting'],
-      tailLines: ['done'],
-      totalLines: 10,
-      truncated: true,
-    }
-    const step = makeStep({ state: 'running', elapsedMs: 1000, liveOutputPreview: preview })
-    render(<ProgressStepper progress={makeProgress({ status: 'active', steps: [step] })} />)
-    expandDetails()
-    const row = screen.getByTestId('step-row-tc-1')
-    expect(row.querySelector('.stepper-step-chevron')).toBeDefined()
   })
 
   it('clicking the chevron on a running step expands the OutputPanel with liveOutputPreview', () => {

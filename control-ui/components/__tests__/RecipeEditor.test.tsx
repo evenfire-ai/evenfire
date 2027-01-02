@@ -1089,19 +1089,6 @@ describe('RecipeEditor — deploy flow', () => {
     expect(JSON.stringify(createPayload)).toContain('"envSecret"')
   })
 
-  it('creates a recipe when snippet Secret fields are left empty', async () => {
-    render(<RecipeEditor onSaved={vi.fn()} onCancel={vi.fn()} />)
-    const textarea = screen.getByRole('textbox')
-    fireEvent.change(textarea, { target: { value: SNIPPET_SECRET_JSON } })
-    reviewAndProceedToDeploy()
-    await screen.findByText('Pending secret value')
-
-    fireEvent.click(await screen.findByText('Deploy plugin'))
-
-    await waitFor(() => expect(api.validateRecipeServer).toHaveBeenCalled())
-    expect(api.createRecipe).toHaveBeenCalled()
-  })
-
   it('does not offer credential rotation inputs from the recipe editor', async () => {
     vi.mocked(api.validateRecipeServer).mockResolvedValueOnce({ valid: true })
 

@@ -15,10 +15,6 @@ test.describe('Control UI — Contexts removal', () => {
     await expect(authedPage.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
   })
 
-  test('sidebar has no Contexts item', async ({ authedPage }) => {
-    await expect(authedPage.locator('.cu-sidebar__item', { hasText: 'Contexts' })).toHaveCount(0)
-  })
-
   test('/contexts redirects to the Agents list', async ({ authedPage }) => {
     // authedPage runs in a manual browser context without baseURL, so
     // navigation needs the absolute URL (see helpers/auth-fixture.ts).

@@ -1,14 +1,21 @@
 import { describe, expect, it } from 'vitest'
+import { BaseSequencer } from 'vitest/node'
 import type { TestSpecification, Vitest } from 'vitest/node'
-import { DurationShardSequencer } from '../testSupport/DurationShardSequencer'
+import path from 'node:path'
+import { durationShardSequencer } from '../../scripts/testing/durationShardSequencer'
 
 const ROOT = '/work/desktop-app'
 
 // shard() reads only the shard config, the root and each spec's moduleId.
-const sequencer = (index: number, count: number): DurationShardSequencer =>
-  new DurationShardSequencer({
+const sequencer = (index: number, count: number, firstShardExtraSeconds = 0) => {
+  const DurationShardSequencer = durationShardSequencer(BaseSequencer, {
+    timingsPath: path.resolve(__dirname, '../testSupport/shard-timings.json'),
+    firstShardExtraSeconds,
+  })
+  return new DurationShardSequencer({
     config: { shard: { index, count }, root: ROOT },
   } as unknown as Vitest)
+}
 
 const spec = (relative: string): TestSpecification =>
   ({ moduleId: `${ROOT}/${relative}` }) as unknown as TestSpecification
@@ -25,6 +32,14 @@ describe('DurationShardSequencer', () => {
       `${ROOT}/a.test.ts`,
       `${ROOT}/b.test.ts`,
     ])
+  })
+
+  it('gives shard 1 fewer files when it has extra steps to run', async () => {
+    const files = [spec('a.test.ts'), spec('b.test.ts')]
+    expect(await sequencer(1, 2, 1000).shard(files)).toEqual([])
+    expect(moduleIds(await sequencer(2, 2, 1000).shard(files)).sort()).toEqual(
+      moduleIds(files).sort()
+    )
   })
 
   it('throws when two specs share one relative path', async () => {

@@ -110,6 +110,27 @@ async function settle() {
   })
 }
 
+/**
+ * Boots on the chat route and waits for the auto-select of `c-newest` to reach
+ * the Host. That read goes out only after two local reads, so `activeChatId`
+ * alone leaves it pending: it could land after a later `mockClear` and pass for
+ * a chat the click under test had opened.
+ */
+async function renderWithNewestChatRead() {
+  const view = renderController({ navItem: 'chat' })
+  await waitFor(() => expect(view.result.current.activeChatId).toBe('c-newest'))
+  await waitFor(() =>
+    expect(clerum.rpc.loadSessionMessages).toHaveBeenCalledWith(
+      'agent-x',
+      'agent-x',
+      'c-newest',
+      undefined,
+      { limit: 40 }
+    )
+  )
+  return view
+}
+
 /** Contention headroom: the default 1s can expire on a cold/loaded machine. */
 const SLOW = { timeout: 5000 } as const
 
@@ -118,8 +139,7 @@ describe('selecting a chat session across a route change', () => {
     clerum.chat.getIndex.mockResolvedValue(indexWith(TWO_CHATS))
 
     // The user is reading a chat session…
-    const { result, rerender } = renderController({ navItem: 'chat' })
-    await waitFor(() => expect(result.current.activeChatId).toBe('c-newest'))
+    const { result, rerender } = await renderWithNewestChatRead()
 
     // …then opens an embedded app. `selectedAgent` survives the route change
     // (useNavigationController only clears it for the agents/chat routes).
@@ -205,8 +225,7 @@ describe('selecting a chat session across a route change', () => {
     // so this also pins that a title-less `specific` selection still sets the
     // active chat synchronously — no blank frame, no `merged[0]` fallback.
     clerum.chat.getIndex.mockResolvedValue(indexWith(TWO_CHATS))
-    const { result, rerender } = renderController({ navItem: 'chat' })
-    await waitFor(() => expect(result.current.activeChatId).toBe('c-newest'))
+    const { result, rerender } = await renderWithNewestChatRead()
 
     await act(async () => {
       rerender({ navItem: 'sandbox-ui' })

@@ -37,10 +37,6 @@ describe('createProgressStream', () => {
     vi.restoreAllMocks()
   })
 
-  it('exports createProgressStream function', () => {
-    expect(typeof createProgressStream).toBe('function')
-  })
-
   it('fires onTerminal and closes the stream on a `terminal` event', async () => {
     globalThis.fetch = vi
       .fn()

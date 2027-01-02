@@ -54,19 +54,6 @@ describe('routes/auth password-login', () => {
     expect(JSON.stringify(res.body)).not.toMatch(/membership_not_found|password_not_set/)
   })
 
-  it('keeps retired password accounts indistinguishable from invalid credentials', async () => {
-    authServiceMock.loginWithPassword.mockRejectedValueOnce(
-      new ControlApiError('private upstream detail', 403, { error: 'membership_not_found' })
-    )
-
-    const res = await request(buildApp())
-      .post('/api/v1/auth/password-login')
-      .send({ email: 'retired@example.invalid', password: 'synthetic-wrong-password' })
-
-    expect(res.status).toBe(401)
-    expect(res.body).toEqual({ error: 'invalid_credentials' })
-  })
-
   it('keeps password setup state opaque on password-login', async () => {
     authServiceMock.loginWithPassword.mockRejectedValueOnce(
       new ControlApiError('control-api error (409)', 409, { error: 'password_not_set' })

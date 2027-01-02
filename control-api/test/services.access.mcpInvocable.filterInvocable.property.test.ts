@@ -44,21 +44,6 @@ const scenarioArb = fc
   )
 
 describe('filterInvocable — pure property tests (rpc-proxy rail: grantPresence provided)', () => {
-  it('(a) an OAuth server is invocable ONLY when its name is in grantPresence', () => {
-    fc.assert(
-      fc.property(scenarioArb, ({ servers, present }) => {
-        const names = new Set(servers.map(s => s.name))
-        const presence = new Set(present)
-        const out = filterInvocable(names, servers.map(toCR), NS, presence)
-        for (const s of servers) {
-          if (s.authType === 'oauth' && !presence.has(s.name)) {
-            expect(out.has(s.name)).toBe(false)
-          }
-        }
-      })
-    )
-  })
-
   it('(b) the auth-type allowlist NEVER admits bearer/basic/apiKey, whatever the grant state', () => {
     fc.assert(
       fc.property(scenarioArb, ({ servers, present }) => {

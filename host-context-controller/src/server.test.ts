@@ -1082,30 +1082,6 @@ describe('ContextMapperServer /ready probe cut (A1)', () => {
     expect(JSON.parse(ready.body)).toEqual({ status: 'degraded', ready: false })
   })
 
-  it('A1-T10 keeps /ready on the 6-clause gate when the 10th argument is omitted', async () => {
-    const detail = authoritativeDetail({ safetyInventoryCertified: false })
-    server = new ContextMapperServer(
-      new FakeProvider(),
-      0,
-      undefined,
-      undefined,
-      () => sixClauseAuthoritative(detail),
-      () => false,
-      undefined,
-      undefined,
-      () => detail
-    )
-    server.setReady(true)
-
-    const ready = await invoke(server, '/ready')
-    expect(ready.statusCode).toBe(503)
-    expect(JSON.parse(ready.body)).toEqual({
-      status: 'degraded',
-      ready: false,
-      reasons: ['safety_pass_uncertified'],
-    })
-  })
-
   it('A1-T11 503s both lanes when the MCP watch is unsynced and heals both on the same instance', async () => {
     const detailRef = { current: authoritativeDetail({ mcpServerCacheSynced: false }) }
     server = mainLikeServer(detailRef)

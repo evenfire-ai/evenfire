@@ -140,13 +140,6 @@ describe('validateHccAuthorityTiming (issue #1350)', () => {
       `HCC_AUTHORITY_MAX_STALENESS_MS (${invalid}ms) must be a positive safe integer number of milliseconds; refusing to start`
     )
   })
-
-  it('accepts the default 30-second poll inside the default staleness window', async () => {
-    const { validateHccAuthorityTiming } = await import('./config')
-    // Liveness witness: the same call rejects a bound one millisecond below the floor.
-    expect(() => validateHccAuthorityTiming(30_000, 100_999, 10_000)).toThrow('= 101000ms')
-    expect(() => validateHccAuthorityTiming(30_000, 180_000, 10_000)).not.toThrow()
-  })
 })
 
 describe('module-load authority timing check (issue #1350)', () => {

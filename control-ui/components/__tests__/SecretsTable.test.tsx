@@ -657,13 +657,11 @@ describe('SecretsTable — connector row actions', () => {
     )
   })
 
-  it('does not leak the internal connector lifecycle note', async () => {
+  it('shows the empty state when there are no connector secrets', async () => {
     getMcpServersMock.mockResolvedValue({ items: [] })
     renderTable()
 
-    await screen.findByText('No connector secrets found.')
-    expect(screen.queryByText(/Connector secret lifecycle/i)).toBeNull()
-    expect(screen.queryByText(/requires backend API support/i)).toBeNull()
+    expect(await screen.findByText('No connector secrets found.')).toBeInTheDocument()
   })
 })
 

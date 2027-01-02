@@ -67,10 +67,6 @@ describe('provider registry — auto-detection order (§5.9)', () => {
     }
   })
 
-  it('openai is first (the dev default when multiple keys are present)', () => {
-    expect(ALL_PROVIDERS[0]).toBe('openai')
-  })
-
   it('first-present-key-wins selects by ALL_PROVIDERS order, not insertion order', () => {
     // Mirrors the runtime selection in main.ts (`ALL_PROVIDERS.find(p => keys[p])`).
     const select = (keys: Partial<Record<string, string>>) => ALL_PROVIDERS.find(p => keys[p])

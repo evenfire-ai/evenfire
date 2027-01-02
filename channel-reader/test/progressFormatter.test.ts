@@ -142,11 +142,6 @@ describe('formatProgressUpdate', () => {
     expect(result).toContain('Thinking further')
   })
 
-  it('shows tool function name for MCP tools', () => {
-    const result = formatProgressUpdate([step()])
-    expect(result).toContain('find')
-  })
-
   it('shows tool name for native tools with shared display name', () => {
     const result = formatProgressUpdate([step({ toolName: 'memory_read', displayName: 'Memory' })])
     expect(result).toContain('memory_read')

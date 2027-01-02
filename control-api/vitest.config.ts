@@ -1,7 +1,24 @@
 import { defineConfig } from 'vitest/config'
+import { BaseSequencer } from 'vitest/node'
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { durationShardSequencer } from '../scripts/testing/durationShardSequencer'
 
 const require = createRequire(import.meta.url)
+
+// The Real-Postgres shards split by measured duration. The unit shards keep
+// Vitest's own split: the timings cover only the Real-Postgres suites.
+const realPostgresSequencer =
+  process.env.CONTROL_API_REAL_PG_REQUIRED === '1'
+    ? {
+        sequencer: durationShardSequencer(BaseSequencer, {
+          timingsPath: fileURLToPath(
+            new URL('./test/real-postgres-shard-timings.json', import.meta.url)
+          ),
+          firstShardExtraSeconds: 18,
+        }),
+      }
+    : {}
 
 export default defineConfig({
   // Ordinary runs skip PostgreSQL files and replace their timings with zeros.
@@ -52,6 +69,7 @@ export default defineConfig({
     hookTimeout: process.env.CONTROL_API_REAL_PG_ADMIN_URL ? 60_000 : 30_000,
     sequence: {
       hooks: 'list',
+      ...realPostgresSequencer,
     },
     include: ['test/**/*.test.ts', 'src/**/__tests__/**/*.test.ts'],
   },

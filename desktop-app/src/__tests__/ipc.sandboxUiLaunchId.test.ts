@@ -113,15 +113,4 @@ describe('sandboxUi:open launch id', () => {
     await expect(open({ launchId })).rejects.toThrow(/launchId/)
     expect(service.openSandboxUi).not.toHaveBeenCalled()
   })
-
-  it('accepts a renderer-minted UUID', async () => {
-    const launchId = crypto.randomUUID()
-    await open({ launchId })
-    opens[0]!.onTitleChanged?.('Title')
-    expect(electron.send).toHaveBeenCalledWith('sandboxUi:titleChanged', {
-      appRef: 'sandbox-recipes/alpha',
-      launchId,
-      title: 'Title',
-    })
-  })
 })

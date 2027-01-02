@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   type GfsGrantError,
-  type GfsGrantRequestBody,
-  type GfsMutationResponse,
   deleteGfsGrant,
   deleteGfsShare,
   getGfsGrants,
@@ -12,19 +10,6 @@ import {
 } from '../api'
 
 const resourceId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
-
-const bulkGrantWithHost = {
-  resourceId,
-  permissions: ['read'],
-  subjects: [{ type: 'host', id: '1st:mcp-host/standalone' }],
-} satisfies GfsGrantRequestBody
-
-const singularContextResponse = {
-  ok: true,
-  resourceId,
-  updated: [{ type: 'context', id: 'run-context' }],
-  count: 1,
-} satisfies GfsMutationResponse
 
 function makeResponse(status: number, body: unknown): Response {
   return {
@@ -68,17 +53,6 @@ describe('GFS mutation API contract', () => {
     expect(fetchMock.mock.calls[2][1]).toMatchObject({ method: 'DELETE' })
     expect(String(fetchMock.mock.calls[3][0])).toContain('/api/v1/gfs/shares/share%2Fid')
     expect(fetchMock.mock.calls[3][1]).toMatchObject({ method: 'DELETE' })
-  })
-
-  it('keeps host grants and singular context responses in the client contract', () => {
-    expect(bulkGrantWithHost.subjects[0]).toEqual({
-      type: 'host',
-      id: '1st:mcp-host/standalone',
-    })
-    expect(singularContextResponse.updated[0]).toEqual({
-      type: 'context',
-      id: 'run-context',
-    })
   })
 
   it('preserves the stable error envelope for grants', async () => {

@@ -460,13 +460,13 @@ Once fixed, `global-setup.ts` is meant to perform the admin login itself
 (`TEST_ADMIN_USERNAME` / `TEST_ADMIN_PASSWORD`, defaulting to the minikube
 bootstrap admin) — no admin token is passed on the command line.
 
-**Test groups as written in the spec file** (none of them currently execute) (`tests/e2e/playwright/control-ui/recipes.spec.ts`, 24 tests in 4
+**Test groups as written in the spec file** (none of them currently execute) (`tests/e2e/playwright/control-ui/recipes.spec.ts`, 22 tests in 4
 `describe` blocks):
 
 | Group                  | Tests | Deploys real recipes             |
 | ---------------------- | ----- | -------------------------------- |
-| Navigation             | 4     | No                               |
-| Editor UI              | 11    | No (client-side validation only) |
+| Navigation             | 3     | No                               |
+| Editor UI              | 10    | No (client-side validation only) |
 | Install and uninstall  | 5     | Yes                              |
 | Status modal structure | 4     | Yes                              |
 
@@ -521,7 +521,7 @@ kubectl get namespace sandbox-recipes
 | control-ui tab "Workflow Recipes"                                            | ✅ Complete                                                                             |
 | RBAC persisted in `deploy/base/sandbox-recipes/rbac.yaml`                    | ✅ Complete                                                                             |
 | Unit tests (vitest, `control-ui`)                                            | ✅ Complete                                                                             |
-| Playwright E2E (`tests/e2e/playwright/control-ui/recipes.spec.ts`, 24 tests) | ⛔ Blocked — `globalSetup` throws on the missing `token` field; 0 tests run (see above) |
+| Playwright E2E (`tests/e2e/playwright/control-ui/recipes.spec.ts`, 22 tests) | ⛔ Blocked — `globalSetup` throws on the missing `token` field; 0 tests run (see above) |
 | Install recipe from UI → appears in K8s                                      | ✅ Verified                                                                             |
 | View recipe status from UI                                                   | ✅ Verified                                                                             |
 | Edit and update recipe from UI                                               | ✅ Verified                                                                             |
@@ -864,7 +864,7 @@ To get `completed` in local development:
 | `profiles-chain.test.ts`          | ~12   | Skeleton       |
 | `mcp-proxy-routing.test.ts`       | ~6    | Skeleton       |
 | `channel-reader-mcp-host.test.ts` | ~8    | Skeleton       |
-| `contracts.test.ts`               | ~15   | Skeleton       |
+| `contracts.test.ts`               | 4     | Skeleton       |
 | `helpers.integration.ts`          | —     | Shared helpers |
 
 #### channel-reader tests (`channel-reader/test/`)

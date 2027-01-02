@@ -1,8 +1,7 @@
-import { describe, expect, expectTypeOf, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { normalizeGfsResourceUri } from '@clerum/desktop-app-links'
 import { DESKTOP_ROUTES } from '@constants/navigation'
-import type { FilesPageProps } from '@pages/FilesPage.types'
 import type { NavItem } from '@/uiTypes'
 import type { GfsWatchEvent } from '../../../../src/types'
 import { GfsWatchEventSource } from '../../gfs/__fixtures__/gfsWatchEvents'
@@ -63,18 +62,6 @@ function derive(
 function filesKeyOf(uri: string, revision: TabReferenceRevision): string {
   return derive(filesTab(uri), { gfsUri: uri, kind: 'file' }, revision)!.prefetchKey
 }
-
-describe('FilesResolvedLocation', () => {
-  it('is the location FilesPage reports', () => {
-    expectTypeOf<
-      Parameters<NonNullable<FilesPageProps['onResolvedLocationChange']>>[0]
-    >().toEqualTypeOf<FilesResolvedLocation>()
-    expectTypeOf<FilesResolvedLocation>().toEqualTypeOf<{
-      gfsUri: string
-      kind: 'file' | 'directory'
-    } | null>()
-  })
-})
 
 describe('deriveTabReferenceTarget — by active tab', () => {
   it('offers the file of an available preview', () => {

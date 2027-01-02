@@ -139,19 +139,5 @@ describe('usageRetentionCron', () => {
         expect.objectContaining({ table: REFUSED, err: 'fixture lock timeout' }),
       ])
     })
-
-    it('is idempotent — second start is a no-op', () => {
-      startUsageRetentionCron(86_400_000)
-      startUsageRetentionCron(1_000)
-      // Pure existence check; stop() in afterEach clears one handle cleanly.
-      expect(true).toBe(true)
-    })
-
-    it('stop is safe to call repeatedly', () => {
-      startUsageRetentionCron(86_400_000)
-      stopUsageRetentionCron()
-      stopUsageRetentionCron()
-      expect(true).toBe(true)
-    })
   })
 })

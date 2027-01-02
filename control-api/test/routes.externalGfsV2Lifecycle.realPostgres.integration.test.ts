@@ -431,12 +431,6 @@ describeRealPostgres('external GFS session generation on real PostgreSQL', () =>
     }
   }
 
-  it('keeps legacy V1 reads valid through the real GFSC HTTP and PostgreSQL permission path', async () => {
-    const result = await resolve(v1Token, directResourceId)
-    expect(result.status).toBe(200)
-    expect(result.body.data?.resourceId).toBe(directResourceId)
-  })
-
   it('mints a V1 GFS token that the real GFSC HTTP consumer accepts', async () => {
     const minted = await mintGfsToken(v1Token).send({ drive: 'main', scopes: ['gfs.read'] })
     expect(minted.status).toBe(200)

@@ -20,14 +20,4 @@ describe('McpServerOAuth.provider union', () => {
     ]
     expect(providers).toHaveLength(8)
   })
-
-  it('types a monday OAuth server (U2 provider) without error', () => {
-    const oauth: McpServerOAuth = {
-      id: 'monday-personal',
-      provider: 'monday',
-      clientIdRef: { name: 'monday-oauth', key: 'client_id' },
-      clientSecretRef: { name: 'monday-oauth', key: 'client_secret' },
-    }
-    expect(oauth.provider).toBe('monday')
-  })
 })

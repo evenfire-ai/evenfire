@@ -129,12 +129,4 @@ describe('TOOLS array', () => {
   it('has exactly 8 tool definitions', () => {
     expect(TOOLS).toHaveLength(8)
   })
-
-  it('all tools have name, description, and schema', () => {
-    for (const tool of TOOLS) {
-      expect(tool.name).toBeDefined()
-      expect(tool.description).toBeDefined()
-      expect(tool.schema).toBeDefined()
-    }
-  })
 })

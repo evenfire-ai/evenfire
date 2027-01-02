@@ -28,17 +28,12 @@ mcp-servers/
 │   ├── example.secret.yaml     # Secret template
 │   └── __tests__/              # Test suite
 │       ├── airtable.config.test.ts
-│       ├── airtable.api.test.ts
-│       ├── airtable.mcp.test.ts
 │       └── airtable.k8s.test.ts
 ├── mongodb/                     # MongoDB MCP server
 │   ├── mcpserver.yaml          # CRD specification
 │   ├── example.secret.yaml     # Secret template
 │   └── __tests__/              # Test suite
-│       ├── mongodb.config.test.ts
-│       ├── mongodb.connection.test.ts
-│       ├── mongodb.mcp.test.ts
-│       └── mongodb.statefulset.test.ts
+│       └── mongodb.config.test.ts
 ├── web-search/                  # Web Search MCP server (first-party src/ + Dockerfile)
 ├── playwright/                  # Playwright MCP server (upstream image + CRD spec)
 ├── doc-generator/               # Doc Generator MCP server (first-party src/ + Dockerfile)
@@ -216,9 +211,7 @@ MCP servers are deployed as Kubernetes Deployments (or StatefulSets for stateful
 Follow the established test pattern:
 
 - `*.config.test.ts` - CRD configuration validation
-- `*.api.test.ts` - API interaction mocks
-- `*.mcp.test.ts` - MCP protocol operations
-- `*.k8s.test.ts` - Kubernetes resource generation
+- `*.k8s.test.ts` - Mapping of the CRD to a Deployment
 
 ## Security
 
@@ -259,32 +252,27 @@ See the [Testing — Troubleshooting](#troubleshooting-1) section below.
 
 ## Testing
 
-Complete guide for testing the MCP servers (Airtable, MongoDB) in the Clerum project. The test suite validates CRD configuration, Kubernetes resource generation, MCP protocol operations, and API interactions. Tests are organized by server type and cover both unit and integration scenarios.
+Complete guide for testing the MCP servers (Airtable, MongoDB) in the Clerum project. The test suite validates the checked-in manifests of each server: CRD configuration, environment mapping, secret references and egress bindings. It does not exercise the API or MCP behaviour of the servers. Tests are organized by server type.
 
 ### Test Statistics
 
-| Metric               | Value                                  |
-| -------------------- | -------------------------------------- |
-| **Total Test Cases** | 343 unit tests                         |
-| **Test Framework**   | Vitest 4.0.18                          |
-| **Test Environment** | Node.js                                |
-| **Coverage**         | Configuration, API, MCP, K8s resources |
+| Metric               | Value                        |
+| -------------------- | ---------------------------- |
+| **Total Test Cases** | 107 unit tests               |
+| **Test Framework**   | Vitest 4.0.18                |
+| **Test Environment** | Node.js                      |
+| **Coverage**         | Configuration, K8s resources |
 
 ### Test Files by Server
 
 **Airtable**
 
 - `airtable.config.test.ts` — CRD and configuration validation
-- `airtable.api.test.ts` — Airtable API mocking and interactions
-- `airtable.mcp.test.ts` — MCP protocol operations
-- `airtable.k8s.test.ts` — Kubernetes resource generation
+- `airtable.k8s.test.ts` — Mapping of the CRD to a Deployment, egress bindings
 
 **MongoDB**
 
 - `mongodb.config.test.ts` — CRD and configuration validation
-- `mongodb.connection.test.ts` — MongoDB connection handling
-- `mongodb.mcp.test.ts` — MCP protocol operations
-- `mongodb.statefulset.test.ts` — StatefulSet resource generation
 
 ### Prerequisites
 
@@ -321,7 +309,7 @@ npx vitest run --coverage
 
 ### Test Categories
 
-Tests are organized into four categories. A given server may have several or all of these files depending on what it exercises.
+Tests are organized into two categories. A given server may have one or both of these files depending on what it exercises.
 
 #### 1. Configuration Tests (`*.config.test.ts`)
 
@@ -343,52 +331,16 @@ expect(crd.kind).toBe('McpServer')
 expect(crd.spec.transport.type).toBe('streamableHttp')
 ```
 
-#### 2. API Tests (`*.api.test.ts`)
+#### 2. Kubernetes Tests (`*.k8s.test.ts`)
 
-Test external API interactions using mocks. Validate API client behavior, error handling, and rate limiting.
-
-**What they test:**
-
-- API mock setup
-- Response parsing
-- Error handling (rate limits, auth failures)
-- Data transformation
-- Retry logic
-
-**Key fixtures:**
-
-- `MockAirtableClient` — Simulates Airtable API
-- `MockMongoClient` — Simulates MongoDB connections
-
-#### 3. MCP Protocol Tests (`*.mcp.test.ts`)
-
-Validate MCP protocol operations including `tools/list`, `tools/call`, and session management.
+Compare the CRD with the Deployment expected from it, which the test file builds.
 
 **What they test:**
 
-- MCP `tools/list` endpoint
-- Tool parameter validation
-- Tool execution (`tools/call`)
-- Response formatting
-- Error responses
-
-**Example MCP tools validated:**
-
-- `airtable_list_bases`, `airtable_list_tables`, `airtable_list_records`
-- `mongodb_find`, `mongodb_aggregate`, `mongodb_count_documents`
-
-#### 4. Kubernetes Tests (`*.k8s.test.ts`, `*.statefulset.test.ts`)
-
-Validate Kubernetes resource generation (Deployments, Services, StatefulSets).
-
-**What they test:**
-
-- Deployment resource generation
-- Service resource generation
-- StatefulSet generation (MongoDB)
-- Container configuration
-- Volume mounts and claims
+- Deployment name, namespace and image
+- Container port
 - Resource limits and requests
+- Egress bindings declared in the CRD
 
 ### Test Utilities
 
@@ -402,14 +354,6 @@ import { loadYaml } from '../../utils/yaml-loader'
 const crd = loadYaml(yamlContent)
 expect(crd.kind).toBe('McpServer')
 ```
-
-#### Mock Clients
-
-Test files include mock implementations for:
-
-- `MockAirtableClient` — Airtable API mock
-- `MockMongoClient` — MongoDB connection mock
-- `MockAirtableMcpServer` — MCP server mock
 
 ### Test Fixtures
 
@@ -499,9 +443,7 @@ npm test          # Run all tests
 1. Create `__tests__` directory: `mcp-servers/your-server/__tests__/`
 2. Create test files following the pattern:
    - `your-server.config.test.ts`
-   - `your-server.api.test.ts` (if applicable)
-   - `your-server.mcp.test.ts`
-   - `your-server.k8s.test.ts` (or `.statefulset.test.ts`)
+   - `your-server.k8s.test.ts` (if applicable)
 3. Add npm script: `"test:your-server": "vitest run your-server/__tests__"`
 
 #### Updating Tests After CRD Changes

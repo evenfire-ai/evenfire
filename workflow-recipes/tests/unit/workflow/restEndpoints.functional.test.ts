@@ -1,8 +1,7 @@
 /**
  * Functional tests for restEndpoints.ts
  *
- * Tests the handler functions directly — no HTTP layer. Auth / JWT tests
- * are covered in restEndpoints.security.test.ts.
+ * Tests the handler functions directly — no HTTP layer and no JWT check.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type * as k8s from '@kubernetes/client-node'

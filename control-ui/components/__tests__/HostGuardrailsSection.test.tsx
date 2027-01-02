@@ -145,19 +145,4 @@ describe('HostGuardrailsSection', () => {
     expect(screen.queryByRole('button', { name: 'Add hook' })).toBeNull()
     expect(screen.queryByRole('button', { name: /^Remove hook/ })).toBeNull()
   })
-
-  it('no longer exposes built-in guardrail editing', async () => {
-    render(
-      <HostGuardrailsSection
-        busy={false}
-        canWrite
-        initialGuardrails={GUARDRAILS}
-        onSave={vi.fn()}
-      />
-    )
-
-    await screen.findByText('hook-token-compactor')
-    expect(screen.queryByText(/built-in/i)).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
-  })
 })

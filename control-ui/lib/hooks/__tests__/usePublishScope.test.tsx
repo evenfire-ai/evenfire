@@ -100,10 +100,6 @@ describe('usePublishScope / isPublisherEnabled', () => {
     ).toBe(true)
   })
 
-  it('isPublisherEnabled: org-bound non-curator, publisherUiEnabled absent (backward compat) → true', () => {
-    expect(isPublisherEnabled({ scope: 'acme', curator: false, orgName: 'Acme' })).toBe(true)
-  })
-
   it('resolves to enabled for an org-bound scope', async () => {
     vi.mocked(api.getPublishScope).mockResolvedValue({
       scope: 'acme',

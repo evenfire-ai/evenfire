@@ -83,19 +83,6 @@ describe('StdioBridge', () => {
     expect(json.restarts).toBe(0)
   })
 
-  it('should respond 503 on /health when shutting down', async () => {
-    bridge = new StdioBridge(makeConfig())
-    await bridge.start()
-
-    // Trigger stop (which sets shuttingDown) but don't await fully
-    // Instead, we'll test after stop completes
-    await bridge.stop()
-    // After stop, the server is closed, so we can't make requests.
-    // Instead, verify via the public getter
-    expect(bridge.isShuttingDown).toBe(true)
-    bridge = null // Prevent double-stop in afterEach
-  })
-
   it('should respond 503 on non-health paths when not initialized', async () => {
     bridge = new StdioBridge(makeConfig())
     // Start only the HTTP server by calling start() — the mock server will init quickly

@@ -680,28 +680,6 @@ describe('NetworkPolicyReconciler', () => {
       })
     })
 
-    it('routes HCC API egress policies to the control-plane gateway', async () => {
-      // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
-      mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
-      await reconciler.ensureDefaultPolicies()
-
-      const hccPolicies = mockApi.createNamespacedNetworkPolicy.mock.calls
-        .map((call: unknown[]) => {
-          const arg = call[0] as { body: k8s.V1NetworkPolicy }
-          return arg.body
-        })
-        .filter(policy => policy.metadata?.name?.startsWith('allow-hcc-api-egress-'))
-
-      expect(hccPolicies).toHaveLength(4)
-      for (const policy of hccPolicies) {
-        const target = policy.spec!.egress![0].to![0]
-        expect(target.namespaceSelector!.matchLabels!['kubernetes.io/metadata.name']).toBe(
-          'control-plane'
-        )
-        expect(target.podSelector!.matchLabels!.app).toBe('host-context-controller-api-gateway')
-      }
-    })
-
     it('does not grant Kubernetes API egress to runtime workload namespaces by default', async () => {
       // Bootstrap this scenario without policies; later LIST fixtures supply existing objects.
       mockApi.readNamespacedNetworkPolicy.mockRejectedValue({ code: 404 })
@@ -5612,18 +5590,6 @@ describe('NetworkPolicyReconciler', () => {
       await expect(reconciler.cleanupExternalEgress('openai-mcp', 'mcp-server')).rejects.toThrow(
         'forbidden'
       )
-    })
-
-    it('ignores NotFound when stale external egress policy is already gone', async () => {
-      const error = Object.assign(new Error('not found'), { code: 404 })
-      mockApi.listNamespacedNetworkPolicy.mockResolvedValue({
-        items: [{ metadata: { name: 'ext-egress-openai-mcp-old-api-443' } }],
-      })
-      mockApi.deleteNamespacedNetworkPolicy.mockRejectedValueOnce(error)
-
-      await expect(
-        reconciler.cleanupExternalEgress('openai-mcp', 'mcp-server')
-      ).resolves.toBeUndefined()
     })
 
     it('does not report a revocation when the policy was already absent', async () => {

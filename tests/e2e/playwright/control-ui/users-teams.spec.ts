@@ -17,10 +17,6 @@ test.describe('Control UI — Users and Teams', () => {
     await expect(authedPage.locator(CUI_USERS_TEAMS.SECTION_HEADING)).toBeVisible()
   })
 
-  test("shows 'Members and Teams' section heading", async ({ authedPage }) => {
-    await expect(authedPage.locator(CUI_USERS_TEAMS.SECTION_HEADING)).toBeVisible()
-  })
-
   test('Teams sub-tab is active by default', async ({ authedPage }) => {
     const table = authedPage.locator(CUI_USERS_TEAMS.TEAM_TABLE)
     await expect(table).toBeVisible({ timeout: 15_000 })

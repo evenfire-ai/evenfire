@@ -379,18 +379,6 @@ describe('resolve failures of a Slack app without the email scope', () => {
       }
     })
 
-    it('provider message authorization', async () => {
-      answer = recordedAnswer(MISSING_SCOPE)
-
-      await expect(
-        handleProviderMessageAuthorization({ providerIdentity: identity })
-      ).resolves.toEqual({ authorized: false, reason: 'error' })
-
-      expectOneResolveRequestForTheSender()
-      expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
-      expect(warnLines('[Main] Provider message authorization failed closed ():')).toEqual([])
-    })
-
     it('channel attachment ingest', async () => {
       const insertAttachment = vi.fn()
       const handler = createChannelAttachmentIngestHandler({

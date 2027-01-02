@@ -343,23 +343,6 @@ describe('Phase 4: Forced Compaction', () => {
 // ---------------------------------------------------------------------------
 
 describe('Phase 5: Log Analysis', () => {
-  it('CC-11: collect compaction statistics from pod logs', () => {
-    const logs = getPodLogs('mcp-host', 'mcp-host', 2000)
-
-    // Count occurrences of each compaction tier
-    const moveToWorkspaceCount = (logs.match(/MoveToWorkspace: archived/g) || []).length
-    const summarizeCount = (logs.match(/Summarize: condensed/g) || []).length
-    const compactedEventCount = (logs.match(/context:compacted/g) || []).length
-
-    console.log('[CC-11] Compaction statistics:')
-    console.log(`  MoveToWorkspace events: ${moveToWorkspaceCount}`)
-    console.log(`  Summarize events: ${summarizeCount}`)
-    console.log(`  context:compacted events: ${compactedEventCount}`)
-
-    // No assertion — this is informational. The counts depend on
-    // CLERUM_CONTEXT_MAX_TOKENS and how many turns were processed.
-  })
-
   it('CC-12: no compaction-related errors in logs', () => {
     const logs = getPodLogs('mcp-host', 'mcp-host', 2000)
 

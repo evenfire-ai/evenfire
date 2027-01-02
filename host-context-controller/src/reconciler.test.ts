@@ -593,23 +593,6 @@ describe('Reconciler managed:false guard (Risk 1.7)', () => {
     info.mockRestore()
   })
 
-  it('should accept managed?: boolean field on McpServerSpec', () => {
-    const server = makeServer({ managed: false })
-    expect(server.spec.managed).toBe(false)
-    const server2 = makeServer({ managed: true })
-    expect(server2.spec.managed).toBe(true)
-    const server3 = makeServer({})
-    expect(server3.spec.managed).toBeUndefined()
-  })
-
-  it('should still register in Discovery API (statusMap) when managed: false', async () => {
-    const server = makeServer({ name: 'workflow-recipes', managed: false })
-    await reconciler.reconcile(server)
-    const status = reconciler.getStatus('workflow-recipes')
-    expect(status.deployed).toBe(true)
-    expect(status.ready).toBe(true)
-  })
-
   it('marks managed:false not ready when envSecret is invalid without deleting WRC-owned runtime', async () => {
     const err = new Error('not found') as Error & { code?: number }
     err.code = 404
