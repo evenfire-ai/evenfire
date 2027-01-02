@@ -90,6 +90,7 @@ require "pty"
 word, *command = ARGV
 word = nil if word.empty?
 shown = +""
+trap("PIPE", "SYSTEM_DEFAULT") # See OWN_GROUP.
 PTY.spawn(*command) do |output, input, pid|
   begin
     loop do
@@ -692,25 +693,43 @@ done
 pass 'a result that nobody sees is no success, and a closed output begins nothing'
 
 # The program that shows the output ends. Without the clean-up the pod would stay, with
-# the login of the owner. The function `run` looks for it.
-for step in 2 4 6 7 9; do
-  for output in until ignored-until; do
+# the login of the owner. The function `run` looks for it. The signal ends the run with 141.
+# Where it is ignored, as under some CI runners and service managers, the next line cannot
+# be printed, and that is an ordinary error. Both end at the same place.
+for output in until:141 ignored-until:1; do
+  code="${output#*:}" output="${output%:*}"
+  for step in 2 4 6 7 9; do
     reset_cluster; OUTPUT="$output:Step $step of" switch
     what="a reader that ends at step $step ($output)"
-    [ "$output" != until ] || expect 141 "$what"
-    [ "$RC" != 0 ] || fail "$what: it ends well"
-    [ "$(database)" = legacy ] || [ -n "$(floor_data)" ] || fail "$what: the switch is made, and the release floor does not say it"
+    expect "$code" "$what" "Step $step of"
+    case "$step" in
+      2 | 4) serves_as_before "$what" ;;
+      6) nothing_switched "$what"; left_stopped "$what" ;;
+      7)
+        [ "$(database)" = canonical ] || fail "$what: nothing is switched"
+        [ "$(floor_data)" = "canonical $(cluster 'print c["db"]["id"]') receipt-1" ] || fail "$what: the switch is made, and the release floor does not say it"
+        left_stopped "$what"
+        ;;
+      9) run_is_complete "$what" ;;
+    esac
     after_an_end "$what"
   done
 done
 # As with `2>&1 | tee log`: the person at the terminal still reads what is true.
-reset_cluster
 printf '%s' "$ANSWERS" >"$TMP/answers"
-printf '"$@" <"%s" 2>&1 | sed "/Step 6 of/q"\n' "$TMP/answers" >"$TMP/line.sh"
-ruby "$TMP/terminal.rb" '' "$BASH" "$TMP/line.sh" "$BASH" "$SCRIPT" --context fixture-context "${SWITCH[@]}" >"$TMP/stdout" || true
-grep -q 'What is true now: This run has switched nothing. Services are stopped' "$TMP/stdout" || fail 'nobody at the terminal reads that services are stopped'
-[ -z "$(cluster 'print c["owner"]')" ] || fail 'the pod stays when the reader has ended'
-after_an_end 'a reader that ends in a terminal'
+for quiet in '' "trap '' PIPE"; do
+  what="a reader that ends in a terminal${quiet:+, with the signal ignored}"
+  reset_cluster
+  printf '%s\n"$@" <"%s" 2>&1 | sed "/Step 6 of/q"\necho "It ended with ${PIPESTATUS[0]}."\n' "$quiet" "$TMP/answers" >"$TMP/line.sh"
+  ruby "$TMP/terminal.rb" '' "$BASH" "$TMP/line.sh" "$BASH" "$SCRIPT" --context fixture-context "${SWITCH[@]}" >"$TMP/stdout" || true
+  : >"$TMP/stderr"
+  RC="$(sed -n 's/^It ended with \([0-9]*\)\..*/\1/p' "$TMP/stdout")"
+  expect "$([ -n "$quiet" ] && echo 1 || echo 141)" "$what" 'What is true now: This run has switched nothing. Services are stopped' \
+    'What to do next: Run the same command again'
+  [ -z "$(cluster 'print c["owner"]')" ] || fail "$what: the pod stays"
+  nothing_switched "$what"; left_stopped "$what"
+  after_an_end "$what"
+done
 pass 'when nobody reads the output any more the run ends, and the next one goes on'
 
 # ---- start ----

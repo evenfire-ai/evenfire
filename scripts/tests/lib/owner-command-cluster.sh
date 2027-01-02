@@ -194,8 +194,10 @@ fault() { # <kind> <number of the call, or its text> [signal]
   esac >"$STATE/fault"
 }
 
-# In a process group of its own, because Ctrl-C reaches every process of the terminal.
-OWN_GROUP='trap("INT", "DEFAULT"); trap("QUIT", "DEFAULT"); Process.setpgid(0, 0); File.write("#{ENV.fetch("STATE")}/group", $$); exec(*ARGV)'
+# In a process group of its own, because Ctrl-C reaches every process of the terminal. And
+# with the signals of a terminal: a CI runner can ignore SIGPIPE, and no shell that was
+# started like that can take it back.
+OWN_GROUP='%w[INT QUIT PIPE].each { |name| trap(name, "SYSTEM_DEFAULT") }; Process.setpgid(0, 0); File.write("#{ENV.fetch("STATE")}/group", $$); exec(*ARGV)'
 INPUT=''
 # begin <shell code> <arguments>: the code gets the call of the script as its arguments. It
 # closes descriptors, because Ruby and the env of Ubuntu 26.04 open closed ones again.
