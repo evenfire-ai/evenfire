@@ -1,7 +1,7 @@
 import type { CommunicationChannelGroup } from '@lib/communicationChannels'
 
 export type CommunicationChannelConversation = CommunicationChannelGroup & {
-  provider: 'telegram' | 'slack' | 'teams'
+  provider: 'telegram' | 'teams'
 }
 
 export type CommunicationChannelConversationsTableProps = {

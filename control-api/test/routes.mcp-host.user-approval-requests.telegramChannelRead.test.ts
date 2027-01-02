@@ -41,7 +41,7 @@ vi.mock('../src/services/workflowApprovalMediumTelegramProviderEventService.js',
   confirmTelegramProviderEventChallenge: vi.fn(),
 }))
 vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => ({
-  addTeamsTargetAssociation: vi.fn(),
+  addTeamsTargetAssociation: vi.fn(async () => null),
   resolveTeamsCommunicationChannelTarget: vi.fn(),
 }))
 vi.mock('../src/services/notificationEmitter.js', () => ({

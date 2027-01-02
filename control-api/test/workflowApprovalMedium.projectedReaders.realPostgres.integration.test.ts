@@ -182,12 +182,12 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
       name: string,
       mutate: (current: {
         spec?: Record<string, unknown>
-      }) => { spec?: Record<string, unknown> } | null,
+      }) => Promise<{ spec?: Record<string, unknown> } | null>,
       namespace: string
     ) {
       const channel = channels.get(name)
       if (plural !== 'communicationchannels' || namespace !== NS || !channel) throw notFound()
-      const next = mutate(channelResource(name, channel))
+      const next = await mutate(channelResource(name, channel))
       if (next?.spec && Array.isArray(next.spec.slack)) {
         channel.slack = next.spec.slack as SlackGroupFixture[]
       }
@@ -314,7 +314,7 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
 
   // The code link as the confirm route runs it (UAR link-sessions confirm): the
   // reader confirm writes the account row and the `code` identity, then the
-  // route adds the provider user to the channel's `spec.slack[].userIds`.
+  // route stores the workspace on a channel that has none.
   async function codeLink(userId: string, providerUserId: string, conv: string): Promise<string> {
     const linkSession = await createMediumLinkSession({
       userId,
@@ -345,7 +345,6 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
       providerUserId,
       providerWorkspaceId: WORKSPACE,
       providerChannelId: conv,
-      providerChannelType: 'im',
     })
     return confirmed.account.id
   }
@@ -783,13 +782,10 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
   async function seedWithProjectedRows() {
     const world = await seedWorld()
     const projectedRows = await projectEmailLinkRows(world)
-    // The email channel holds no Slack group: a projected row's target can only
-    // come from its ref. The code channel holds the code links' groups.
+    // Neither channel holds a Slack group: the target of a projected row and of
+    // a code link can only come from its ref.
     expect(channels.get(EMAIL_CHANNEL)!.slack).toEqual([])
-    expect(channels.get(CODE_CHANNEL)!.slack).toEqual([
-      expect.objectContaining({ channelId: CONV_U_CODE, userIds: [SENDER_U] }),
-      expect.objectContaining({ channelId: CONV_W_CODE, userIds: [SENDER_W] }),
-    ])
+    expect(channels.get(CODE_CHANNEL)!.slack).toEqual([])
     return { world, projectedRows }
   }
 

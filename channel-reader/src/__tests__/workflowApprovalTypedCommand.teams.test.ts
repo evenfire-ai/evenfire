@@ -69,6 +69,9 @@ function coordinatorFor(params: {
       namespace: 'channels',
       spec: {
         hostRef: 'agent-a',
+        ...(params.medium === 'slack'
+          ? { slackSettings: { workspaceId: SLACK_WORKSPACE_ID } }
+          : {}),
         slack:
           params.medium === 'slack'
             ? [{ channelId: SLACK_CHANNEL_ID, workspaceId: SLACK_WORKSPACE_ID }]

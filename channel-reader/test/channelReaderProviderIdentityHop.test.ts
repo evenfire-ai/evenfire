@@ -501,8 +501,6 @@ describe('channel-reader provider identity hop', () => {
       providerUserId: 'U0FIXTUREUSER',
       providerWorkspaceId: 'T0FIXTURE',
       providerChannelId: 'D0FIXTURE',
-      providerChannelType: 'im',
-      providerChannelTitle: null,
       providerEventId,
       providerMessageTs: '1764500000.000200',
       responseThreadTs: null,

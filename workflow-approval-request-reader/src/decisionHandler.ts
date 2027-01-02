@@ -1038,8 +1038,6 @@ export function normalizeSlackActionEnrollment(payload: unknown): ReaderEnrollme
   const providerUserId = asString(user.id)
   const providerWorkspaceId = asString(team.id)
   const providerChannelId = asString(channel.id)
-  const providerChannelType = asString(channel.type)
-  const providerChannelName = asString(channel.name)
   if (!match || !providerUserId || !providerWorkspaceId || !providerChannelId) return null
   return {
     medium: 'slack',
@@ -1047,8 +1045,6 @@ export function normalizeSlackActionEnrollment(payload: unknown): ReaderEnrollme
     providerUserId,
     providerWorkspaceId,
     providerChannelId,
-    providerChannelType: providerChannelType || null,
-    providerChannelTitle: providerChannelName ? `#${providerChannelName.replace(/^#/, '')}` : null,
   }
 }
 

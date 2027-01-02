@@ -64,8 +64,6 @@ function enrollmentHandoff(eventId: string): SlackEnrollmentHandoff {
     providerUserId: 'U0FIXTUREUSER',
     providerWorkspaceId: 'T0FIXTURE',
     providerChannelId: 'D0FIXTURE',
-    providerChannelType: 'im',
-    providerChannelTitle: null,
     providerEventId: `slack:T0FIXTURE:D0FIXTURE:${eventId}`,
     responseThreadTs: null,
     providerTarget,

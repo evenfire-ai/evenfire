@@ -237,52 +237,34 @@ describe('Channel CRD — allowedSenders Set', () => {
   })
 })
 
-describe('ChannelReader.validateChannelConfig Slack identity shape', () => {
-  it('requires stable Slack channel and workspace ids for stable user ID allowlists', async () => {
+describe('ChannelReader.validateChannelConfig stored Slack list', () => {
+  it.each<[string, NonNullable<CommunicationChannelCRD['spec']['slack']>[number]]>([
+    ['a channel name with user ids', { channelId: '#general', workspaceId: 'T1', userIds: ['U1'] }],
+    ['user ids and no workspace', { channelId: 'C123', userIds: ['U1'] }],
+    ['an empty channel id', { channelId: '', userIds: ['U1'] }],
+    ['no users', { channelId: 'C123', workspaceId: 'T1' }],
+    ['a blank user id', { channelId: 'C123', workspaceId: 'T1', userIds: [' '] }],
+    ['a blank user name', { channelId: 'C123', userNames: [''] }],
+    ['a user name', { channelId: '#general', userNames: ['alice'] }],
+  ])('does not check an entry with %s', async (_, stored) => {
     const { ChannelReader } = await import('../src/main')
     const reader = new ChannelReader({
       rpcClient: { healthCheck: vi.fn().mockResolvedValue(true) } as never,
     })
+    const channel: CommunicationChannelCRD = {
+      name: 'slack-stored-list',
+      namespace: 'channels',
+      spec: { hostRef: 'h', slackSettings: { workspaceId: 'T1' }, slack: [stored] },
+    }
 
+    expect(() => reader.validateChannelConfig(channel)).not.toThrow()
+    // The Teams entries of the same channel, checked after Slack, are still refused.
     expect(() =>
       reader.validateChannelConfig({
-        name: 'slack-by-name',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'h',
-          slack: [{ channelId: '#general', workspaceId: 'T123', userIds: ['U123'] }],
-        },
+        ...channel,
+        spec: { ...channel.spec, teams: [{ channelId: '', tenantId: 'tenant-1' }] },
       })
-    ).toThrow(/stable Slack channel ID/)
-
-    expect(() =>
-      reader.validateChannelConfig({
-        name: 'slack-missing-workspace',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'h',
-          slack: [{ channelId: 'C123', userIds: ['U123'] }],
-        },
-      })
-    ).toThrow(/workspaceId/)
-  })
-
-  it('keeps legacy Slack username allowlists schema-compatible for non-workflow chat', async () => {
-    const { ChannelReader } = await import('../src/main')
-    const reader = new ChannelReader({
-      rpcClient: { healthCheck: vi.fn().mockResolvedValue(true) } as never,
-    })
-
-    expect(() =>
-      reader.validateChannelConfig({
-        name: 'slack-legacy-by-name',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'h',
-          slack: [{ channelId: '#general', userNames: ['alice'] }],
-        },
-      })
-    ).not.toThrow()
+    ).toThrow(/Teams group\[0\].*channelId cannot be empty/)
   })
 })
 

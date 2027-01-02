@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { adapterTestChannel, channelCredentials } from '../src/testSupport/channelAdapterBinding'
 import type { Attachment, ChannelAdapter } from '../src/types'
 
 // Provider clients with no network, so the real adapters run under the reader.
@@ -6,6 +7,8 @@ const providers = vi.hoisted(() => ({
   slack: {
     postMessage: undefined as unknown as ReturnType<typeof vi.fn>,
     uploadV2: undefined as unknown as ReturnType<typeof vi.fn>,
+    /** The bot token of each post, in order. */
+    postTokens: [] as string[],
   },
   telegram: {
     sendMessage: undefined as unknown as ReturnType<typeof vi.fn>,
@@ -15,12 +18,18 @@ const providers = vi.hoisted(() => ({
 }))
 
 vi.mock('@slack/web-api', () => ({
-  WebClient: vi.fn().mockImplementation(function () {
+  WebClient: vi.fn().mockImplementation(function (token: string) {
     return {
       auth: {
         test: vi.fn().mockResolvedValue({ user: 'bot', user_id: 'U_BOT', team_id: 'T123' }),
       },
-      chat: { postMessage: providers.slack.postMessage, update: vi.fn() },
+      chat: {
+        postMessage: (args: unknown) => {
+          providers.slack.postTokens.push(token)
+          return providers.slack.postMessage(args)
+        },
+        update: vi.fn(),
+      },
       files: { uploadV2: providers.slack.uploadV2 },
     }
   }),
@@ -106,6 +115,7 @@ beforeEach(() => {
   let ids = 0
   providers.slack.postMessage = vi.fn(async () => ({ ok: true, ts: `1710000000.00000${++ids}` }))
   providers.slack.uploadV2 = vi.fn(async () => ({ ok: true }))
+  providers.slack.postTokens.length = 0
   providers.telegram.sendMessage = vi.fn(async () => ({ message_id: ++ids }))
   providers.telegram.sendPhoto = vi.fn(async () => ({ message_id: ++ids }))
   providers.telegram.sendDocument = vi.fn(async () => ({ message_id: ++ids }))
@@ -484,6 +494,52 @@ describe('scheduled results on Slack', () => {
       expect(slackPosts()).toEqual([runErrorText(true)])
       expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
     })
+  })
+})
+
+describe('a Slack result whose job was stored without its channel', () => {
+  /** Polls once with two Slack apps; the second one's channel lists `C0LISTED`. */
+  async function deliverFrom(channelId: string) {
+    const channels = [
+      adapterTestChannel('slack', 'app-a'),
+      adapterTestChannel('slack', 'app-b', {
+        spec: { slack: [{ channelId: 'C0LISTED', workspaceId: 'T123', userIds: ['U1'] }] },
+      }),
+    ]
+    const result = scheduled('slack', 'All good.')
+    const rpc = {
+      getBaseUrl: () => 'http://mcp-host.test',
+      getCronResults: vi.fn(async () => [{ ...result, origin: { ...result.origin, channelId } }]),
+      acknowledgeCronResult: vi.fn(async () => undefined),
+    }
+    const reader = new ChannelReader({
+      rpcClient: rpc as never,
+      notificationDeliveryClient: null,
+      channels,
+    })
+    await reader.initializeAdapters(channelCredentials(channels))
+    await (reader as unknown as { pollCronResults(): Promise<void> }).pollCronResults()
+    expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    expect(providers.slack.postMessage.mock.calls.map(call => call[0])).toEqual([
+      expect.objectContaining({ channel: channelId, text: 'All good.' }),
+    ])
+    return providers.slack.postTokens
+  }
+  const defaultAdapterWarnings = () =>
+    warns.mock.calls
+      .map((call: unknown[]) => String(call[0]))
+      .filter((line: string) => line.includes('using default adapter'))
+
+  it('goes out through the app whose channel lists the conversation', async () => {
+    expect(await deliverFrom('C0LISTED')).toEqual(['fixture-slack-bot-token-app-b'])
+    expect(defaultAdapterWarnings()).toEqual([])
+  })
+
+  it('goes out through the default app, with a warning, when no channel lists it', async () => {
+    expect(await deliverFrom('C0UNLISTED')).toEqual(['fixture-slack-bot-token-app-a'])
+    expect(defaultAdapterWarnings()).toEqual([
+      '[Main] No slack adapter key for runtime channel C0UNLISTED; using default adapter',
+    ])
   })
 })
 

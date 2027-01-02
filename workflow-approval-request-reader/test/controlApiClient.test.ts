@@ -105,9 +105,9 @@ describe('canApprove', () => {
 describe('resolveCommunicationChannelRef', () => {
   it('returns null when control-api is not configured', async () => {
     const result = await resolveCommunicationChannelRef(cfg({ controlApiToken: '' }), {
-      medium: 'slack',
-      providerWorkspaceId: 'T123',
-      providerChannelId: 'D123',
+      medium: 'teams',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: 'conversation-1',
     })
     expect(result).toBeNull()
   })
@@ -116,21 +116,21 @@ describe('resolveCommunicationChannelRef', () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ communicationChannelRef: 'channels/slack-a' }),
+      json: async () => ({ communicationChannelRef: 'channels/teams-a' }),
     })
     vi.stubGlobal('fetch', fetchMock)
 
     const result = await resolveCommunicationChannelRef(cfg(), {
-      medium: 'slack',
-      providerWorkspaceId: 'T123',
-      providerChannelId: 'D123',
+      medium: 'teams',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: 'conversation-1',
     })
 
-    expect(result).toEqual({ ok: true, communicationChannelRef: 'channels/slack-a' })
+    expect(result).toEqual({ ok: true, communicationChannelRef: 'channels/teams-a' })
     const [url, init] = fetchMock.mock.calls[0]!
     expect(String(url)).toContain('/api/v1/internal/workflow-approval-reader/channel-ref')
-    expect(String(url)).toContain('providerWorkspaceId=T123')
-    expect(String(url)).toContain('providerChannelId=D123')
+    expect(String(url)).toContain('providerWorkspaceId=tenant-1')
+    expect(String(url)).toContain('providerChannelId=conversation-1')
     const headers = init!.headers as Record<string, string>
     expect(headers['x-service-token']).toBe('workflow-approval-reader')
   })
@@ -147,9 +147,9 @@ describe('resolveCommunicationChannelRef', () => {
 
     await expect(
       resolveCommunicationChannelRef(cfg(), {
-        medium: 'slack',
-        providerWorkspaceId: 'T123',
-        providerChannelId: 'D123',
+        medium: 'teams',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: 'conversation-1',
       })
     ).resolves.toEqual({ ok: false, error: 'communication_channel_ambiguous' })
   })

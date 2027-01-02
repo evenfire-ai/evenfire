@@ -6,9 +6,9 @@
  * `confirmSlackLinkSession`) and the approval reader builds in
  * `workflow-approval-request-reader/src/mcpHostClient.ts` (`submitMcpHostEnrollment`).
  * The Teams metadata values are those the reader extracts from a Teams channel
- * activity in `workflow-approval-request-reader/test/decisionHandler.test.ts`;
- * the Slack title has the `#<channel name>` form of
- * `workflow-approval-request-reader/src/decisionHandler.ts`.
+ * activity in `workflow-approval-request-reader/test/decisionHandler.test.ts`.
+ * No Slack producer reads the channel type or title: channel-reader sends both
+ * as null. A channel-reader of an earlier version still sends the values.
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
@@ -61,8 +61,6 @@ const slackProducerBody = {
   providerUserId: 'U123',
   providerWorkspaceId: 'T123',
   providerChannelId: 'C123',
-  providerChannelType: 'channel',
-  providerChannelTitle: '#general',
   communicationChannelRef: 'channels/slack-fixture',
 }
 
@@ -107,18 +105,36 @@ describe('link-confirm route channel metadata', () => {
     expect(Object.keys(forwarded).sort()).toEqual(Object.keys(teamsProducerBody).sort())
   })
 
-  it('forwards the Slack channel title the channel-reader confirm body carries', async () => {
-    const { captured, handler } = await confirm(slackProducerBody)
+  const noMetadata = { providerChannelType: null, providerChannelTitle: null }
+  const earlierReaderMetadata = {
+    providerChannelType: 'channel',
+    providerChannelTitle: '#general',
+  }
+  it.each([
+    ['absent', slackProducerBody, noMetadata],
+    ['null', { ...slackProducerBody, ...noMetadata }, noMetadata],
+    [
+      'sent by an earlier channel-reader',
+      { ...slackProducerBody, ...earlierReaderMetadata },
+      earlierReaderMetadata,
+    ],
+  ])(
+    'confirms a Slack link whose channel type and title are %s',
+    async (_name, body, forwardedMetadata) => {
+      const { captured, handler } = await confirm(body)
 
-    expect(captured.statusCode).toBe(200)
-    // Witness: the route reached the confirm handler.
-    expect(handler).toHaveBeenCalledTimes(1)
-    const forwarded = handler.mock.calls[0][0]
-    expect(forwarded).toHaveProperty('providerChannelTitle', '#general')
-    for (const key of Object.keys(slackProducerBody)) expect(forwarded).toHaveProperty(key)
-    expect(forwarded).toHaveProperty('providerTeamId', null)
-    expect(forwarded).toHaveProperty('providerTeamsChannelId', null)
-  })
+      expect(captured.statusCode).toBe(200)
+      expect(captured.jsonBody).toEqual({ ok: true })
+      expect(handler).toHaveBeenCalledTimes(1)
+      expect(handler).toHaveBeenCalledWith({
+        ...slackProducerBody,
+        ...forwardedMetadata,
+        providerTeamId: null,
+        providerTeamsChannelId: null,
+        serviceUrl: null,
+      })
+    }
+  )
 
   it('forwards null metadata when the body has none, and still reaches the handler', async () => {
     const { captured, handler } = await confirm(readerDirectBody)

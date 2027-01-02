@@ -105,6 +105,7 @@ import type {
 } from '../../src/services/tracing/adminOperationService.js'
 import { addTelegramTargetAssociation } from '../../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { CLERUM_GROUP, CLERUM_VERSION, type ClerumResourceType } from '../../src/types.js'
+import { withPersonHoldingAgent } from './personWithAgent.js'
 
 /** An object as the apiserver stores it. */
 export type HarnessObject = {
@@ -794,26 +795,42 @@ export async function seedConfirmedTelegramChannel(
       `hostRouteHarness: CommunicationChannel ${channelName} create answered ${created.status}`
     )
   }
-  await addTelegramTargetAssociation(
-    harness.gateway as never,
-    {
-      id: `telegram:${channelName}`,
-      medium: 'telegram',
-      agentName: hostName,
-      channelName,
-      channelNamespace: config.communicationChannelsNamespace,
-      botLabel: 'Release bot',
-      botUsername: null,
-      botDeepLink: null,
-      replyOnlyWhenMentioned: false,
-      status: 'ready',
-    },
-    {
-      userId: 'user-1',
-      providerUserId: 'telegram-user-1',
-      providerChannelId: '-1001234567890',
-      providerChannelType: 'group',
-      providerChannelTitle: 'Release room',
-    }
+  // The credentials and settings saves of an operator make the channel ready.
+  await harness.gateway.mutateResource(
+    'communicationchannels',
+    channelName,
+    current => ({
+      spec: {
+        ...current.spec,
+        access: { mode: 'members', users: ['user-1'], teams: [] },
+        credentialsSecretRef: { name: `cc-${channelName}-credentials` },
+        telegramSettings: { botHandle: '@release_bot' },
+      },
+    }),
+    config.communicationChannelsNamespace
+  )
+  await withPersonHoldingAgent(hostName, () =>
+    addTelegramTargetAssociation(
+      harness.gateway as never,
+      {
+        id: `telegram:${channelName}`,
+        medium: 'telegram',
+        agentName: hostName,
+        channelName,
+        channelNamespace: config.communicationChannelsNamespace,
+        botLabel: 'Release bot',
+        botUsername: null,
+        botDeepLink: null,
+        replyOnlyWhenMentioned: false,
+        status: 'ready',
+      },
+      {
+        userId: 'user-1',
+        providerUserId: 'telegram-user-1',
+        providerChannelId: '-1001234567890',
+        providerChannelType: 'group',
+        providerChannelTitle: 'Release room',
+      }
+    )
   )
 }

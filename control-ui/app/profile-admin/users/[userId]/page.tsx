@@ -82,6 +82,8 @@ const USER_TAB_LABELS: Record<UserTab, string> = {
   agents: 'Agents',
 }
 
+const CONTACT_ONLY_HINT = 'Contact information only: it links no account and gives no access.'
+
 function parseUserTab(value: string | undefined): UserTab {
   if (value === 'contexts') return 'agents'
   return USER_TABS.includes(value as UserTab) ? (value as UserTab) : 'contact'
@@ -711,6 +713,7 @@ export default function UserDetailsPage() {
     placeholder,
     values,
     newValue,
+    hint,
   }: {
     id: string
     label: string
@@ -719,6 +722,7 @@ export default function UserDetailsPage() {
     placeholder: string
     values: string[]
     newValue: string
+    hint: string | null
   }) {
     const lowerCase = id === 'contact-emails-input'
     return (
@@ -769,8 +773,14 @@ export default function UserDetailsPage() {
             }}
             placeholder={placeholder}
             value={newValue}
+            aria-describedby={hint ? `${id}-hint` : undefined}
           />
         </div>
+        {hint ? (
+          <p className="cu-field__hint" id={`${id}-hint`}>
+            {hint}
+          </p>
+        ) : null}
       </div>
     )
   }
@@ -801,9 +811,7 @@ export default function UserDetailsPage() {
     >
       {activeTab === 'contact' && (
         <>
-          <p className="cu-muted cu-detail-section-copy">
-            Primary email and channel identifiers used for routing.
-          </p>
+          <p className="cu-muted cu-detail-section-copy">Primary email and contact details.</p>
 
           <div className="cu-form-stack">
             <div className="cu-field">
@@ -828,11 +836,13 @@ export default function UserDetailsPage() {
               <strong>
                 {slackHandlesDraft.length > 0 ? slackHandlesDraft.join(', ') : 'None'}
               </strong>
+              <p className="cu-field__hint">{CONTACT_ONLY_HINT}</p>
             </div>
 
             <div className="cu-field" style={{ marginBottom: 0 }}>
               <div className="cu-field__label">Telegram IDs</div>
               <strong>{telegramIdsDraft.length > 0 ? telegramIdsDraft.join(', ') : 'None'}</strong>
+              <p className="cu-field__hint">{CONTACT_ONLY_HINT}</p>
             </div>
           </div>
 
@@ -1478,6 +1488,7 @@ export default function UserDetailsPage() {
             onNewValueChange: setNewContactEmail,
             placeholder: 'Add email and press Enter',
             values: contactEmailsInput,
+            hint: null,
           })}
           {renderContactChannelEditor({
             id: 'contact-slack-input',
@@ -1487,6 +1498,7 @@ export default function UserDetailsPage() {
             onNewValueChange: setNewSlackHandle,
             placeholder: 'Add handle and press Enter',
             values: slackHandlesInput,
+            hint: CONTACT_ONLY_HINT,
           })}
           {renderContactChannelEditor({
             id: 'contact-telegram-input',
@@ -1496,6 +1508,7 @@ export default function UserDetailsPage() {
             onNewValueChange: setNewTelegramId,
             placeholder: 'Add ID and press Enter',
             values: telegramIdsInput,
+            hint: CONTACT_ONLY_HINT,
           })}
         </div>
       </SimpleEditDialog>

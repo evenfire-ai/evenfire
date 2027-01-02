@@ -40,8 +40,6 @@ export type SlackEnrollmentHandoff = {
   providerUserId: string
   providerWorkspaceId: string
   providerChannelId: string
-  providerChannelType?: string | null
-  providerChannelTitle?: string | null
   providerEventId?: string | null
   providerMessageTs?: string | null
   responseThreadTs?: string | null

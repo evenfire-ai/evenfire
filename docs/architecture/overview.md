@@ -153,9 +153,9 @@ spec:
   email:
     - channelId: 'INBOX'
       emails: ['alice@example.com'] # Authorized email addresses
-  slack:
-    - channelId: 'C01234567' # Slack channel ID or name
-      userNames: ['@john', '@jane'] # Authorized Slack usernames
+  slackSettings:
+    workspaceId: 'T0123456789' # Slack workspace ID
+    botHandle: 'Evenfire' # Slack App name
 ```
 
 **Watched by**: channel-reader (filters by `hostRef`)
@@ -165,9 +165,9 @@ spec:
 - `hostRef` (required) - Associates this channel with a specific Host CRD
 - `telegram[].userIds` - Telegram numeric user IDs allowed to interact
 - `email[].emails` - Email addresses allowed to send messages
-- `slack[].userNames` - Slack usernames allowed to interact
+- `slackSettings` - Slack app settings; `workspaceId` or `botHandle` turns Slack on. Slack conversations are not listed
 
-On Telegram, Slack and Teams these lists do not admit anyone by themselves. The sender must also be linked to an Evenfire user who may use the channel, which `spec.access` and the agent's grants decide. See [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
+On Telegram and Teams the listed conversations do not admit anyone by themselves. There and on Slack, the sender must also be linked to an Evenfire user who may use the channel, which `spec.access` and the agent's grants decide. See [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
 
 ---
 

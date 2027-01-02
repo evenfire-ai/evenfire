@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
@@ -15,6 +14,10 @@ import { extractK8sStatus } from './resourceServiceHelpers.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import { slackAuthTest } from './slackAuthTest.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
+import {
+  type TargetAssociationRefusal,
+  targetAssociationRefusal,
+} from './workflowApprovalMediumTargetAssociationCheck.js'
 
 const log = rootLogger.child({ service: 'workflow_approval_medium_slack' })
 
@@ -63,8 +66,6 @@ export type SlackIdentity = {
   providerUserId: string
   providerWorkspaceId: string
   providerChannelId: string
-  providerChannelType?: string | null
-  providerChannelTitle?: string | null
 }
 
 const SLACK_WORKSPACE_ID_RE = /^T[A-Z0-9]+$/
@@ -85,19 +86,6 @@ function optionalString(value: unknown): string | null {
   return normalized ? normalized : null
 }
 
-function normalizeStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  const seen = new Set<string>()
-  const items: string[] = []
-  for (const raw of value) {
-    const normalized = String(raw ?? '').trim()
-    if (!normalized || seen.has(normalized)) continue
-    seen.add(normalized)
-    items.push(normalized)
-  }
-  return items
-}
-
 function normalizeSlackGroups(value: unknown): SlackGroup[] {
   if (!Array.isArray(value)) return []
   return value
@@ -114,25 +102,18 @@ function slackSettings(channel: CommunicationChannelResource): Record<string, un
 }
 
 function workspaceIdForChannel(channel: CommunicationChannelResource): string | null {
-  const settingsWorkspaceId = optionalString(slackSettings(channel).workspaceId)
-  if (settingsWorkspaceId) return settingsWorkspaceId
-  for (const group of normalizeSlackGroups(channel.spec?.slack)) {
-    const workspaceId = optionalString(group.workspaceId)
-    if (workspaceId) return workspaceId
-  }
-  return null
+  return optionalString(slackSettings(channel).workspaceId)
 }
 
 /**
- * Whether a channel serves Slack: a non-empty `spec.slack`, or any Slack
- * setting present. Wider than the admin route's provider test, which ignores a
- * channel holding only Slack settings, the deprecated `replyOnlyWhenMentioned`
- * included. The one-app-per-channel startup report
- * (`runSlackSharedWorkspaceStartupCheck`) uses this test, so a channel that
- * verification accepts is always counted.
+ * Whether a channel serves Slack: any Slack setting present. The conversation
+ * list that earlier versions stored in `spec.slack` does not count. Unlike the
+ * admin route's provider test, this one also counts a channel that holds only
+ * reply settings, the deprecated `replyOnlyWhenMentioned` included. The
+ * one-app-per-channel startup report (`runSlackSharedWorkspaceStartupCheck`)
+ * uses this test, so a channel that verification accepts is always counted.
  */
 export function hasSlackProviderEnabled(channel: CommunicationChannelResource): boolean {
-  if (normalizeSlackGroups(channel.spec?.slack).length > 0) return true
   const settings = slackSettings(channel)
   return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
     key => settings[key] !== undefined
@@ -404,88 +385,46 @@ export async function resolveSlackCommunicationChannelTarget(params: {
 }
 
 /**
- * Stores the confirmed conversation on the channel. The item built here keeps the
- * `confirmedAt` of the stored item when it has one. The function returns no
- * mutation when the built item equals the stored one apart from `confirmedAt` and
- * the settings are equal. That skip never applies to an item read from a cluster:
- * the `spec.slack[]` item schema (charts/clerum-crds/crds/communicationchannel.yaml)
- * does not declare `confirmedByUserId` or `confirmedAt`, so the API server prunes
- * both. The stored item never carries `confirmedByUserId`, never equals the item
- * built here, and a replace is sent on every confirmation. When those two fields
- * are the only difference from the stored spec, that replace leaves the stored
- * spec unchanged once pruned.
+ * Stores the confirmed workspace on a channel that has none in its Slack
+ * settings. A channel that stores a workspace, this one or another, is not
+ * written. Neither is one that no longer takes this confirmation, and the
+ * reason is returned: reply settings alone do not make a Slack channel, because
+ * the workspace written here would turn Slack back on.
  */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,
   target: SlackApprovalTarget,
   identity: SlackIdentity & { userId: string }
-): Promise<void> {
+): Promise<TargetAssociationRefusal | null> {
   if (target.providerWorkspaceId && identity.providerWorkspaceId !== target.providerWorkspaceId) {
     throw new Error('slack_workspace_mismatch')
   }
-  const confirmedAt = new Date().toISOString()
+  let refusal: TargetAssociationRefusal | null = null
   await gateway.mutateResource(
     'communicationchannels',
     target.channelName,
-    current => {
-      const spec = {
-        ...(current.spec ?? {}),
-      } as Record<string, unknown>
-      const settings =
-        spec.slackSettings &&
-        typeof spec.slackSettings === 'object' &&
-        !Array.isArray(spec.slackSettings)
-          ? (spec.slackSettings as Record<string, unknown>)
-          : {}
-      const groups = normalizeSlackGroups(spec.slack)
-      const nextGroups = [...groups]
-      const existingIndex = nextGroups.findIndex(
-        group =>
-          group.channelId === identity.providerChannelId &&
-          group.workspaceId === identity.providerWorkspaceId
-      )
-      const existing = existingIndex >= 0 ? nextGroups[existingIndex]! : null
-      const userIds = new Set(normalizeStringArray(existing?.userIds))
-      userIds.add(identity.providerUserId)
-      const nextGroup: SlackGroup = {
-        ...(existing ?? {}),
-        channelId: identity.providerChannelId,
-        workspaceId: identity.providerWorkspaceId,
-        ...(identity.providerChannelType ? { conversationType: identity.providerChannelType } : {}),
-        ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
-        userIds: [...userIds],
-        confirmedByUserId: identity.userId,
-        confirmedAt: existing?.confirmedAt ?? confirmedAt,
-      }
-      const nextSettings = {
-        ...settings,
-        workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
-      }
-      if (
-        existing &&
-        isDeepStrictEqual(
-          { ...nextGroup, confirmedAt: undefined },
-          { ...existing, confirmedAt: undefined }
-        ) &&
-        isDeepStrictEqual(nextSettings, settings)
-      ) {
-        return null
-      }
-      if (existingIndex >= 0) {
-        nextGroups[existingIndex] = nextGroup
-      } else {
-        nextGroups.push(nextGroup)
-      }
+    async current => {
+      refusal = null
+      const settings = slackSettings(current)
+      if (optionalString(settings.workspaceId)) return null
+      refusal = await targetAssociationRefusal({
+        spec: current.spec,
+        target: optionalString(settings.botHandle) ? projectTarget(current) : null,
+        checkedTarget: target,
+        userId: identity.userId,
+        receiving: { medium: 'slack', providerScopeId: identity.providerWorkspaceId },
+      })
+      if (refusal) return null
       return {
         spec: {
-          ...spec,
-          slackSettings: nextSettings,
-          slack: nextGroups,
+          ...current.spec,
+          slackSettings: { ...settings, workspaceId: identity.providerWorkspaceId },
         },
       }
     },
     target.channelNamespace
   )
+  return refusal
 }
 
 export async function removeSlackAssociations(params: {

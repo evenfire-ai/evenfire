@@ -267,6 +267,24 @@ describe('decisionHandler', () => {
     })
   })
 
+  it('leaves the channel name of a Slack link click out of the enrollment', () => {
+    expect(
+      normalizeSlackActionEnrollment({
+        type: 'block_actions',
+        actions: [{ value: 'workflow_approval_link:123456' }],
+        user: { id: 'U123' },
+        team: { id: 'T123' },
+        channel: { id: 'C123', name: 'general', type: 'channel' },
+      })
+    ).toEqual({
+      medium: 'slack',
+      nonce: '123456',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'C123',
+    })
+  })
+
   it('uses the stable Teams channel id for enrollment and keeps the thread id for replies', () => {
     const result = normalizeProviderEnrollment('teams', {
       type: 'message',

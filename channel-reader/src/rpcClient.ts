@@ -1188,8 +1188,6 @@ export class RPCClient {
     providerUserId: string
     providerWorkspaceId: string
     providerChannelId: string
-    providerChannelType?: string | null
-    providerChannelTitle?: string | null
     providerTarget: ProviderTargetIdentity
   }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string; refused: boolean }> {
     const communicationChannelRef =
@@ -1213,8 +1211,6 @@ export class RPCClient {
           providerUserId: params.providerUserId,
           providerWorkspaceId: params.providerWorkspaceId,
           providerChannelId: params.providerChannelId,
-          providerChannelType: params.providerChannelType ?? null,
-          providerChannelTitle: params.providerChannelTitle ?? null,
           communicationChannelRef,
         }),
       }

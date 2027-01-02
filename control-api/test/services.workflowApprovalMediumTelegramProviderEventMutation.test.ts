@@ -53,7 +53,7 @@ async function seedTelegramChannel(gateway: MockGateway) {
       metadata: { name: 'agent-a-telegram' },
       spec: {
         hostRef: 'agent-a',
-        access: { users: ['user-1'], teams: [] },
+        access: { users: ['user-1', 'user-2'], teams: [] },
         credentialsSecretRef: { name: 'agent-a-credentials' },
         telegram: [{ channelId: 'seed-chat', chatType: 'private', userIds: ['seed-user'] }],
       },

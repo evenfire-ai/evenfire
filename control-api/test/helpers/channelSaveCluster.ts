@@ -11,7 +11,7 @@ import { ResourceService } from '../../src/services/resourceService.js'
 type Spec = Record<string, unknown>
 type Metadata = { name: string; namespace: string; uid: string; resourceVersion: string }
 type Stored = { metadata: Metadata; spec: Spec }
-type Operation = 'create' | 'replace' | 'delete' | 'deleteSecret'
+type Operation = 'get' | 'create' | 'replace' | 'delete' | 'deleteSecret'
 type Moment = 'before' | 'after'
 type Hook = () => void | Promise<void>
 
@@ -25,14 +25,15 @@ export function kubernetesError(status: number, message: string): ApiException<u
  * resources router, so a save goes through its reads, its resourceVersion check
  * and its conflict handling. A hook runs once, just before or just after an
  * operation is applied: throwing before it is a refused write, and throwing
- * after it is a write whose answer was lost.
+ * after it is a write whose answer was lost. With `skip`, it lets that many
+ * operations of its kind pass first.
  */
 export function channelSaveCluster(options: { adminSub?: string } = {}) {
   const adminSub = options.adminSub ?? randomUUID()
   const objects = new Map<string, Stored>()
   const secrets = new Map<string, { uid: string; data: Record<string, string> }>()
   const calls: string[] = []
-  const hooks: Array<{ operation: Operation; moment: Moment; run: Hook }> = []
+  const hooks: Array<{ operation: Operation; moment: Moment; run: Hook; skip: number }> = []
   let revision = 0
   let crdHasAccessMode = true
 
@@ -58,7 +59,12 @@ export function channelSaveCluster(options: { adminSub?: string } = {}) {
   }
   const runHook = async (operation: Operation, moment: Moment): Promise<void> => {
     const index = hooks.findIndex(hook => hook.operation === operation && hook.moment === moment)
-    if (index >= 0) await hooks.splice(index, 1)[0]!.run()
+    if (index < 0) return
+    if (hooks[index]!.skip > 0) {
+      hooks[index]!.skip -= 1
+      return
+    }
+    await hooks.splice(index, 1)[0]!.run()
   }
   const apply = async <T>(operation: Operation, name: string, work: () => T): Promise<T> => {
     calls.push(`${operation} ${name}`)
@@ -74,10 +80,8 @@ export function channelSaveCluster(options: { adminSub?: string } = {}) {
     body?: Stored & { preconditions?: Metadata }
   }
   const customApi = {
-    getNamespacedCustomObject: async ({ plural, name }: ObjectRequest) => {
-      calls.push(`get ${label(plural, name)}`)
-      return structuredClone(find(plural, name))
-    },
+    getNamespacedCustomObject: ({ plural, name }: ObjectRequest) =>
+      apply('get', label(plural, name), () => structuredClone(find(plural, name))),
     listNamespacedCustomObject: async ({ plural }: { plural: string }) => ({
       metadata: {},
       items: [...objects.entries()]
@@ -148,10 +152,11 @@ export function channelSaveCluster(options: { adminSub?: string } = {}) {
 
   return {
     adminSub,
+    gateway: gateway as unknown as K8sGateway,
     /** Every call that reached Kubernetes, in order, as `<operation> <name>`. */
     calls,
-    on(operation: Operation, moment: Moment, run: Hook) {
-      hooks.push({ operation, moment, run })
+    on(operation: Operation, moment: Moment, run: Hook, { skip = 0 }: { skip?: number } = {}) {
+      hooks.push({ operation, moment, run, skip })
     },
     /** Hooks that no operation has reached yet. */
     pendingHooks: () => hooks.map(hook => `${hook.moment} ${hook.operation}`),
@@ -171,6 +176,10 @@ export function channelSaveCluster(options: { adminSub?: string } = {}) {
     },
     spec(name: string): Spec | undefined {
       return structuredClone(objects.get(`communicationchannels/${name}`)?.spec)
+    },
+    /** The resourceVersion of the stored channel: every write changes it. */
+    version(name: string): string | undefined {
+      return objects.get(`communicationchannels/${name}`)?.metadata.resourceVersion
     },
     secret: (name: string) => secrets.get(name)?.data,
     app(): express.Express {

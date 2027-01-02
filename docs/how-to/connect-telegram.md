@@ -112,6 +112,29 @@ both agents in their private chats. Workflow approvals are different. In a
 private chat you can decide them only with the bot you linked last. To decide
 them with the first bot again, link it again with a new code.
 
+**If the channel changed meanwhile,** the code is refused. Before it stores the
+conversation, control-api checks that the channel still uses Telegram and that you
+can still use it. If not, the bot replies
+`Verification failed. Check that the code is active and try again.` and nobody is
+linked. The code stays valid until it expires.
+
+### Conversations on the channel page
+
+The channel's page in the Control UI lists the chats where someone confirmed a
+code. Apart from link codes, the bot reads no other chat. When you delete a
+conversation, the bot stops answering everyone in that chat, and approvals in it
+are refused, until someone confirms a new code there. No one is unlinked and no
+one loses access to the channel.
+
+To stop one person, take away their access to the channel or its agent, or use
+**Revoke** on their page under **Users & Teams**, tab **Linked accounts**, which
+also
+[excludes them from Telegram](manage-users-and-teams.md#agent-access-through-external-channels).
+
+Someone can confirm a conversation while you edit the channel. A save keeps it,
+except when the save turns Telegram off: then the save is refused, and you reload
+the page and delete that conversation too.
+
 ## Approvals over Telegram
 
 A Telegram session runs at `allow_all` unless the Host's ceiling or the

@@ -249,6 +249,33 @@ describe('edit communication channel: status poll and other reads', () => {
     expect(screen.getByLabelText(/Telegram bot handle/)).toHaveValue('@stored_bot')
   })
 
+  it('a poll with newer settings does not move the base that a save sends', async () => {
+    await renderEditor()
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), {
+      target: { value: '@new_bot' },
+    })
+    await tick()
+    await answer(1, {
+      item: {
+        ...channel('telegram-alerts', '@other_bot'),
+        status: {
+          conditions: [{ type: 'SecretResolved', status: 'True', reason: 'SecretFound' }],
+        },
+      },
+    })
+    // Witness: the page took the status of that poll.
+    expect(screen.getByText('Credentials ready')).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await flush()
+
+    expect(writes).toEqual([`PUT ${CHANNEL_PATH}`])
+    const put = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === 'PUT')!
+    const body = JSON.parse(String(put[1]!.body))
+    expect(body.spec.telegramSettings.botHandle).toBe('@new_bot')
+    expect(body.settingsBase).toEqual({ telegramSettings: { botHandle: '@ops_bot' } })
+  })
+
   it('a tick during the page load does not discard its credentials status', async () => {
     render(
       <ToastProvider>

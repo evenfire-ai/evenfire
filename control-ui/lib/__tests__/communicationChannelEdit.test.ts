@@ -16,6 +16,7 @@ import {
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
+  hasSlackConfig,
   hasSlackProviderConfig,
   hasSlackSpecConfig,
 } from '../communicationChannelEdit'
@@ -145,22 +146,50 @@ describe('communication channel edit helpers', () => {
     expect(spec).not.toHaveProperty('slackSettings')
   })
 
+  it('carries a stored Slack list untouched and never reads it as a Slack provider', () => {
+    const group = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }
+    const item = channel({
+      metadata: {
+        name: 'slack-groups',
+        namespace: 'channels',
+        annotations: { 'clerum.io/slack-bot-label': 'Evenfire' },
+      },
+      spec: { hostRef: 'chatllm', slack: [group], teamsSettings: { appName: 'evenfire' } },
+    })
+    const draft = createCommunicationChannelDraft(item)
+
+    expect(hasSlackConfig({ ...draft, slackBotHandle: '' })).toBe(false)
+    expect(hasSlackProviderConfig(draft)).toBe(false)
+    expect(hasSlackSpecConfig(draft)).toBe(false)
+    const spec = buildCommunicationChannelSpec(draft, ACCESS)
+    expect(spec.slack).toEqual([group])
+    expect(spec).not.toHaveProperty('slackSettings')
+    // Witness: the same channel is a Slack one as soon as it stores a workspace.
+    const withWorkspace = { ...draft, slackWorkspaceId: 'T1' }
+    expect(hasSlackConfig({ ...withWorkspace, slackBotHandle: '' })).toBe(true)
+    expect(buildCommunicationChannelSpec(withWorkspace, ACCESS)).toMatchObject({
+      slack: [group],
+      slackSettings: { workspaceId: 'T1' },
+    })
+  })
+
+  it('opens the tab of the configured provider, not of a leftover Slack list', () => {
+    const spec = {
+      hostRef: 'chatllm',
+      slack: [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }],
+      teamsSettings: { appName: 'evenfire' },
+    }
+
+    expect(communicationChannelInitialTab(channel({ spec }))).toBe('teams')
+    expect(
+      communicationChannelInitialTab(
+        channel({ spec: { ...spec, slackSettings: { workspaceId: 'T1' } } })
+      )
+    ).toBe('slack')
+  })
+
   it('a Slack provider keeps a label-only handle in the saved spec', () => {
     const label = { 'clerum.io/slack-bot-label': 'Evenfire' }
-    const group = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }
-
-    // Slack groups and the label, no stored handle.
-    const withGroups = createCommunicationChannelDraft(
-      channel({
-        metadata: { name: 'slack-groups', namespace: 'channels', annotations: label },
-        spec: { hostRef: 'chatllm', slack: [group] },
-      })
-    )
-    expect(withGroups.slackBotHandleFromAnnotation).toBe(true)
-    expect(hasSlackProviderConfig(withGroups)).toBe(true)
-    const groupsSpec = buildCommunicationChannelSpec(withGroups, ACCESS)
-    expect(groupsSpec.slack).toEqual([group])
-    expect(groupsSpec.slackSettings?.botHandle).toBe('Evenfire')
 
     // A stored workspace id and the label.
     const withWorkspace = createCommunicationChannelDraft(
@@ -229,7 +258,7 @@ describe('communication channel edit helpers', () => {
     expect(hasSlackSpecConfig(draft)).toBe(true)
     expect(hasSlackProviderConfig(draft)).toBe(false)
     const spec = buildCommunicationChannelSpec(draft, ACCESS)
-    expect(spec.slack).toEqual([])
+    expect(spec).not.toHaveProperty('slack')
     expect(spec.slackSettings).toEqual({
       botHandle: 'Evenfire',
       replyOnlyWhenMentioned: true,
@@ -289,7 +318,6 @@ describe('communication channel edit helpers', () => {
         users: ['user-1'],
         teams: [],
       },
-      slack: [],
       slackSettings: {
         botHandle: 'Eventfire Test App',
         replyOnlyWhenMentioned: false,

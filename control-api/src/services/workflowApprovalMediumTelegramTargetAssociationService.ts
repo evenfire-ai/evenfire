@@ -13,10 +13,15 @@ import {
   disableIdentityKeyOfAccount,
 } from './workflowApprovalMediumIdentityService.js'
 import { removeSlackAssociations } from './workflowApprovalMediumSlackVerificationService.js'
+import {
+  type TargetAssociationRefusal,
+  targetAssociationRefusal,
+} from './workflowApprovalMediumTargetAssociationCheck.js'
 import { removeTeamsAssociations } from './workflowApprovalMediumTeamsVerificationService.js'
 import {
   type TelegramApprovalTarget,
   listTelegramApprovalTargets,
+  projectTarget,
 } from './workflowApprovalMediumTelegramVerificationService.js'
 
 type CommunicationChannelResource = {
@@ -54,6 +59,8 @@ export type TelegramTargetAssociationMutation =
   | { changed: false }
   | { changed: true; previousGroup: TelegramGroup | null }
 
+export type TelegramTargetAssociationRefused = { refused: TargetAssociationRefusal }
+
 function optionalString(value: unknown): string | null {
   if (value === undefined || value === null) return null
   const normalized = String(value).trim()
@@ -84,7 +91,7 @@ function telegramSettings(value: unknown): { replyOnlyWhenMentioned?: boolean } 
 
 function groupForIdentity(
   spec: Record<string, unknown>,
-  identity: TelegramIdentity
+  identity: TelegramIdentity & { userId: string }
 ): TelegramGroup {
   const settings = telegramSettings(spec.telegramSettings)
   return {
@@ -93,7 +100,7 @@ function groupForIdentity(
     ...(settings.replyOnlyWhenMentioned ? { replyOnlyWhenMentioned: true } : {}),
     ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
     ...(identity.providerChannelHandle ? { handle: identity.providerChannelHandle } : {}),
-    confirmedByUserId: identity.userId || identity.providerUserId,
+    confirmedByUserId: identity.userId,
     confirmedAt: new Date().toISOString(),
   }
 }
@@ -126,22 +133,29 @@ function groupMatchesIdentity(group: TelegramGroup, identity: TelegramIdentity):
   )
 }
 
+/**
+ * Stores the confirmed conversation on the channel and returns what the write
+ * changed, for its rollback. A channel that no longer takes this confirmation is
+ * not written, and the reason is returned.
+ */
 export async function addTelegramTargetAssociation(
   gateway: K8sGateway,
   target: TelegramApprovalTarget,
-  identity: TelegramIdentity
-): Promise<TelegramTargetAssociationMutation> {
-  let mutation: TelegramTargetAssociationMutation = { changed: false }
+  identity: TelegramIdentity & { userId: string }
+): Promise<TelegramTargetAssociationMutation | TelegramTargetAssociationRefused> {
+  let mutation: TelegramTargetAssociationMutation | TelegramTargetAssociationRefused = {
+    changed: false,
+  }
   await gateway.mutateResource(
     'communicationchannels',
     target.channelName,
-    current => {
+    async current => {
       const spec = current.spec ?? {}
       const telegram = normalizeTelegramGroups(spec.telegram)
       const existingIndex = telegram.findIndex(group => groupMatchesIdentity(group, identity))
       const nextGroup = groupForIdentity(spec, identity)
-      if (existingIndex >= 0) {
-        const existing = telegram[existingIndex]!
+      const existing = telegram[existingIndex]
+      if (existing) {
         const alreadyAssociated =
           existing.chatType === nextGroup.chatType &&
           existing.confirmedByUserId === nextGroup.confirmedByUserId &&
@@ -152,6 +166,19 @@ export async function addTelegramTargetAssociation(
           mutation = { changed: false }
           return null
         }
+      }
+      const refused = await targetAssociationRefusal({
+        spec: current.spec,
+        target: projectTarget(current),
+        checkedTarget: target,
+        userId: identity.userId,
+        receiving: { medium: 'telegram', providerScopeId: null },
+      })
+      if (refused) {
+        mutation = { refused }
+        return null
+      }
+      if (existing) {
         mutation = { changed: true, previousGroup: cloneTelegramGroup(existing) }
         const next = telegram.map((group, index) =>
           // Re-verification keeps the confirmed-user row as the single approval source.

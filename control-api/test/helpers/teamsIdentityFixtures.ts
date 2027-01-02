@@ -106,6 +106,7 @@ export function slackFixtureChannel(
     name?: string
     hostRef?: string
     workspaceId?: string
+    botHandle?: string
     secretName?: string
     accessUsers?: string[]
     accessTeams?: string[]
@@ -118,7 +119,10 @@ export function slackFixtureChannel(
     spec: {
       hostRef: options.hostRef ?? TEAMS_FIXTURE.hostRef,
       credentialsSecretRef: { name: secretName },
-      slackSettings: { workspaceId: options.workspaceId ?? TEAMS_FIXTURE.slackWorkspaceId },
+      slackSettings: {
+        ...(options.botHandle ? { botHandle: options.botHandle } : {}),
+        workspaceId: options.workspaceId ?? TEAMS_FIXTURE.slackWorkspaceId,
+      },
       access: {
         users: options.accessUsers ?? [],
         teams: options.accessTeams ?? [],

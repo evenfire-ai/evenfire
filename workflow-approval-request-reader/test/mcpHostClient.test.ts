@@ -409,13 +409,13 @@ describe('mcp-host enrollment client routing', () => {
     })
   })
 
-  it('uses the platform-resolved CommunicationChannel ref for Slack enrollment', async () => {
+  it('uses the platform-resolved CommunicationChannel ref for Teams enrollment', async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
-        json: async () => ({ communicationChannelRef: 'channels/platform-slack' }),
+        json: async () => ({ communicationChannelRef: 'channels/platform-teams' }),
       } as Response)
       .mockResolvedValueOnce({
         ok: true,
@@ -433,10 +433,10 @@ describe('mcp-host enrollment client routing', () => {
         },
         {
           nonce: '123456',
-          medium: 'slack',
-          providerUserId: 'U123',
-          providerWorkspaceId: 'T123',
-          providerChannelId: 'D123',
+          medium: 'teams',
+          providerUserId: 'teams-user-1',
+          providerWorkspaceId: 'tenant-1',
+          providerChannelId: 'conversation-1',
         }
       )
     ).resolves.toEqual({ ok: true, account: { id: 'account-1' } })
@@ -445,7 +445,7 @@ describe('mcp-host enrollment client routing', () => {
       '/api/v1/internal/workflow-approval-reader/channel-ref'
     )
     const body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
-    expect(body.communicationChannelRef).toBe('channels/platform-slack')
+    expect(body.communicationChannelRef).toBe('channels/platform-teams')
   })
 
   it('uses the platform-resolved CommunicationChannel ref for Telegram enrollment', async () => {
@@ -518,10 +518,10 @@ describe('mcp-host enrollment client routing', () => {
         },
         {
           nonce: '123456',
-          medium: 'slack',
-          providerUserId: 'U123',
-          providerWorkspaceId: 'T123',
-          providerChannelId: 'D123',
+          medium: 'teams',
+          providerUserId: 'teams-user-1',
+          providerWorkspaceId: 'tenant-1',
+          providerChannelId: 'conversation-1',
         }
       )
     ).resolves.toEqual({

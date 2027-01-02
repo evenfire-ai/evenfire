@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { slackWebhookUrlForChannel, slackWebhookUrlForChannelName } from '../communicationChannels'
+import {
+  configuredCommunicationChannelProviders,
+  slackWebhookUrlForChannel,
+  slackWebhookUrlForChannelName,
+} from '../communicationChannels'
 
 /** The `{namespace, name}` the reader will decode back out of a target id. */
 function decodeTargetId(url: string): unknown {
@@ -16,6 +20,11 @@ const slackConfigured = {
   metadata: { name: 'slack-jose', namespace: 'channels' },
   spec: { slackSettings: { botHandle: 'Evenfire' } },
 }
+/** A channel stored with a Slack conversation and no Slack settings. */
+const slackListOnly = {
+  metadata: { name: 'old-slack-list', namespace: 'channels' },
+  spec: { slack: [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }] },
+}
 
 describe('slackWebhookUrlForChannel', () => {
   it('returns null for a channel with no Slack provider', () => {
@@ -26,13 +35,33 @@ describe('slackWebhookUrlForChannel', () => {
     expect(slackWebhookUrlForChannel(slackConfigured)).toContain('/webhooks/slack/')
   })
 
-  it('treats a confirmed conversation as Slack configured even with no settings', () => {
+  it('returns a URL for a stored Slack list only when Slack settings are present', () => {
+    expect(slackWebhookUrlForChannel(slackListOnly)).toBeNull()
     expect(
       slackWebhookUrlForChannel({
-        metadata: { name: 'x', namespace: 'channels' },
-        spec: { slack: [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }] },
+        ...slackListOnly,
+        spec: { ...slackListOnly.spec, slackSettings: { workspaceId: 'T1' } },
       })
     ).toContain('/webhooks/slack/')
+  })
+})
+
+describe('configuredCommunicationChannelProviders', () => {
+  it('reads Slack from its settings, and Telegram and Teams also from their conversations', () => {
+    const conversations = {
+      ...slackListOnly.spec,
+      telegram: [{ channelId: '1', chatType: 'private' as const }],
+      teams: [{ channelId: '19:fixture', tenantId: 'fixture-tenant' }],
+    }
+    expect(configuredCommunicationChannelProviders({ spec: conversations })).toEqual([
+      'telegram',
+      'teams',
+    ])
+    for (const slackSettings of [{ workspaceId: 'T1' }, { botHandle: 'Evenfire' }]) {
+      expect(
+        configuredCommunicationChannelProviders({ spec: { ...conversations, slackSettings } })
+      ).toEqual(['telegram', 'slack', 'teams'])
+    }
   })
 })
 

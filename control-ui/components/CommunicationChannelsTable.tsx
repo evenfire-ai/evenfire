@@ -37,10 +37,9 @@ import { IconRefresh } from './icons'
 function summary(item: CommunicationChannelItem): string {
   const spec = item.spec || {}
   const tg = Array.isArray(spec.telegram) ? spec.telegram.length : 0
-  const sl = Array.isArray(spec.slack) ? spec.slack.length : 0
   const tm = Array.isArray(spec.teams) ? spec.teams.length : 0
   const agent = typeof spec.hostRef === 'string' ? spec.hostRef : '-'
-  return `agent: ${agent} | telegram: ${tg}, slack: ${sl}, teams: ${tm}`
+  return `agent: ${agent} | telegram: ${tg}, teams: ${tm}`
 }
 
 /** The reader-credentials state of one channel, as text in a toned badge. */
@@ -129,7 +128,6 @@ export function CommunicationChannelsTable({
       const channelIds = [
         ...(spec.telegram || []).map(group => group.channelId || ''),
         ...(spec.email || []).map(group => group.channelId || ''),
-        ...(spec.slack || []).map(group => group.channelId || ''),
         ...(spec.teams || []).map(group => group.channelId || ''),
       ]
       return [key, spec.hostRef || '', summary(item), ...channelIds]

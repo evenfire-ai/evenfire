@@ -40,7 +40,7 @@ export function startExclusionCluster(): TeamsGatewayFake {
   const slackChannels = [
     { name: SLACK, workspaceId: WORKSPACE },
     { name: SLACK_ELSEWHERE, workspaceId: OTHER_WORKSPACE },
-    { name: SLACK_NO_WORKSPACE, workspaceId: '' },
+    { name: SLACK_NO_WORKSPACE, workspaceId: '', botHandle: 'evenfire-fixture' },
   ]
   const channels = [
     ...slackChannels.map(item =>

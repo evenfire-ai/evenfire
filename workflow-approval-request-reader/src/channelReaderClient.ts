@@ -198,8 +198,6 @@ export async function handoffSlackEnrollmentToChannelReader(
     providerUserId: enrollment.providerUserId,
     providerWorkspaceId: enrollment.providerWorkspaceId,
     providerChannelId: enrollment.providerChannelId,
-    providerChannelType: enrollment.providerChannelType ?? null,
-    providerChannelTitle: enrollment.providerChannelTitle ?? null,
     providerEventId: enrollment.providerEventId ?? null,
     providerMessageTs: providerMessageTs ?? null,
     responseThreadTs,

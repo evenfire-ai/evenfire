@@ -16,17 +16,11 @@ function typeLabel(conversation: CommunicationChannelConversation): string {
   if (conversation.conversationType === 'personal') return 'Personal chat'
   if (conversation.conversationType === 'groupChat') return 'Group chat'
   if (conversation.conversationType === 'channel') return 'Channel'
-  if (conversation.conversationType === 'private_channel') return 'Private channel'
-  if (conversation.conversationType === 'im') return 'Direct message'
-  if (conversation.conversationType === 'mpim') return 'Group direct message'
-  if (conversation.provider === 'teams') return 'Teams conversation'
-  return conversation.provider === 'telegram' ? 'Telegram chat' : 'Slack conversation'
+  return conversation.provider === 'telegram' ? 'Telegram chat' : 'Teams conversation'
 }
 
 function providerLabel(provider: CommunicationChannelConversation['provider']): string {
-  if (provider === 'telegram') return 'Telegram'
-  if (provider === 'slack') return 'Slack'
-  return 'Teams'
+  return provider === 'telegram' ? 'Telegram' : 'Teams'
 }
 
 function displayName(conversation: CommunicationChannelConversation): string {
@@ -37,7 +31,6 @@ function displayName(conversation: CommunicationChannelConversation): string {
 function conversationKey(conversation: CommunicationChannelConversation, index: number): string {
   return [
     conversation.provider,
-    conversation.workspaceId || '',
     conversation.channelId || '',
     conversation.chatType || '',
     conversation.confirmedByUserId || '',

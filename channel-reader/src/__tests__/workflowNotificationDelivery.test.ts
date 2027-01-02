@@ -60,6 +60,9 @@ function coordinatorFor(params: {
           params.medium === 'telegram'
             ? [{ channelId: params.delivery.providerChannelId, chatType: 'group' }]
             : [],
+        ...(params.medium === 'slack'
+          ? { slackSettings: { workspaceId: params.delivery.providerWorkspaceId || 'T123' } }
+          : {}),
         slack:
           params.medium === 'slack'
             ? [

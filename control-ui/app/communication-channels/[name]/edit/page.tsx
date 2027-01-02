@@ -57,22 +57,26 @@ import {
 import {
   type CommunicationChannelDraftState,
   buildCommunicationChannelSettings,
-  buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
   hasSlackProviderConfig,
   hasSlackSpecConfig,
   hasTeamsConfigForRequestUrl,
+  slackReadableExternalBotIds,
   slackReadableExternalBotsError,
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
   type ChannelSaveError,
   asSentence,
+  buildChannelSaveBody,
+  buildConversationDeletionBody,
   channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
+  draftWithoutConversation,
   failedSaveOutcome,
+  storedChannelOfAnswer,
   unprocessedAccessText,
 } from '@lib/communicationChannelSave'
 import {
@@ -112,15 +116,45 @@ const CREDENTIALS_SHAPE_ERROR = 'The credentials response did not list the store
 /** Same, when the request threw something that is not an Error. */
 const CREDENTIALS_REQUEST_ERROR = 'The credentials request failed.'
 
-/** Copy of the "Confirmed conversations" panel and its Delete confirm. */
-const CONFIRMED_CONVERSATIONS_SUBTITLE =
-  'Conversations are connected from Profile UI and can be removed here.'
-const SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE =
-  'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
-const DELETE_CONVERSATION_MESSAGE =
-  'Delete this confirmed conversation from the communication channel?'
-const SLACK_DELETE_CONVERSATION_MESSAGE =
-  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
+/** A save without Slack settings has no place for the bot list and would drop it. */
+const READABLE_BOTS_NEED_SLACK_APP =
+  'The bots in "Other bots the app may read" are saved only with a Slack App Name. Enter the Slack App Name, or clear that list.'
+/** Shown on the Slack tab, which lists no conversations. */
+const SLACK_CONVERSATIONS_TEXT = (
+  <>
+    Slack conversations are not listed: they do not decide who can use this channel. To stop a
+    person, take away their access to the channel or its agent. <strong>Revoke</strong> (or{' '}
+    <strong>Remove</strong>, when the account has no conversation), in the{' '}
+    <strong>Linked accounts</strong> tab of their page under Users &amp; Teams, unlinks their Slack
+    account and keeps the person out of every channel of that workspace until an administrator lets
+    them in again.
+  </>
+)
+/** What the "Confirmed conversations" panel lists, and what deleting an entry does not do. */
+const CONFIRMED_CONVERSATIONS_SUBTITLE = {
+  telegram: (
+    <>
+      Chats where someone confirmed a code. Apart from link codes, the bot reads no other chat.
+      Deleting one does not unlink anyone or take away their access: do that in the channel&apos;s
+      access, or with <strong>Revoke</strong> in the person&apos;s <strong>Linked accounts</strong>{' '}
+      tab.
+    </>
+  ),
+  teams: (
+    <>
+      Conversations where someone confirmed a code. Deleting one does not stop the people in it,
+      unlink anyone or take away their access: do that in the channel&apos;s access, or with{' '}
+      <strong>Revoke</strong> (or <strong>Remove</strong>, when the account has no conversation) in
+      the person&apos;s <strong>Linked accounts</strong> tab.
+    </>
+  ),
+}
+const DELETE_CONVERSATION_MESSAGE = {
+  telegram:
+    'Delete this Telegram conversation? The bot stops answering everyone in that chat, and approvals in it are refused, until someone confirms a new code there. No one is unlinked and no one loses access to the channel.',
+  teams:
+    'Delete this Teams conversation? Its reply setting and its stored address are removed, and a notice may not reach it until someone writes there again. No one is unlinked and no one loses access to the channel.',
+}
 
 /**
  * Key names from `GET .../credentials`, or `undefined` when the answer is not
@@ -134,13 +168,16 @@ function extractCredentialKeys(response: unknown): string[] | undefined {
   return keys.filter((key): key is string => typeof key === 'string')
 }
 
-/** The provider types a channel's settings configure, as the credential plan reads them. */
+/**
+ * The provider types a channel's settings configure, as the credential plan
+ * reads them. A stored Slack list without `slackSettings` configures none.
+ */
 function credentialChannelTypesOfSettings(
   spec: ReturnType<typeof buildCommunicationChannelSettings>
 ): ChannelType[] {
   return [
     ...(spec.telegram || spec.telegramSettings ? (['telegram'] as const) : []),
-    ...(spec.slack || spec.slackSettings ? (['slack'] as const) : []),
+    ...(spec.slackSettings ? (['slack'] as const) : []),
     ...(spec.teams || spec.teamsSettings ? (['teams'] as const) : []),
     ...(spec.email ? (['email'] as const) : []),
   ]
@@ -158,15 +195,10 @@ function saveErrorText(error: unknown): string {
 }
 
 function conversationsForProvider(
-  provider: ChannelProvider,
+  provider: CommunicationChannelConversation['provider'],
   draft: DraftState
 ): CommunicationChannelConversation[] {
-  const conversations =
-    provider === 'telegram' ? draft.telegram : provider === 'slack' ? draft.slack : draft.teams
-  return conversations.map(group => ({
-    ...group,
-    provider,
-  }))
+  return draft[provider].map(group => ({ ...group, provider }))
 }
 
 export default function EditCommunicationChannelPage() {
@@ -176,6 +208,9 @@ export default function EditCommunicationChannelPage() {
   const { confirm, confirmDialog } = useConfirmDialog()
   const { showToast } = useToast()
 
+  // The channel object the server gave last and that `savedDraft` was built
+  // from. A save sends its settings blocks as its base; the status poll never
+  // replaces it.
   const [item, setItem] = useState<CommunicationChannelItem | null>(null)
   const [draft, setDraft] = useState<DraftState | null>(null)
   const [savedDraft, setSavedDraft] = useState<DraftState | null>(null)
@@ -372,7 +407,6 @@ export default function EditCommunicationChannelPage() {
   const specDirty = settingsDirty || hasAccessEdits(access)
   const credentialsDirty = Object.values(credentialEditStates).some(credentialStateIsDirty)
   const formDirty = specDirty || credentialsDirty || saveRefreshPending
-  const activeConversations = draft ? conversationsForProvider(activeTab, draft) : []
   // Gated on the DRAFT, not the persisted item. Slack's own order is manifest
   // first, credentials second: the bot token only exists after the app has been
   // created and installed, so a manifest that needed a saved Slack spec could
@@ -426,6 +460,8 @@ export default function EditCommunicationChannelPage() {
     if (spec.slackSettings) {
       const botsError = slackReadableExternalBotsError(nextDraft.slackReadableExternalBots)
       if (botsError) return botsError
+    } else if (slackReadableExternalBotIds(nextDraft.slackReadableExternalBots).length) {
+      return READABLE_BOTS_NEED_SLACK_APP
     }
 
     // Legacy email-only/providerless records remain editable through their URL.
@@ -436,11 +472,36 @@ export default function EditCommunicationChannelPage() {
     // count, so a stale Slack label on a spec without Slack settings is not one.
     const hasProvider = (value: DraftState) => {
       const providerSpec = buildCommunicationChannelSettings(value)
-      return Boolean(providerSpec.telegram || providerSpec.slack || providerSpec.teams)
+      return Boolean(providerSpec.telegram || providerSpec.slackSettings || providerSpec.teams)
     }
     return savedDraft && hasProvider(savedDraft) && !hasProvider(nextDraft)
       ? 'Keep at least one channel provider configured before saving.'
       : null
+  }
+
+  /**
+   * Shows a channel object the server gave. `item` is the base of the next save
+   * and the drafts are what it is compared with, so the three move together.
+   */
+  function showStoredChannel(storedItem: CommunicationChannelItem) {
+    const storedDraft = createCommunicationChannelDraft(storedItem)
+    setItem(storedItem)
+    setDraft(storedDraft)
+    setSavedDraft(storedDraft)
+  }
+
+  /**
+   * Shows what an accepted PUT stored, before the read back, which can fail. An
+   * answer without a channel object leaves `item` to the read back.
+   */
+  function showAcceptedSave(answer: unknown, sentDraft: DraftState) {
+    const storedItem = storedChannelOfAnswer(answer)
+    if (storedItem) {
+      showStoredChannel(storedItem)
+      return
+    }
+    setDraft(sentDraft)
+    setSavedDraft(sentDraft)
   }
 
   /**
@@ -450,12 +511,12 @@ export default function EditCommunicationChannelPage() {
    *
    * After the PUT the channel is read back, as handleSave does, and the draft
    * and saved draft are rebuilt from what the server now stores. Copying
-   * nextDraft instead kept the flags createCommunicationChannelDraft derived
-   * from the spec loaded with the page (slackSettingsPersisted,
-   * slackBotHandleFromAnnotation): on a channel whose Slack handle comes from
-   * the clerum.io/slack-bot-label annotation, the first delete writes
-   * slackSettings, but a second delete in the same page session still read the
-   * handle as a leftover label and dropped Slack from the CR.
+   * nextDraft instead would keep the flags createCommunicationChannelDraft
+   * derived from the spec loaded with the page: a name that this PUT wrote to
+   * the settings would still read as a leftover annotation.
+   *
+   * The request names the deleted conversation: the server keeps every other
+   * one it stores, also one confirmed after this page loaded.
    *
    * It changes no access: the request carries the loaded access and an empty
    * `accessChange`, so the server keeps the access it stores, and the access
@@ -466,9 +527,18 @@ export default function EditCommunicationChannelPage() {
    * When the PUT succeeded and only the read-back failed it returns true, says
    * so, and leaves a refresh pending that Save performs.
    */
-  async function persistDraft(nextDraft: DraftState, successMessage: string): Promise<boolean> {
-    if (!access.loaded) return false
-    const spec = buildCommunicationChannelSpec(nextDraft, access.loaded)
+  async function persistDraft(
+    nextDraft: DraftState,
+    conversation: CommunicationChannelConversation,
+    successMessage: string
+  ): Promise<boolean> {
+    if (!item || !access.loaded) return false
+    const body = buildConversationDeletionBody({
+      stored: item,
+      draft: nextDraft,
+      access: access.loaded,
+      conversation,
+    })
     const validationError = draftValidationError(nextDraft)
     if (validationError) {
       setSaveError({ outcome: 'notSaved', text: validationError })
@@ -478,28 +548,25 @@ export default function EditCommunicationChannelPage() {
     setSaveError(null)
     let persisted = false
     try {
-      await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
-        spec,
-        accessChange: {},
-      })
+      const answer = await apiSend(
+        'PUT',
+        `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`,
+        body
+      )
       persisted = true
+      showAcceptedSave(answer, nextDraft)
       const channelResponse = await apiGet(
         `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
       )
       const storedItem = extractChannel(channelResponse, name)
       if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
-      const storedDraft = createCommunicationChannelDraft(storedItem)
-      setItem(storedItem)
-      setDraft(storedDraft)
-      setSavedDraft(storedDraft)
+      showStoredChannel(storedItem)
       showToast(successMessage, { tone: 'success' })
       return true
     } catch (error) {
       if (persisted) {
-        // The write landed; only the read-back failed. Show the change that was
-        // written and leave the refresh to Save, which re-reads the channel.
-        setDraft(nextDraft)
-        setSavedDraft(nextDraft)
+        // The write landed; only the read-back failed. The page already shows
+        // the change; leave the refresh to Save, which re-reads the channel.
         setSaveRefreshPending(true)
         setSaveError({
           outcome: 'notRefreshed',
@@ -525,14 +592,13 @@ export default function EditCommunicationChannelPage() {
 
   async function handleSave(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft || saving) return
+    if (!item || !draft || saving) return
     // The access step shows the list a save would send: while it loads there is
     // nothing to send yet.
     if (step === 2 && !channelAccess.ready) return
     // What the server stores when it accepts this save, and what the page shows
     // when it accepts it and cannot be read back.
     const acceptedAccess = accessAfterAcceptedSave(access)
-    const spec = buildCommunicationChannelSpec(draft, acceptedAccess)
     const plan = buildCredentialOperationPlan(
       credentialEditStates,
       validCredentialChannelTypes,
@@ -709,15 +775,21 @@ export default function EditCommunicationChannelPage() {
 
       if (specDirty) {
         try {
-          answer = (await apiSend('PUT', channelPath, {
-            spec,
-            accessChange: buildAccessChange(access),
-          })) as ChannelSaveAnswer | undefined
+          answer = (await apiSend(
+            'PUT',
+            channelPath,
+            buildChannelSaveBody({
+              stored: item,
+              draft,
+              access: acceptedAccess,
+              accessChange: buildAccessChange(access),
+            })
+          )) as ChannelSaveAnswer | undefined
           specOutcome = 'accepted'
           knownAccess = acceptedAccess
           const unprocessed = unprocessedAccessText(access, answer)
           accessWarning = unprocessed ? `${unprocessed} ` : ''
-          setSavedDraft(draft)
+          showAcceptedSave(answer, draft)
           setSaveRefreshPending(true)
         } catch (error) {
           // Not dropped: the outcome and the error choose this submit's message.
@@ -906,30 +978,16 @@ export default function EditCommunicationChannelPage() {
     }
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
-      message:
-        conversation.provider === 'slack'
-          ? SLACK_DELETE_CONVERSATION_MESSAGE
-          : DELETE_CONVERSATION_MESSAGE,
+      message: DELETE_CONVERSATION_MESSAGE[conversation.provider],
       confirmLabel: 'Delete conversation',
       tone: 'danger',
     })
     if (!shouldDelete) return
-    const nextDraft =
-      conversation.provider === 'telegram'
-        ? {
-            ...draft,
-            telegram: draft.telegram.filter(group => group.channelId !== conversation.channelId),
-          }
-        : conversation.provider === 'slack'
-          ? {
-              ...draft,
-              slack: draft.slack.filter(group => group.channelId !== conversation.channelId),
-            }
-          : {
-              ...draft,
-              teams: draft.teams.filter(group => group.channelId !== conversation.channelId),
-            }
-    await persistDraft(nextDraft, 'Conversation deleted.')
+    await persistDraft(
+      draftWithoutConversation(draft, conversation),
+      conversation,
+      'Conversation deleted.'
+    )
   }
 
   return (
@@ -1049,20 +1107,24 @@ export default function EditCommunicationChannelPage() {
                   />
 
                   <section className="cu-channel-provider-panel">
-                    <div className="cu-channel-provider-panel__head">
-                      <div>
-                        <p className="cu-section-title">Confirmed conversations</p>
-                        <p className="cu-muted">
-                          {activeTab === 'slack'
-                            ? SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE
-                            : CONFIRMED_CONVERSATIONS_SUBTITLE}
-                        </p>
-                      </div>
-                    </div>
-                    <CommunicationChannelConversationsTable
-                      conversations={activeConversations}
-                      onDelete={deleteConversation}
-                    />
+                    {activeTab === 'slack' ? (
+                      <p className="cu-muted">{SLACK_CONVERSATIONS_TEXT}</p>
+                    ) : (
+                      <>
+                        <div className="cu-channel-provider-panel__head">
+                          <div>
+                            <p className="cu-section-title">Confirmed conversations</p>
+                            <p className="cu-muted">
+                              {CONFIRMED_CONVERSATIONS_SUBTITLE[activeTab]}
+                            </p>
+                          </div>
+                        </div>
+                        <CommunicationChannelConversationsTable
+                          conversations={conversationsForProvider(activeTab, draft)}
+                          onDelete={deleteConversation}
+                        />
+                      </>
+                    )}
                   </section>
                 </div>
                 {step === 2 ? (

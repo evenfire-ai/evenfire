@@ -9,7 +9,7 @@ import { CommunicationChannelsTable } from '../CommunicationChannelsTable'
 
 /**
  * The Slack email permission notice on the channel edit page
- * and the Slack copy of the "Confirmed conversations" panel.
+ * and the copy about the conversations of each provider tab.
  */
 
 const navigation = vi.hoisted(() => ({
@@ -50,12 +50,23 @@ afterEach(() => {
 /** Written out rather than imported: the link and the copy are the feature. */
 const RUNBOOK_URL =
   'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#turn-on-email-linking'
-const BASE_SUBTITLE = 'Conversations are connected from Profile UI and can be removed here.'
-const SLACK_SUBTITLE =
-  'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
-const BASE_DELETE_MESSAGE = 'Delete this confirmed conversation from the communication channel?'
-const SLACK_DELETE_MESSAGE =
-  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
+const SLACK_CONVERSATIONS_TEXT =
+  'Slack conversations are not listed: they do not decide who can use this channel. To stop a person, take away their access to the channel or its agent. Revoke (or Remove, when the account has no conversation), in the Linked accounts tab of their page under Users & Teams, unlinks their Slack account and keeps the person out of every channel of that workspace until an administrator lets them in again.'
+const TELEGRAM_SUBTITLE =
+  "Chats where someone confirmed a code. Apart from link codes, the bot reads no other chat. Deleting one does not unlink anyone or take away their access: do that in the channel's access, or with Revoke in the person's Linked accounts tab."
+const TEAMS_SUBTITLE =
+  "Conversations where someone confirmed a code. Deleting one does not stop the people in it, unlink anyone or take away their access: do that in the channel's access, or with Revoke (or Remove, when the account has no conversation) in the person's Linked accounts tab."
+const TELEGRAM_DELETE_MESSAGE =
+  'Delete this Telegram conversation? The bot stops answering everyone in that chat, and approvals in it are refused, until someone confirms a new code there. No one is unlinked and no one loses access to the channel.'
+const TEAMS_DELETE_MESSAGE =
+  'Delete this Teams conversation? Its reply setting and its stored address are removed, and a notice may not reach it until someone writes there again. No one is unlinked and no one loses access to the channel.'
+
+/** The paragraph whose whole text is `text`, bold words included. */
+function paragraph(text: string): HTMLElement {
+  return screen.getByText(
+    (_content, element) => element?.tagName === 'P' && element.textContent === text
+  )
+}
 
 type ChannelSpec = Record<string, unknown>
 
@@ -80,6 +91,7 @@ const SLACK_SPEC: ChannelSpec = {
 const ALL_PROVIDERS_SPEC: ChannelSpec = {
   ...SLACK_SPEC,
   telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
+  telegram: [{ channelId: 'chat-1', chatType: 'private', title: 'Telegram General' }],
   teamsSettings: { appName: 'evenfire', appId: '', tenantId: '' },
   teams: [TEAMS_CONVERSATION],
 }
@@ -224,7 +236,7 @@ describe('Slack email permission on the channel edit page', () => {
     await renderLoadedPage()
 
     // Witness: the page loaded and the read was answered.
-    expect(await screen.findByText(SLACK_SUBTITLE)).toBeInTheDocument()
+    expect(await screen.findByLabelText(/Slack App Name/)).toHaveValue('Evenfire')
     await waitFor(() => expect(readsOf(permissionPath('slack-channel'))).toBe(1))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
@@ -318,7 +330,7 @@ describe('Slack email permission on the channel edit page', () => {
     await renderLoadedPage()
 
     // Witness: the page loaded its channel.
-    expect(await screen.findByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(await screen.findByLabelText(/Telegram bot handle/)).toHaveValue('@ops_bot')
     expect(readsOf('/api/v1/admin/communication-channels/telegram-channel')).toBe(1)
     expect(readsOf(permissionPath('telegram-channel'))).toBe(0)
     expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
@@ -326,10 +338,10 @@ describe('Slack email permission on the channel edit page', () => {
 })
 
 describe('an email-permission answer that arrives after the page moved to another channel', () => {
-  /** Only the second Slack channel lists this conversation, so its title shows that it loaded. */
+  /** Only the second Slack channel has this App Name, so the field shows that it loaded. */
   const SECOND_SLACK_SPEC: ChannelSpec = {
     ...SLACK_SPEC,
-    slack: [{ ...SLACK_CONVERSATION, channelId: 'C2', title: 'Slack Support' }],
+    slackSettings: { botHandle: 'Slack Support', replyOnlyWhenMentioned: true },
   }
 
   it("a late answer does not replace the current channel's answer", async () => {
@@ -343,7 +355,7 @@ describe('an email-permission answer that arrives after the page moved to anothe
     await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
 
     navigate('slack-b')
-    expect(await screen.findByText('Slack Support')).toBeInTheDocument()
+    expect(await screen.findByDisplayValue('Slack Support')).toBeInTheDocument()
     expect(await screen.findByText(UNCHECKED)).toBeInTheDocument()
 
     await settleRead(() => firstRead.resolve({ state: 'missing' }))
@@ -351,8 +363,7 @@ describe('an email-permission answer that arrives after the page moved to anothe
     expect(screen.queryByText(OFF)).not.toBeInTheDocument()
     expect(screen.getByText(UNCHECKED)).toBeInTheDocument()
     // Witnesses: the second channel is on screen, and each channel was read once.
-    expect(screen.getByText('Slack Support')).toBeInTheDocument()
-    expect(screen.getByText(SLACK_SUBTITLE)).toBeInTheDocument()
+    expect(screen.getByLabelText(/Slack App Name/)).toHaveValue('Slack Support')
     expect(readsOf(permissionPath('slack-a'))).toBe(1)
     expect(readsOf(permissionPath('slack-b'))).toBe(1)
   })
@@ -368,7 +379,7 @@ describe('an email-permission answer that arrives after the page moved to anothe
     await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
 
     navigate('slack-b')
-    expect(await screen.findByText('Slack Support')).toBeInTheDocument()
+    expect(await screen.findByDisplayValue('Slack Support')).toBeInTheDocument()
     expect(await screen.findByText(OFF)).toBeInTheDocument()
 
     await settleRead(() => firstRead.reject(new Error('Request failed with 502')))
@@ -376,7 +387,7 @@ describe('an email-permission answer that arrives after the page moved to anothe
     expect(screen.getByText(OFF)).toBeInTheDocument()
     expect(screen.queryByText(UNCHECKED)).not.toBeInTheDocument()
     // Witnesses: the second channel is on screen, and each channel was read once.
-    expect(screen.getByText('Slack Support')).toBeInTheDocument()
+    expect(screen.getByLabelText(/Slack App Name/)).toHaveValue('Slack Support')
     expect(readsOf(permissionPath('slack-a'))).toBe(1)
     expect(readsOf(permissionPath('slack-b'))).toBe(1)
   })
@@ -397,58 +408,55 @@ describe('an email-permission answer that arrives after the page moved to anothe
     navigate('telegram-channel')
     // The read settles only after the Telegram channel loaded: the load itself clears the notice,
     // so an earlier answer would be hidden whether or not the read was invalidated.
-    expect(await screen.findByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(await screen.findByLabelText(/Telegram bot handle/)).toHaveValue('@ops_bot')
 
     await settleRead(() => firstRead.resolve({ state: 'missing' }))
 
     expect(screen.queryByText(OFF)).not.toBeInTheDocument()
     expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
     // Witnesses: the Telegram channel is on screen, and only the Slack channel was read.
-    expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(screen.getByLabelText(/Telegram bot handle/)).toHaveValue('@ops_bot')
     expect(readsOf(permissionPath('slack-a'))).toBe(1)
     expect(readsOf(permissionPath('telegram-channel'))).toBe(0)
   })
 })
 
-describe('"Confirmed conversations" panel copy', () => {
-  it('Slack takes the new subtitle; Teams and Telegram keep the base copy', async () => {
+describe('conversations of each provider tab', () => {
+  it('states what deleting a Telegram or Teams conversation does, and lists no Slack one', async () => {
     mockChannel('slack-channel', ALL_PROVIDERS_SPEC, { state: 'granted' })
     await renderLoadedPage()
 
-    selectProvider('Slack')
-    expect(screen.getByText(SLACK_SUBTITLE)).toBeInTheDocument()
-    expect(screen.queryByText(BASE_SUBTITLE)).not.toBeInTheDocument()
+    selectProvider('Telegram')
+    expect(paragraph(TELEGRAM_SUBTITLE)).toBeInTheDocument()
+    expect(screen.getByText('Telegram General')).toBeInTheDocument()
 
     selectProvider('Microsoft Teams')
-    expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
-    expect(screen.queryByText(SLACK_SUBTITLE)).not.toBeInTheDocument()
+    expect(paragraph(TEAMS_SUBTITLE)).toBeInTheDocument()
+    expect(screen.getByText('Teams General')).toBeInTheDocument()
 
-    selectProvider('Telegram')
-    expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
-    expect(screen.queryByText(SLACK_SUBTITLE)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(paragraph(SLACK_CONVERSATIONS_TEXT)).toBeInTheDocument()
+    expect(screen.queryByText('Confirmed conversations')).not.toBeInTheDocument()
+    expect(screen.queryByText('Slack General')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Actions for/ })).not.toBeInTheDocument()
   })
 
-  it('the Slack Delete confirm takes the new text; the Teams one keeps the base text', async () => {
+  it.each([
+    ['Telegram', 'Telegram General', TELEGRAM_DELETE_MESSAGE],
+    ['Microsoft Teams', 'Teams General', TEAMS_DELETE_MESSAGE],
+  ])('the %s delete confirm states its effect', async (provider, title, message) => {
     mockChannel('slack-channel', ALL_PROVIDERS_SPEC, { state: 'granted' })
     await renderLoadedPage()
     const user = userEvent.setup()
 
-    selectProvider('Slack')
-    await user.click(screen.getByRole('button', { name: 'Actions for Slack General' }))
+    selectProvider(provider)
+    await user.click(screen.getByRole('button', { name: `Actions for ${title}` }))
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
-    const slackDialog = await screen.findByRole('alertdialog')
-    expect(slackDialog).toHaveTextContent(SLACK_DELETE_MESSAGE)
-    await user.click(within(slackDialog).getByRole('button', { name: 'Cancel' }))
+    const dialog = await screen.findByRole('alertdialog')
+    expect(within(dialog).getByText(message)).toBeInTheDocument()
+    // Cancelled: nothing was written.
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
-
-    selectProvider('Microsoft Teams')
-    await user.click(screen.getByRole('button', { name: 'Actions for Teams General' }))
-    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
-    const teamsDialog = await screen.findByRole('alertdialog')
-    expect(teamsDialog).toHaveTextContent(BASE_DELETE_MESSAGE)
-    expect(teamsDialog).not.toHaveTextContent('no one is unlinked')
-    // Cancelled twice: nothing was written.
-    await user.click(within(teamsDialog).getByRole('button', { name: 'Cancel' }))
     expect(api.apiSend).not.toHaveBeenCalled()
   })
 })

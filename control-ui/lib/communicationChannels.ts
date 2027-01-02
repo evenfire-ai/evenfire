@@ -180,9 +180,7 @@ export function slackWebhookUrlForChannelName(name: string, namespace = 'channel
 export function slackWebhookTargetIdForChannel(item: CommunicationChannelItem): string | null {
   const spec = item.spec
   const slackConfigured =
-    (spec?.slack?.length ?? 0) > 0 ||
-    !!spec?.slackSettings?.workspaceId?.trim() ||
-    !!spec?.slackSettings?.botHandle?.trim()
+    !!spec?.slackSettings?.workspaceId?.trim() || !!spec?.slackSettings?.botHandle?.trim()
   if (!slackConfigured) return null
   return slackWebhookTargetIdForChannelName(
     item.metadata?.name ?? '',
@@ -248,6 +246,11 @@ function hasNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0
 }
 
+/**
+ * The providers a channel uses. Telegram and Teams count their settings and
+ * their confirmed conversations. Slack counts only its settings: a stored
+ * `spec.slack` list does not turn Slack on.
+ */
 export function configuredCommunicationChannelProviders(
   item: CommunicationChannelItem
 ): CommunicationChannelProvider[] {
@@ -260,7 +263,6 @@ export function configuredCommunicationChannelProviders(
     providers.push('telegram')
   }
   if (
-    hasConversationEntries(spec.slack) ||
     hasNonEmptyString(spec.slackSettings?.botHandle) ||
     hasNonEmptyString(spec.slackSettings?.workspaceId)
   ) {

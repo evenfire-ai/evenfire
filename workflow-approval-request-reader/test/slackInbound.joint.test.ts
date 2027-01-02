@@ -884,13 +884,7 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
         ])
         expect(confirmsFor('975310')).toHaveLength(1)
 
-        // R23: twin envelopes of one enrollment post, both in flight while the metadata is read.
-        slackApi.conversationsInfo.mockClear()
-        const metadataGate = deferred()
-        slackApi.conversationsInfo.mockImplementation(async () => {
-          await metadataGate.promise
-          return { ok: true, channel: { id: SLACK_CHANNEL_ID, name: 'general', is_private: true } }
-        })
+        // R23: twin envelopes of one enrollment post, delivered at once.
         const twin = slackHumanEvent({
           eventType: 'app_mention',
           text: `${mention(BOT_A_USER_ID)} verify 864201`,
@@ -902,11 +896,10 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
             joint.deliver(target.targetId, twinEnvelope(twin, 'message')),
           ])
         ).toEqual([ACCEPTED, ACCEPTED])
-        // Liveness witness: both twins reached channel-reader and both read the metadata.
-        await vi.waitFor(() => expect(slackApi.conversationsInfo).toHaveBeenCalledTimes(2))
-        metadataGate.resolve()
+        // Liveness witness: both twins reached channel-reader, and the second one met the mark.
+        expect(joint.received).toHaveLength(4)
+        expect(readerRecords(consoleWarn, 'slack_enrollment_duplicate_ignored')).toHaveLength(2)
         await vi.waitFor(() => expect(confirmsFor('864201')).toHaveLength(1))
-        // Both detached blocks have ended once the confirm's reply was posted.
         await vi.waitFor(() => expect(slackApi.postMessage).toHaveBeenCalledTimes(2))
         expect(confirmsFor('864201')).toHaveLength(1)
 
@@ -929,7 +922,10 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
 
         expect(joint.received).toHaveLength(6)
         expect(joint.received.every(item => item.request.kind === 'slack.enrollment')).toBe(true)
-        expect(slackApi.conversationsInfo).toHaveBeenCalledTimes(4)
+        // Every confirm was answered, and none asked Slack about the conversation or the person.
+        await vi.waitFor(() => expect(slackApi.postMessage).toHaveBeenCalledTimes(4))
+        expect(slackApi.conversationsInfo).not.toHaveBeenCalled()
+        expect(slackApi.usersInfo).not.toHaveBeenCalled()
       } finally {
         await joint.close()
       }

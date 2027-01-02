@@ -1740,8 +1740,9 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
         // pages of 2 messages and fits in it with pages of 4 or 8.
         fc.constantFrom(2, 4, 8),
         fc.boolean(),
+        fc.boolean(),
         fc.commands(commandArbs, { maxCommands: 24, size: 'large' }),
-        async (s, pageSize, historyPageSize, rootRepeat, commands) => {
+        async (s, pageSize, historyPageSize, rootRepeat, readsEmptyChannel, commands) => {
           const model: Model = {
             handoffs: [],
             retries: 0,
@@ -1776,6 +1777,11 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
           await new MentionCommand('A', 'X', 'top', 'none', true).run(model, real)
           await new MentionCommand('B', 'X', 'thread', 'none', false).run(model, real)
           await new MentionCommand('A', 'X', 'thread', 'none', true).run(model, real)
+          // Only Z starts empty, so only its first message reads a channel with
+          // nobody to classify. The random commands do not always send one.
+          if (readsEmptyChannel) {
+            await new MentionCommand('A', 'Z', 'top', 'none', true).run(model, real)
+          }
           // C-UI1: every poster kind posts in Y and a read caches their
           // answers; then a crowd of more than 50 unknown full members posts
           // and Y is read again, so that read mixes cached and uncached

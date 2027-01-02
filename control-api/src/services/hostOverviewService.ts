@@ -18,7 +18,6 @@ export class HostOverviewService {
         hostRef?: string
         telegram?: Array<{ userIds?: string[] }>
         email?: Array<{ emails?: string[] }>
-        slack?: Array<{ userNames?: string[] }>
       }
     }>
 
@@ -27,8 +26,8 @@ export class HostOverviewService {
     // name. Since PR #304 turned host.spec.host into an editable display label,
     // it must NOT be used to match channels: a display that collides with
     // another agent's metadata.name would surface that agent's channels — and
-    // their recipients (telegram userIds / emails / slack userNames aggregated
-    // below) — under the wrong agent. Match on the RFC1123 identifier only.
+    // their recipients (telegram userIds / emails aggregated below) — under the
+    // wrong agent. Match on the RFC1123 identifier only.
     const communicationChannels = allChannels.filter(ch => (ch.spec?.hostRef || '') === hostName)
 
     let context = null as unknown
@@ -56,7 +55,6 @@ export class HostOverviewService {
 
     const telegramUserIds = new Set<string>()
     const emails = new Set<string>()
-    const slackUserNames = new Set<string>()
 
     for (const ch of communicationChannels) {
       for (const group of ch.spec?.telegram || []) {
@@ -64,9 +62,6 @@ export class HostOverviewService {
       }
       for (const group of ch.spec?.email || []) {
         for (const email of group.emails || []) emails.add(email)
-      }
-      for (const group of ch.spec?.slack || []) {
-        for (const user of group.userNames || []) slackUserNames.add(user)
       }
     }
 
@@ -78,7 +73,7 @@ export class HostOverviewService {
       accessSummary: {
         telegramUserIds: [...telegramUserIds].sort(),
         emails: [...emails].sort(),
-        slackUserNames: [...slackUserNames].sort(),
+        slackUserNames: [],
       },
     }
   }
