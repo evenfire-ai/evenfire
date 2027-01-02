@@ -10,6 +10,7 @@ import { OidcButtonContent } from '@components/OidcButtonContent'
 import { TextInput } from '@components/TextInput'
 import { PROFILE_ROUTES } from '@constants/routes'
 import { getOidcSignInMethod } from '@lib/api'
+import { submitSessionForm, usePendingSessionForm } from '@lib/sessionForms'
 import type { OidcSignInMethod } from '@/app/types/api'
 import type { LoginPanelProps } from './types'
 
@@ -21,7 +22,8 @@ export function LoginPanel({
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
-  const [isSubmitting, setIsSubmitting] = useState(false)
+  const pendingForm = usePendingSessionForm()
+  const isSubmitting = pendingForm !== null
   const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>()
   const [passwordSelected, setPasswordSelected] = useState<boolean>()
   const showPasswordForm = passwordSelected === true || oidcMethod === null
@@ -44,18 +46,17 @@ export function LoginPanel({
     }
   }, [])
 
-  async function handleLogin(event: FormEvent<HTMLFormElement>) {
+  function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    setIsSubmitting(true)
-    setError('')
-    try {
-      await login(email.trim().toLowerCase(), password)
-      setPassword('')
-    } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : 'Login failed')
-    } finally {
-      setIsSubmitting(false)
-    }
+    void submitSessionForm('sign-in', async () => {
+      setError('')
+      try {
+        await login(email.trim().toLowerCase(), password)
+        setPassword('')
+      } catch (nextError) {
+        setError(nextError instanceof Error ? nextError.message : 'Login failed')
+      }
+    })
   }
 
   return (
@@ -108,7 +109,7 @@ export function LoginPanel({
                   className="cu-btn--block"
                   disabled={isSubmitting || !email.trim() || !password}
                 >
-                  {isSubmitting ? 'Signing in...' : 'Sign in'}
+                  {pendingForm === 'sign-in' ? 'Signing in...' : 'Sign in'}
                 </Button>
               </form>
               <div className="cu-auth-password-actions">
@@ -131,7 +132,11 @@ export function LoginPanel({
               {oidcMethod ? (
                 <form className="cu-auth-oidc-form" method="post" action={PROFILE_ROUTES.oidcStart}>
                   {returnTo ? <input type="hidden" name="returnTo" value={returnTo} /> : null}
-                  <Button type="submit" className="cu-btn--block cu-oidc-button">
+                  <Button
+                    type="submit"
+                    className="cu-btn--block cu-oidc-button"
+                    disabled={isSubmitting}
+                  >
                     <OidcButtonContent label={oidcMethod.label} />
                   </Button>
                 </form>
@@ -160,7 +165,11 @@ export function LoginPanel({
             save the sign-out, so this session may come back after a reload or stay active in other
             Profile tabs.
           </p>
-          <Button variant="secondary" onClick={retrySignOut} disabled={signOutPending}>
+          <Button
+            variant="secondary"
+            onClick={retrySignOut}
+            disabled={signOutPending || isSubmitting}
+          >
             Retry sign-out
           </Button>
         </div>

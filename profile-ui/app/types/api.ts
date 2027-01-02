@@ -1,5 +1,3 @@
-import type { Role } from './profile'
-
 export type InvitationPreview = {
   id: string
   teamId: string | null
@@ -61,9 +59,6 @@ export type PasswordLoginResponse = {
     email: string
     name?: string | null
     picture?: string | null
-    teamId: string | null
-    teamName: string | null
-    role: Role | null
   }
 }
 

@@ -14,9 +14,6 @@ export type Me = {
   email: string
   name?: string
   picture?: string
-  role: Role | null
-  teamId: string | null
-  teamName: string | null
   profile: { displayName: string; channels: Channels }
 }
 

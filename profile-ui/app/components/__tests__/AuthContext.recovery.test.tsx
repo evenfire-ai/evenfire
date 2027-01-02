@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { resetProfileAccessCache } from '@lib/profileAccess'
 import { AuthProvider, useAuth } from '../AuthContext'
 import { ToastProvider } from '../Toast'
 
@@ -10,10 +11,14 @@ const apiMocks = vi.hoisted(() => ({
   isSilentApiError: vi.fn(),
   loginWithPassword: vi.fn(),
   logoutProfileUI: vi.fn(),
+  setAccountSwitchHandler: vi.fn(),
   setGlobalAuthErrorHandler: vi.fn(),
 }))
 
-vi.mock('@lib/api', () => apiMocks)
+vi.mock('@lib/api', () => ({
+  ...apiMocks,
+  checkSession: apiMocks.getMe,
+}))
 vi.mock('@lib/profileAccess', () => ({ resetProfileAccessCache: vi.fn() }))
 
 function AuthProbe() {
@@ -51,9 +56,6 @@ const member = {
   id: 'recovered-user',
   email: 'member@example.test',
   name: 'Member',
-  teamId: 'team-1',
-  teamName: 'Team One',
-  role: 'admin',
 }
 
 beforeEach(() => {
@@ -83,6 +85,7 @@ describe('AuthProvider verified recovery session', () => {
     await waitFor(() =>
       expect(screen.getByTestId('auth-check-result')).toHaveTextContent('unavailable')
     )
+    expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-in:member@example.test')
 
     fireEvent.click(screen.getByRole('button', { name: 'Check recovered session' }))
     await waitFor(() =>
@@ -115,5 +118,23 @@ describe('AuthProvider verified recovery session', () => {
 
     expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-in:member@example.test')
     expect(apiMocks.clearToken).not.toHaveBeenCalled()
+  })
+
+  it('forgets the teams of the user when the check finds no session', async () => {
+    apiMocks.getMe.mockResolvedValueOnce(member).mockRejectedValueOnce(new Error('Session expired'))
+    render(
+      <ToastProvider>
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>
+      </ToastProvider>
+    )
+    await waitFor(() => expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-in:'))
+    expect(resetProfileAccessCache).not.toHaveBeenCalled()
+
+    apiMocks.isSilentApiError.mockReturnValue(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Check recovered session' }))
+    await waitFor(() => expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-out'))
+    expect(resetProfileAccessCache).toHaveBeenCalledTimes(1)
   })
 })

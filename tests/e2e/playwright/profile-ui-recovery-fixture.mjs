@@ -30,6 +30,19 @@ async function readJson(request) {
   return text.trim() ? JSON.parse(text) : {}
 }
 
+// Keeps the answers of a renewal, which has already taken effect, until a test lets them go.
+let renewalGate = null
+function holdRenewals() {
+  if (renewalGate) return
+  let open
+  const opened = new Promise(resolve => (open = resolve))
+  renewalGate = { opened, open }
+}
+function releaseRenewals() {
+  renewalGate?.open()
+  renewalGate = null
+}
+
 const controlApiServer = createServer(async (request, response) => {
   const url = new URL(request.url || '/', 'http://127.0.0.1')
   if (url.pathname === '/__test/metrics' && request.method === 'GET') {
@@ -41,7 +54,7 @@ const controlApiServer = createServer(async (request, response) => {
     return
   }
   let body
-  if (request.method === 'POST') {
+  if (['POST', 'PUT'].includes(request.method)) {
     try {
       body = await readJson(request)
     } catch {
@@ -56,6 +69,7 @@ const controlApiServer = createServer(async (request, response) => {
       headers: request.headers,
       body,
     })
+    if (url.pathname.endsWith('/auth/session/renew')) await renewalGate?.opened
     sendJson(response, result.status, result.body)
   } catch {
     sendJson(response, 500, { error: 'internal_error' })
@@ -67,13 +81,30 @@ await new Promise((resolve, reject) => {
   controlApiServer.listen(0, '127.0.0.1', resolve)
 })
 
-const metricsServer = createServer((request, response) => {
+const testControls = {
+  'GET /__test/metrics': () => controlApi.snapshot(),
+  'POST /__test/expire-token': ({ token }) => ({ token: controlApi.expireToken(token) }),
+  'POST /__test/hold-renewals': () => {
+    holdRenewals()
+    return {}
+  },
+  'POST /__test/release-renewals': () => {
+    releaseRenewals()
+    return {}
+  },
+}
+const metricsServer = createServer(async (request, response) => {
   const url = new URL(request.url || '/', 'http://127.0.0.1')
-  if (request.method === 'GET' && url.pathname === '/__test/metrics') {
-    sendJson(response, 200, controlApi.snapshot())
+  const control = testControls[`${request.method} ${url.pathname}`]
+  if (!control) {
+    sendJson(response, 404, { error: 'not_found' })
     return
   }
-  sendJson(response, 404, { error: 'not_found' })
+  try {
+    sendJson(response, 200, control(await readJson(request)))
+  } catch (error) {
+    sendJson(response, 400, { error: String(error) })
+  }
 })
 await new Promise((resolve, reject) => {
   metricsServer.once('error', reject)
@@ -219,6 +250,7 @@ async function stopChild(child) {
 async function shutdown(signal) {
   if (shuttingDown) return
   shuttingDown = true
+  releaseRenewals()
   controlApiServer.closeAllConnections()
   metricsServer.closeAllConnections()
   await Promise.all([stopChild(nextProcess), stopChild(externalRestProcess)])

@@ -1,10 +1,17 @@
-import { sign } from 'node:crypto'
+import { createPublicKey, randomUUID, sign } from 'node:crypto'
 import { createRequire } from 'node:module'
 
 const requireFromControlApi = createRequire(
   new URL('../../../control-api/package.json', import.meta.url)
 )
 const bcrypt = requireFromControlApi('bcryptjs')
+const jwt = requireFromControlApi('jsonwebtoken')
+
+const V2_AUDIENCE = 'evenfire-user-session'
+const V2_LIFETIME_SECONDS = 3_600
+const V2_CLOCK_TOLERANCE_SECONDS = 5
+const V2_OVERLAP_SECONDS = 10
+const V2_ABSOLUTE_SECONDS = 30 * 24 * 60 * 60
 
 export const RECOVERY_CONTROL_API_SERVICE_TOKEN = 'synthetic-profile-recovery-token'
 
@@ -13,6 +20,7 @@ export const RECOVERY_PASSWORDS = {
   logout: 'Synthetic-Logout-Password-123',
   replacement: 'Synthetic-Replacement-Password-123',
   onboarding: 'Synthetic-Onboarding-Password-123',
+  renewal: 'Synthetic-Renewal-Password-123',
 }
 
 export const RECOVERY_USERS = {
@@ -43,6 +51,24 @@ export const RECOVERY_USERS = {
     role: 'member',
     password: RECOVERY_PASSWORDS.logout,
   },
+  renewal: {
+    id: '88888888-8888-4888-8888-888888888888',
+    email: 'renewal-member@example.invalid',
+    name: 'Synthetic Renewal Member',
+    teamId: '99999999-9999-4999-8999-999999999999',
+    teamName: 'Synthetic Renewal Team',
+    role: 'member',
+    password: RECOVERY_PASSWORDS.renewal,
+  },
+  expiringInvitee: {
+    id: '66666666-6666-4666-8666-666666666666',
+    email: 'expiring-invitee@example.invalid',
+    name: 'Synthetic Expiring Invitee',
+    teamId: '77777777-7777-4777-8777-777777777777',
+    teamName: 'Synthetic Expiring Team',
+    role: 'member',
+    password: null,
+  },
   usedInvitee: {
     id: '55555555-5555-4555-8555-555555555555',
     email: 'used-invitee@example.invalid',
@@ -65,6 +91,19 @@ export const RECOVERY_INVITATIONS = [
     teamId: RECOVERY_USERS.onboarding.teamId,
     teamName: RECOVERY_USERS.onboarding.teamName,
     userId: RECOVERY_USERS.onboarding.id,
+    expiresAt: '2030-01-01T00:00:00.000Z',
+    acceptedAt: null,
+  },
+  {
+    token: 'synthetic-expiring-session-invitation',
+    id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7',
+    email: RECOVERY_USERS.expiringInvitee.email,
+    purpose: 'member_invitation',
+    status: 'pending',
+    role: 'member',
+    teamId: RECOVERY_USERS.expiringInvitee.teamId,
+    teamName: RECOVERY_USERS.expiringInvitee.teamName,
+    userId: RECOVERY_USERS.expiringInvitee.id,
     expiresAt: '2030-01-01T00:00:00.000Z',
     acceptedAt: null,
   },
@@ -152,8 +191,11 @@ export async function createRecoveryControlApi({
   privateKey,
   issuer = 'control-api',
   audience = 'profile-ui',
+  now = Date.now,
 }) {
   if (!privateKey) throw new Error('Recovery control-api fixture requires a session signer')
+  const publicKey = createPublicKey(privateKey)
+  const nowSeconds = () => Math.floor(now() / 1000)
 
   const users = new Map()
   for (const [key, seed] of Object.entries(RECOVERY_USERS)) {
@@ -190,7 +232,9 @@ export async function createRecoveryControlApi({
     loginSuccesses: [],
     meRequests: [],
     logoutRequests: [],
+    renewRequests: [],
     passwordUpdates: [],
+    profileUpdates: [],
     unauthorizedMeRequests: [],
   }
 
@@ -217,15 +261,114 @@ export async function createRecoveryControlApi({
     }
   }
 
-  function activeSession(token) {
-    const session = sessions.get(token)
-    if (!session || session.revoked) return null
-    const user = users.get(session.userId)
-    if (!user) return null
-    if (user.lifecycleState !== 'active' || session.authGeneration !== user.lifecycleVersion) {
+  function isCurrent(session) {
+    const user = session && !session.revoked ? users.get(session.userId) : null
+    return Boolean(
+      user && user.lifecycleState === 'active' && session.authGeneration === user.lifecycleVersion
+    )
+  }
+
+  function v2Claims(token) {
+    try {
+      return jwt.verify(token, publicKey, {
+        algorithms: ['RS256'],
+        issuer,
+        audience: V2_AUDIENCE,
+        ignoreExpiration: true,
+      })
+    } catch {
       return null
     }
-    return { session, user }
+  }
+
+  function signV2(session, { jti, issuedAt }) {
+    const user = users.get(session.userId)
+    return jwt.sign(
+      {
+        sub: user.id,
+        sid: session.sid,
+        jti,
+        sv: 1,
+        ver: 2,
+        typ: 'user_session',
+        email: user.email,
+        auth_time: Math.min(session.authenticatedAt, issuedAt),
+        amr: session.amr,
+        iat: issuedAt,
+      },
+      privateKey,
+      { algorithm: 'RS256', expiresIn: V2_LIFETIME_SECONDS, issuer, audience: V2_AUDIENCE }
+    )
+  }
+
+  /**
+   * The live session a token belongs to. A superseded V2 token revokes it. An expired one is refused
+   * without looking at the session, except to renew and to sign out (`allowExpired`).
+   */
+  function liveSession(token, { allowExpired = false } = {}) {
+    const claims = v2Claims(token)
+    const session = sessions.get(claims ? claims.sid : token)
+    if (!isCurrent(session)) return null
+    if (!claims) return session
+    if (!allowExpired && nowSeconds() >= claims.exp + V2_CLOCK_TOLERANCE_SECONDS) return null
+    const { current, prior } = session
+    const accepted =
+      claims.jti === current.jti ||
+      (prior && claims.jti === prior.jti && nowSeconds() <= prior.acceptedUntil)
+    if (!accepted) session.revoked = true
+    return accepted ? session : null
+  }
+
+  function activeSession(token) {
+    const session = liveSession(token)
+    return session ? { session, user: users.get(session.userId) } : null
+  }
+
+  function renewSession(token) {
+    const session = liveSession(token, { allowExpired: true })
+    if (!session?.current) return { outcome: 'refused' }
+    const inOverlap = session.prior && nowSeconds() <= session.prior.acceptedUntil
+    if (!inOverlap) {
+      session.prior = {
+        jti: session.current.jti,
+        acceptedUntil: nowSeconds() + V2_OVERLAP_SECONDS,
+      }
+      session.current = { jti: randomUUID(), issuedAt: nowSeconds() }
+    }
+    return { outcome: inOverlap ? 'same-successor' : 'rotated', session }
+  }
+
+  /** The same token as if it had been issued more than an hour ago. Its session is not touched. */
+  function expireToken(token) {
+    const claims = v2Claims(token)
+    const session = claims && sessions.get(claims.sid)
+    if (!session) throw new Error('Only a V2 token issued by this fixture can be expired')
+    const issuedAt = nowSeconds() - V2_LIFETIME_SECONDS - 100
+    return signV2(session, { jti: claims.jti, issuedAt })
+  }
+
+  function issueV2Session(user, amr) {
+    const issuedAt = nowSeconds()
+    const session = {
+      sid: randomUUID(),
+      userId: user.id,
+      authGeneration: user.lifecycleVersion,
+      revoked: false,
+      amr,
+      authenticatedAt: issuedAt,
+      absoluteExpiresAt: issuedAt + V2_ABSOLUTE_SECONDS,
+      current: { jti: randomUUID(), issuedAt },
+      prior: null,
+    }
+    sessions.set(session.sid, session)
+    return signV2(session, session.current)
+  }
+
+  /** What a sign-in answers about its session: V2 only for who asks for it. */
+  function issuedSession(user, body, method) {
+    return body?.sessionContract === 'v2'
+      ? { token: issueV2Session(user, [method]), sessionContract: 'v2' }
+      : { token: issueSession(user), sessionContract: 'v1' }
   }
 
   function issueSession(user) {
@@ -347,8 +490,7 @@ export async function createRecoveryControlApi({
         body: {
           accepted: true,
           ...invitationPreview(invitation),
-          token: issueSession(user),
-          sessionContract: 'v1',
+          ...issuedSession(user, body, 'invitation'),
         },
       }
     }
@@ -447,21 +589,21 @@ export async function createRecoveryControlApi({
       if (!(await bcrypt.compare(password, user.passwordHash))) {
         return { status: 401, body: { error: 'Unauthorized' } }
       }
-      const token = issueSession(user)
+      const issued = issuedSession(user, body, 'pwd')
+      const isV1 = issued.sessionContract === 'v1'
       metrics.loginSuccesses.push({ userId: user.id })
       return {
         status: 200,
         body: {
-          token,
-          sessionContract: 'v1',
+          ...issued,
           me: {
             id: user.id,
             email: user.email,
             name: user.name,
             picture: null,
-            teamId: user.teamId,
-            teamName: user.teamName,
-            role: user.role,
+            teamId: isV1 ? user.teamId : null,
+            teamName: isV1 ? user.teamName : null,
+            role: isV1 ? user.role : null,
           },
         },
       }
@@ -509,8 +651,8 @@ export async function createRecoveryControlApi({
           teamName: memberTeam ? user.teamName : null,
           role: memberTeam ? user.role : null,
           profile: {
-            displayName: user.name || user.email,
-            channels: {
+            displayName: user.displayName || user.name || user.email,
+            channels: user.channels ?? {
               emails: [],
               telegramHandles: [],
               slackUserNames: [],
@@ -523,11 +665,31 @@ export async function createRecoveryControlApi({
       }
     }
 
+    // Settings reads them when it opens, and does not load without them.
+    if (method === 'GET' && path === '/external/workflow-approval-mediums/targets') {
+      return activeSession(sessionToken(headers))
+        ? { status: 200, body: { items: [] } }
+        : { status: 401, body: { error: 'Unauthorized' } }
+    }
+
+    const profileMatch = pathname.match(/^\/external\/users\/([^/]+)\/profile$/)
+    if (method === 'PUT' && profileMatch) {
+      const session = activeSession(sessionToken(headers))
+      if (!session) return { status: 401, body: { error: 'Unauthorized' } }
+      const { user } = session
+      if (user.id !== profileMatch[1]) return { status: 403, body: { error: 'Forbidden' } }
+      user.displayName = String(body?.displayName || '').trim() || null
+      user.channels = body?.channels
+      const saved = { userId: user.id, displayName: user.displayName }
+      metrics.profileUpdates.push(saved)
+      return { status: 200, body: { ...saved, channels: user.channels } }
+    }
+
     if (method === 'POST' && path === '/external/auth/session/logout') {
       const token = sessionToken(headers)
       metrics.logoutRequests.push({ hasToken: Boolean(token) })
-      const session = sessions.get(token)
-      if (!session || session.revoked) {
+      const session = liveSession(token, { allowExpired: true })
+      if (!session) {
         // Same public envelope as the real producer (sendPublicApiError): External REST
         // treats only invalid_session as an already-revoked logout.
         return {
@@ -544,6 +706,33 @@ export async function createRecoveryControlApi({
       }
       session.revoked = true
       return { status: 200, body: { revoked: true } }
+    }
+
+    if (method === 'POST' && path === '/external/auth/session/renew') {
+      const { outcome, session } = renewSession(sessionToken(headers))
+      metrics.renewRequests.push({ userId: session?.userId ?? null, outcome })
+      if (!session) {
+        return {
+          status: 401,
+          body: {
+            error: {
+              code: 'invalid_session',
+              message: 'The session is not valid.',
+              correlationId: `fixture-renew-${metrics.renewRequests.length}`,
+              retryable: false,
+            },
+          },
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          token: signV2(session, session.current),
+          sessionContract: 'v2',
+          expiresInSeconds: session.current.issuedAt + V2_LIFETIME_SECONDS - nowSeconds(),
+          absoluteExpiresAt: new Date(session.absoluteExpiresAt * 1000).toISOString(),
+        },
+      }
     }
 
     return { status: 404, body: { error: 'not_found' } }
@@ -576,6 +765,7 @@ export async function createRecoveryControlApi({
     invitations,
     metrics,
     issueSession,
+    expireToken,
     sessionValid(token) {
       return Boolean(activeSession(token))
     },

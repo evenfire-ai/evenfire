@@ -126,6 +126,16 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
     [applyApprovalList]
   )
 
+  /** The change is done by now, so a failure here is only of the list and is told apart from it. */
+  async function reloadAfterChange() {
+    try {
+      await refreshApprovalAccounts()
+    } catch (err) {
+      if (isSilentApiError(err)) return
+      setError(err instanceof Error ? err.message : 'Failed to load social channels')
+    }
+  }
+
   async function removeApprovalMediumAccount(accountId: string, isDisconnected: boolean) {
     const account = accounts.find(item => item.id === accountId)
     const isTeamsAccount = account?.medium === 'teams'
@@ -154,7 +164,7 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
     setError('')
     try {
       await disconnectWorkflowApprovalMedium(accountId)
-      applyApprovalList(await listWorkflowApprovalMediumsAndIdentities())
+      await reloadAfterChange()
       showToast(
         isDisconnected
           ? `Disconnected ${providerLabel} verification record removed.`
@@ -194,7 +204,7 @@ export function ChannelsContent({ activeChannel }: { activeChannel: SocialChanne
         }
         throw err
       }
-      applyApprovalList(await listWorkflowApprovalMediumsAndIdentities())
+      await reloadAfterChange()
       showToast(`${label} identity removed.`, { tone: 'success' })
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to remove ${label} identity`)

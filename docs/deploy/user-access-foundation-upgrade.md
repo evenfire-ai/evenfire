@@ -8,6 +8,18 @@ matters.
 
 ## Rollout order
 
+The place of Profile UI depends on the release you install:
+
+- **v0.13.0 or v0.14.0:** follow the three steps and the rollback below as they are.
+- **The release with [V2 user sessions](releases-and-upgrades.md#v2-user-sessions), or
+  a later one:** leave Profile UI out of steps 2 and 3. Roll it out last, after
+  control-api, rpc-proxy and mcp-host. To go back, start with Profile UI, and leave
+  External REST for after control-api. That Profile UI asks for sessions that an
+  earlier control-api cannot issue, so a password sign-in fails while the two are
+  paired.
+
+External REST goes before control-api in both cases.
+
 The order is owned by `keyper-labs/evenfire-infra#143`. For this release it
 replaces step 4 of the [general order](releases-and-upgrades.md#general-order)
 (all images at once):
@@ -82,8 +94,8 @@ pins this pairing:
 
 The opposite pairing, old External REST against the new control-api, is not
 supported: team create, team switch and password reset fail in it. This is why
-External REST and Profile UI roll out before control-api, and why a rollback
-starts with control-api.
+External REST rolls out before control-api, and why it goes back after it. The
+reason is only about External REST: it does not fix the place of Profile UI.
 
 If the server does not confirm a sign-out (a 404 during the rollout window, a
 503, or a network failure), Profile UI stops using the session cookie until the

@@ -34,9 +34,6 @@ function sessionMember(email: string): Me {
     id: 'user-1',
     email,
     name: 'Fixture Member',
-    role: 'member',
-    teamId: null,
-    teamName: null,
     profile: {
       displayName: 'Fixture Member',
       channels: {

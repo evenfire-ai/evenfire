@@ -16,6 +16,7 @@ import { useToast } from '@components/Toast'
 import { IconCopy } from '@components/icons'
 import { PROFILE_ROUTES } from '@constants/routes'
 import {
+  ProfileApiError,
   getConfiguredExternalRestApiBaseUrl,
   getDesktopEnvironment,
   getMe,
@@ -38,6 +39,7 @@ import {
   updateDraftRow,
 } from '@lib/profileSettings'
 import { refreshReleaseIdentity } from '@lib/releaseIdentity'
+import { RequestNotCompletedError } from '@lib/sessionErrors'
 import type { DesktopEnvironmentResponse } from '@/app/types/api'
 import type { Me } from '@/app/types/profile'
 import { SettingsChannelSection } from './SettingsChannelSection'
@@ -70,6 +72,7 @@ export function SettingsContent() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [editScope, setEditScope] = useState<EditScope>(null)
+  const [editError, setEditError] = useState('')
   const [showPasswordModal, setShowPasswordModal] = useState(false)
   const [showDesktopSetupModal, setShowDesktopSetupModal] = useState(false)
   const [desktopEnvironment, setDesktopEnvironment] = useState<DesktopEnvironmentResponse | null>(
@@ -147,6 +150,7 @@ export function SettingsContent() {
 
   function closeEditModal() {
     resetDraftFromCurrentProfile()
+    setEditError('')
     setEditScope(null)
   }
 
@@ -159,10 +163,11 @@ export function SettingsContent() {
   }
 
   async function saveProfile() {
+    if (!me || busy) return
     setBusy(true)
-    setError('')
+    setEditError('')
     try {
-      const updated = await updateProfile(displayName, draftToChannels(draft))
+      const updated = await updateProfile(me.id, displayName, draftToChannels(draft))
       const channels = normalizeProfileChannels(updated.channels)
       setMe(current =>
         current
@@ -176,19 +181,27 @@ export function SettingsContent() {
             }
           : current
       )
-      setDisplayName(updated.displayName || me?.email || '')
+      setDisplayName(updated.displayName || me.email)
       setDraft(channelsToDraft(channels))
+      setError('')
       await checkAuth()
       setEditScope(null)
       showToast('Profile settings saved.', { tone: 'success' })
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save profile settings')
+      if (err instanceof ProfileApiError && err.status === 403) {
+        setEditError(
+          'Your profile was not saved. Another account is signed in on this browser. Reload the page and try again.'
+        )
+        return
+      }
+      setEditError(err instanceof Error ? err.message : 'Failed to save profile settings')
     } finally {
       setBusy(false)
     }
   }
 
   async function submitPasswordUpdate() {
+    if (passwordBusy) return
     setPasswordError('')
     if (newPassword.length < 8) {
       setPasswordError('New password must be at least 8 characters.')
@@ -207,7 +220,11 @@ export function SettingsContent() {
       logout()
       router.replace(PROFILE_ROUTES.login({ email: nextEmail }))
     } catch (err) {
-      setPasswordError(err instanceof Error ? err.message : 'Failed to update password')
+      if (err instanceof ProfileApiError && err.status === 429) {
+        setPasswordError('Too many attempts. Wait a minute and try again.')
+      } else {
+        setPasswordError(err instanceof Error ? err.message : 'Failed to update password')
+      }
     } finally {
       setPasswordBusy(false)
     }
@@ -219,8 +236,10 @@ export function SettingsContent() {
     setDesktopEnvironment(null)
     try {
       setDesktopEnvironment(await getDesktopEnvironment())
-    } catch {
+    } catch (err) {
       setDesktopEnvironment(null)
+      // Any other failure leaves the address this page is configured with, which works.
+      if (err instanceof RequestNotCompletedError) showToast(err.message, { tone: 'error' })
     } finally {
       setDesktopSetupBusy(false)
     }
@@ -281,7 +300,7 @@ export function SettingsContent() {
                 >
                   Update password
                 </Button>
-                <Button onClick={() => setEditScope('profile')} disabled={formDisabled}>
+                <Button onClick={() => setEditScope('profile')} disabled={formDisabled || !me}>
                   Edit
                 </Button>
               </div>
@@ -301,6 +320,7 @@ export function SettingsContent() {
       {editScope ? (
         <SettingsEditModal
           busy={busy}
+          error={editError}
           title="Edit profile"
           onClose={closeEditModal}
           onSubmit={() => void saveProfile()}
@@ -383,15 +403,21 @@ export function SettingsContent() {
                   disabled={passwordBusy}
                 />
               </FormField>
-              {passwordError ? <div className="message message--error">{passwordError}</div> : null}
+              {passwordError ? (
+                <div className="message message--error" role="alert">
+                  {passwordError}
+                </div>
+              ) : null}
             </div>
             <div className="cu-modal-panel__foot">
               <Button variant="secondary" onClick={closePasswordModal} disabled={passwordBusy}>
                 Cancel
               </Button>
+              {/* Not `disabled` while it sends: the browser would take the focus away from it. */}
               <Button
                 onClick={() => void submitPasswordUpdate()}
-                disabled={passwordBusy || !currentPassword || !newPassword || !confirmPassword}
+                disabled={!currentPassword || !newPassword || !confirmPassword}
+                aria-disabled={passwordBusy}
               >
                 {passwordBusy ? 'Updating...' : 'Update password'}
               </Button>
@@ -538,12 +564,14 @@ function DesktopSetupModal({
 function SettingsEditModal({
   busy,
   children,
+  error,
   onClose,
   onSubmit,
   title,
 }: {
   busy: boolean
   children: React.ReactNode
+  error: string
   onClose: () => void
   onSubmit: () => void
   title: string
@@ -569,12 +597,20 @@ function SettingsEditModal({
           </h3>
           <ModalCloseButton onClose={onClose} disabled={busy} />
         </div>
-        <div className="cu-modal-panel__body">{children}</div>
+        <div className="cu-modal-panel__body">
+          {children}
+          {error ? (
+            <div className="message message--error" role="alert">
+              {error}
+            </div>
+          ) : null}
+        </div>
         <div className="cu-modal-panel__foot">
           <Button variant="secondary" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button onClick={onSubmit} disabled={busy}>
+          {/* Not `disabled`: the browser would take the focus away from whoever just pressed it. */}
+          <Button onClick={onSubmit} aria-disabled={busy}>
             {busy ? 'Saving...' : 'Save'}
           </Button>
         </div>

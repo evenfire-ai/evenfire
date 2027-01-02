@@ -115,6 +115,66 @@ describe('middleware/auth', () => {
     expect(authTokenMock.verifyToken).toHaveBeenCalledWith('desktop-token')
   })
 
+  describe('with the user that the page shows', () => {
+    const EXPECTED_USER = 'x-evenfire-expected-user'
+
+    async function send(expected?: string | string[]) {
+      const effect = vi.fn()
+      const app = express()
+      app.put('/change', requireAuth, (_req, res) => {
+        effect()
+        res.status(200).json({ ok: true })
+      })
+      const call = request(app)
+        .put('/change')
+        .set('x-correlation-id', 'fixture-correlation')
+        .set('cookie', 'profile_session=cookie-token')
+      // Node sends an array as one line of the header for each value.
+      if (expected !== undefined) call.set(EXPECTED_USER, expected as string)
+      const response = await call
+      return { status: response.status, body: response.body, effects: effect.mock.calls.length }
+    }
+
+    it.each([
+      ['says nothing', undefined],
+      ['names the user of the token', claims.userId],
+    ])('goes on when the request %s', async (_name, expected) => {
+      authTokenMock.verifyToken.mockReturnValue(claims)
+      expect(await send(expected)).toEqual({ status: 200, body: { ok: true }, effects: 1 })
+    })
+
+    it.each<[string, string | string[]]>([
+      ['names another user', 'user-2'],
+      ['names nobody', ''],
+      ['names the user twice', [claims.userId, claims.userId]],
+      ['names the user and another one', [claims.userId, 'user-2']],
+      ['names the user in other letters', claims.userId.toUpperCase()],
+    ])('refuses, before anything is done, a request that %s', async (_name, expected) => {
+      authTokenMock.verifyToken.mockReturnValue(claims)
+      expect(await send(expected)).toEqual({
+        status: 409,
+        body: {
+          error: {
+            code: 'session_account_changed',
+            message: 'Another account is signed in on this browser.',
+            correlationId: 'fixture-correlation',
+            retryable: false,
+          },
+        },
+        effects: 0,
+      })
+    })
+
+    it('answers as always to a token that is not valid, whoever the request names', async () => {
+      authTokenMock.verifyToken.mockReturnValue(null)
+      expect(await send('user-2')).toEqual({
+        status: 401,
+        body: { error: 'Unauthorized' },
+        effects: 0,
+      })
+    })
+  })
+
   it('requireSelf forbids modifying another user', async () => {
     authTokenMock.verifyToken.mockReturnValue(claims)
 

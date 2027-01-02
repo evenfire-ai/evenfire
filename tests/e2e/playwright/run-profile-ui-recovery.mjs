@@ -9,6 +9,11 @@ const requiredTestTitles = [
   'J1 invitation onboarding ends in guided sign-in and a real login',
   'J2 recovery link clears the logout fence, revokes the prior session, and leads to login',
   'J3 logout returns to login and the previous session is rejected',
+  'J4 two tabs with an expired token renew it once and both keep the session',
+  'J4 signing out ends the session with a request sent in the click itself',
+  'J4 a sign-in waits for the renewal of another account and keeps its own session',
+  'J4 a change asked for in the page of one account is not made in the account that signed in since',
+  'J4 an invited person whose token expired still sets the password',
   'negative routes show an explicit error and never issue a session',
   'direct access to the authenticated home without login shows the login form',
 ]
@@ -16,6 +21,7 @@ const requiredSpecFiles = [
   'j1-invitation-onboarding.spec.ts',
   'j2-password-recovery.spec.ts',
   'j3-logout.spec.ts',
+  'j4-session-renewal.spec.ts',
   'negative-routes.spec.ts',
 ]
 

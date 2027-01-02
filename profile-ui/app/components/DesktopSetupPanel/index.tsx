@@ -6,6 +6,7 @@ import { useAuth } from '@components/AuthContext'
 import { Button } from '@components/Button'
 import { ProfileApiError, createDesktopAuthorization, isSilentApiError } from '@lib/api'
 import { navigateToDesktopApp } from '@lib/desktopAppLinks'
+import { errorMessageOr } from '@lib/sessionErrors'
 import type { DesktopSetupState } from './types'
 
 const AUTHORIZE_COPY = 'Authorize Evenfire Desktop to finish setting up with this account.'
@@ -22,6 +23,7 @@ export function DesktopSetupPanel() {
   const { authState } = useAuth()
   const email = (authState.me?.email ?? '').trim().toLowerCase()
   const [state, setState] = useState<DesktopSetupState>('idle')
+  const [failure, setFailure] = useState(FAILED_COPY)
 
   async function authorize() {
     if (!email) return
@@ -31,19 +33,19 @@ export function DesktopSetupPanel() {
       navigateToDesktopApp(buildDesktopSetupDeepLink({ email, authorizationToken }))
       setState('opened')
     } catch (error) {
-      // Not logged and not shown: the error can carry the edge's body. An expired session (a
-      // silent 401) has already handed the page back to sign-in; anything else is retried
-      // by pressing the button again.
+      // Not logged, and shown only when it was written for the user: the error can carry the
+      // edge's body. A session that is over (a silent error) has already handed the page back to
+      // sign-in; anything else is retried by pressing the button again.
       if (isSilentApiError(error)) {
         setState('idle')
         return
       }
+      setFailure(errorMessageOr(error, FAILED_COPY))
       setState(error instanceof ProfileApiError && error.status === 404 ? 'unavailable' : 'failed')
     }
   }
 
-  const errorCopy =
-    state === 'unavailable' ? UNAVAILABLE_COPY : state === 'failed' ? FAILED_COPY : ''
+  const errorCopy = state === 'unavailable' ? UNAVAILABLE_COPY : state === 'failed' ? failure : ''
 
   return (
     <main className="center-page">

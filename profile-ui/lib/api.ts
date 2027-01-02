@@ -27,66 +27,53 @@ import type {
   Role,
   UpdateNotificationPreferencesInput,
 } from '../app/types/profile'
+import { type SessionCoordinator, createSessionCoordinator } from './sessionCoordinator'
+import { browserSessionDeps } from './sessionCoordinator/browser'
+import type { Reply, RequestOptions, RequestOutcome, SessionUser } from './sessionCoordinator/types'
+import { OtherAccountError, RequestDroppedError, RequestNotCompletedError } from './sessionErrors'
 
 export type { InvitationPreview } from '../app/types/api'
 
 let globalHandleAuthError: (() => void) | null = null
+let handleAccountSwitch: ((me: SessionUser) => void) | null = null
 
-type ApiRequestOptions = {
-  silentUnauthorized?: boolean
-  /**
-   * Allows one invitation-proof request through the unconfirmed-logout fence.
-   * Two token-plus-email proofs use it, and neither reads the surviving cookie:
-   * - a password-reset submission clears that cookie server-side, so the screen
-   *   releases the fence after the server accepts the recovery action;
-   * - an invitation acceptance that is not a replay sets a new session cookie
-   *   for the invitee, which replaces the fenced cookie, so `acceptInvitation`
-   *   releases the fence; a replay sets no cookie and keeps it.
-   * Ordinary session requests must not bypass the fence.
-   */
-  allowUnconfirmedLogout?: boolean
+const SESSION_UNCONFIRMED =
+  "We couldn't confirm your session. Your request was not completed. Try again in a moment."
+const WAITED_TOO_LONG = 'Your request waited too long and was not sent. Try again.'
+const WRONG_PASSWORD = 'Current password is incorrect.'
+const PAGE_OUT_OF_DATE =
+  "This page can't sign you in because it's out of date. Reload it and try again."
+const PASSWORD_NOT_CHANGED =
+  'Your password was not changed. Check your current password and try again.'
+
+let coordinator: SessionCoordinator | null = null
+
+function session(): SessionCoordinator {
+  coordinator ??= createSessionCoordinator(
+    browserSessionDeps({
+      onSessionEnded: () => {
+        clearToken()
+        globalHandleAuthError?.()
+      },
+      onAccountSwitched: me => handleAccountSwitch?.(me),
+    })
+  )
+  return coordinator
 }
 
-const PROFILE_LOGOUT_UNCONFIRMED_KEY = 'profile_logout_unconfirmed'
-let logoutUnconfirmedInMemory = false
-
-function hasUnconfirmedLogout(): boolean {
-  if (typeof window === 'undefined') return false
-  if (logoutUnconfirmedInMemory) return true
-  try {
-    return window.localStorage.getItem(PROFILE_LOGOUT_UNCONFIRMED_KEY) === 'true'
-  } catch {
-    return false
-  }
-}
-
-function markLogoutUnconfirmed(): boolean {
-  if (typeof window === 'undefined') return false
-  logoutUnconfirmedInMemory = true
-  try {
-    window.localStorage.setItem(PROFILE_LOGOUT_UNCONFIRMED_KEY, 'true')
-  } catch {
-    // Only this page is fenced; the caller must not report a durable sign-out.
-    return false
-  }
-  return true
+/** Forgets what this page knows of its session, as loading it again does. For the tests. */
+export function resetSession(): void {
+  coordinator = null
 }
 
 /**
- * Clears the logout fence. The fence is released only after a successful
- * password login (parsed response), a confirmed logout, an accepted recovery submission, a
- * non-replay invitation acceptance that set a new session cookie, or an OIDC callback that
- * just set a new session (it leaves a short-lived marker cookie that `/oidc/signed-in` checks).
- * A recovery page view never releases it, and neither does opening `/oidc/signed-in` by hand.
+ * Clears the logout fence for an OIDC callback that just set a new session (it leaves a
+ * short-lived marker cookie that `/oidc/signed-in` checks; opening that page by hand never clears
+ * it). The other sign-ins, a confirmed logout and an accepted recovery clear it by themselves in
+ * the coordinator. A recovery page view never does.
  */
 export function clearUnconfirmedLogout(): void {
-  if (typeof window === 'undefined') return
-  logoutUnconfirmedInMemory = false
-  try {
-    window.localStorage.removeItem(PROFILE_LOGOUT_UNCONFIRMED_KEY)
-  } catch {
-    // A successful login remains usable for the current page even if storage is unavailable.
-  }
+  session().clearUnconfirmedLogout()
 }
 
 export class AuthExpiredError extends Error {
@@ -114,6 +101,11 @@ export function setGlobalAuthErrorHandler(handler: () => void): void {
   globalHandleAuthError = handler
 }
 
+/** Called once in a page that was reloaded because another account signed in from another tab. */
+export function setAccountSwitchHandler(handler: (me: SessionUser) => void): void {
+  handleAccountSwitch = handler
+}
+
 export function isSilentApiError(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && (error as { silent?: unknown }).silent)
 }
@@ -127,11 +119,27 @@ function query(params: Record<string, string | undefined>): string {
   return value ? `?${value}` : ''
 }
 
-function handleUnauthorized(): never {
-  clearToken()
-  globalHandleAuthError?.()
-  throw new AuthExpiredError()
+/** The answer of the server, or the error that explains why there is none. */
+function answerOf(outcome: RequestOutcome): Reply {
+  switch (outcome.kind) {
+    case 'response':
+      return outcome
+    case 'ended':
+      clearToken()
+      throw new AuthExpiredError()
+    case 'dropped':
+      throw new RequestDroppedError(session().isReloading())
+    case 'unavailable':
+    case 'rejected':
+      throw new RequestNotCompletedError(SESSION_UNCONFIRMED)
+    case 'stale':
+      throw new RequestNotCompletedError(WAITED_TOO_LONG)
+    case 'no-answer':
+      throw outcome.error
+  }
 }
+
+const isOk = ({ status }: { status: number }) => status >= 200 && status < 300
 
 // The public envelope may carry an object `error` with a code, or the legacy
 // `error` field. A top-level `code` is the stable machine code invitation
@@ -166,10 +174,8 @@ function publicErrorFields(text: string): { code?: string; detail?: string } {
   }
 }
 
-async function parseJsonResponse(res: Response): Promise<unknown> {
-  const text = await res.text()
-  if (!text.trim()) return undefined
-  return JSON.parse(text)
+function parseJson(text: string): unknown {
+  return text.trim() ? JSON.parse(text) : undefined
 }
 
 export function clearToken(): void {
@@ -192,30 +198,11 @@ export function clearToken(): void {
 export async function apiGet(
   path: string,
   q: Record<string, string | undefined> = {},
-  options: ApiRequestOptions = {}
+  options: RequestOptions = {}
 ) {
-  if (hasUnconfirmedLogout()) {
-    if (options.silentUnauthorized) {
-      clearToken()
-      throw new AuthExpiredError()
-    }
-    handleUnauthorized()
-  }
-  const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}${path}${query(q)}`, {
-    cache: 'no-store',
-    credentials: 'include',
-  })
-  if (!res.ok) {
-    if (res.status === 401) {
-      if (options.silentUnauthorized) {
-        clearToken()
-        throw new AuthExpiredError()
-      }
-      handleUnauthorized()
-    }
-    throw new Error(`${res.status} ${res.statusText}`)
-  }
-  return parseJsonResponse(res)
+  const reply = answerOf(await session().request('GET', `${path}${query(q)}`, undefined, options))
+  if (!isOk(reply)) throw new Error(`${reply.status} ${reply.statusText}`)
+  return parseJson(reply.text)
 }
 
 export async function apiSend(
@@ -223,26 +210,18 @@ export async function apiSend(
   path: string,
   body?: unknown,
   q: Record<string, string | undefined> = {},
-  extraHeaders: Record<string, string> = {},
-  options: ApiRequestOptions = {}
+  headers: Record<string, string> = {}
 ) {
-  if (hasUnconfirmedLogout() && !options.allowUnconfirmedLogout) handleUnauthorized()
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...extraHeaders,
-  }
-
-  const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}${path}${query(q)}`, {
-    method,
+  const outcome = await session().request(method, `${path}${query(q)}`, body || undefined, {
     headers,
-    credentials: 'include',
-    body: body ? JSON.stringify(body) : undefined,
   })
-  if (!res.ok) {
-    const text = await res.text()
-    if (res.status === 401) handleUnauthorized()
+  return bodyOf(answerOf(outcome))
+}
+
+function bodyOf({ status, statusText, text }: Omit<Reply, 'body'>): unknown {
+  if (!isOk({ status })) {
     const publicError = publicErrorFields(text)
-    const detail = publicError.detail || res.statusText
+    const detail = publicError.detail || statusText
     // profile-ui reaches control-api through external-rest-api, whose error handler
     // forwards control-api's status and { error: '<code>' } body
     // (externalRestPublicErrorHandler in external-rest-api/src/app.ts), so
@@ -267,55 +246,64 @@ export async function apiSend(
     // A 503 with either code means no verification code could be created for
     // this request, so the same action can be sent again.
     if (
-      res.status === 503 &&
+      status === 503 &&
       (publicError.code === 'challenge_code_unavailable' ||
         publicError.code === 'link_session_code_unavailable')
     ) {
       throw new ProfileApiError(
-        res.status,
+        status,
         publicError.code,
         'A verification code could not be created right now. Try again in a moment.'
       )
     }
     // control-api sends a sentence for the person; the status adds nothing to it.
     if (publicError.code === 'removal_busy') {
-      throw new ProfileApiError(res.status, publicError.code, detail)
+      throw new ProfileApiError(status, publicError.code, detail)
     }
     throw new ProfileApiError(
-      res.status,
+      status,
       publicError.code ?? null,
-      `${res.status} ${res.statusText} - ${detail}`
+      `${status} ${statusText} - ${detail}`
     )
   }
-  if (res.status === 204) {
+  if (status === 204) {
     return null
   }
-  return parseJsonResponse(res)
+  return parseJson(text)
 }
 
-export async function loginWithPassword(
-  email: string,
-  password: string
-): Promise<PasswordLoginResponse> {
-  const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/auth/password-login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({ email, password }),
-  })
-  if (!res.ok) {
-    const text = await res.text()
-    const detail = publicErrorFields(text).detail || res.statusText
-    throw new Error(`${res.status} ${res.statusText} - ${detail}`)
+function meFromPasswordLoginResponse(me: PasswordLoginResponse['me']): Me {
+  return {
+    id: me.id,
+    email: me.email,
+    name: me.name || undefined,
+    picture: me.picture || undefined,
+    profile: {
+      displayName: me.name || me.email,
+      channels: {
+        emails: [],
+        telegramHandles: [],
+        slackUserNames: [],
+        telegramIds: [],
+        discordUserNames: [],
+        whatsappNumbers: [],
+      },
+    },
   }
-  const body = (await res.json()) as PasswordLoginResponse
+}
+
+/** Returns who signed in, even if `/me` could not be read right after. */
+export async function loginWithPassword(email: string, password: string): Promise<Me> {
+  const outcome = await session().login(email, password)
+  const reply = answerOf(outcome)
+  if (reply.status === 426) throw new ProfileApiError(426, 'upgrade_required', PAGE_OUT_OF_DATE)
+  const body = bodyOf(reply) as PasswordLoginResponse
   clearToken()
-  clearUnconfirmedLogout()
-  return body
+  return (outcome.me as Me | null | undefined) ?? meFromPasswordLoginResponse(body.me)
 }
 
 // Plain fetch on purpose: the login panel runs while signed out, so this call must not trip the
-// logout fence or the global auth-expired handler that apiGet enforces.
+// logout fence or start a session renewal, as apiGet does.
 export async function getOidcSignInMethod(): Promise<OidcSignInMethod | null> {
   try {
     const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/oidc/profile-flow/configuration`)
@@ -336,30 +324,10 @@ export async function logoutProfileUI(): Promise<{
   fencePersisted: boolean
   sessionAbsent: boolean
 }> {
-  const fencePersisted = markLogoutUnconfirmed()
-  let revocationConfirmed = false
-  let sessionAbsent = false
-  try {
-    const response = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/auth/logout`, {
-      method: 'POST',
-      credentials: 'include',
-    })
-    if (response.ok) {
-      // The edge also answers 200 when the request carried no session, for example after
-      // an earlier failed logout expired the cookie. Only an answer for a presented
-      // session confirms revocation; a missing field confirms nothing.
-      const body = (await response.json()) as { sessionPresented?: unknown }
-      revocationConfirmed = body.sessionPresented === true
-      sessionAbsent = body.sessionPresented === false
-    }
-  } catch {
-    // The browser cannot expire an HttpOnly cookie without a server response.
-    // The local marker prevents that cookie from restoring or authorizing Profile state.
-  } finally {
-    clearToken()
-  }
-  if (revocationConfirmed) clearUnconfirmedLogout()
-  return { revocationConfirmed, fencePersisted, sessionAbsent }
+  const answered = session().logout()
+  clearToken()
+  const { confirmed, fencePersisted, sessionAbsent } = await answered
+  return { revocationConfirmed: confirmed, fencePersisted, sessionAbsent }
 }
 
 export async function requestPasswordReset(email: string): Promise<{ requested: true }> {
@@ -384,28 +352,10 @@ export async function acceptInvitation(
   invitationUrlId: string,
   email: string
 ): Promise<AcceptInvitationResponse> {
-  const response = (await apiSend(
-    'POST',
-    '/api/v1/invitations/accept',
-    { token: invitationUrlId, email },
-    {},
-    {},
-    { allowUnconfirmedLogout: true }
-  )) as AcceptInvitationResponse
+  const outcome = await session().acceptInvitation(invitationUrlId, email)
+  const response = bodyOf(answerOf(outcome)) as AcceptInvitationResponse
   clearToken()
-  // A non-replay accept set a new session cookie for the invitee, replacing the
-  // cookie the fence protected. A replay sets no cookie, so the fence stays.
-  if (!response.replay) clearUnconfirmedLogout()
   return response
-}
-
-export async function setupInvitationPassword(
-  invitationId: string,
-  password: string
-): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  return apiSend('POST', '/api/v1/invitations/password', { invitationId, password }) as Promise<
-    InvitationPreview & { passwordUpdated: boolean }
-  >
 }
 
 export async function setupInvitationPasswordWithToken(
@@ -414,19 +364,13 @@ export async function setupInvitationPasswordWithToken(
   invitationId: string,
   password: string
 ): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  const response = (await apiSend(
-    'POST',
-    '/api/v1/invitations/password-reset',
-    {
-      token: invitationUrlId,
-      email,
-      invitationId,
-      password,
-    },
-    {},
-    {},
-    { allowUnconfirmedLogout: true }
-  )) as InvitationPreview & { passwordUpdated: boolean }
+  const outcome = await session().resetPassword({
+    token: invitationUrlId,
+    email,
+    invitationId,
+    password,
+  })
+  const response = bodyOf(answerOf(outcome)) as InvitationPreview & { passwordUpdated: boolean }
   clearToken()
   return response
 }
@@ -437,38 +381,55 @@ export async function setupAcceptedInvitationPasswordWithToken(
   invitationId: string,
   password: string
 ): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  const response = (await apiSend('POST', '/api/v1/invitations/password', {
+  const outcome = await session().setInvitationPassword(email, {
     token: invitationUrlId,
     email,
     invitationId,
     password,
-  })) as InvitationPreview & { passwordUpdated: boolean }
+  })
+  if (outcome.kind === 'other-account') throw new OtherAccountError(outcome.email, email)
+  const response = bodyOf(answerOf(outcome)) as InvitationPreview & { passwordUpdated: boolean }
   clearToken()
   return response
 }
 
-export async function getMe(options: ApiRequestOptions = {}): Promise<Me> {
-  return apiGet('/api/v1/me', {}, options) as Promise<Me>
+export async function getMe(): Promise<Me> {
+  return apiGet('/api/v1/me') as Promise<Me>
 }
 
+/** Who the page belongs to. Renews the session if its token expired. */
+export async function checkSession(): Promise<Me> {
+  return answerOf(await session().checkSession()).body as Me
+}
+
+/**
+ * `userId` is the account whose profile was edited. The cookie may belong to another account by
+ * now (another tab signed in). The server refuses the write for it, also an edge that does not know
+ * the header every change carries.
+ */
 export async function updateProfile(
+  userId: string,
   displayName: string,
   channels: Channels
 ): Promise<ProfileUpdateResponse> {
   return apiSend('PUT', '/api/v1/me/profile', {
+    userId,
     displayName,
     channels,
   }) as Promise<ProfileUpdateResponse>
 }
 
+/** Blames the current password only when nothing else explains the refusal. */
 export async function updatePassword(
   currentPassword: string,
   newPassword: string
 ): Promise<{ updated: true }> {
-  return apiSend('PUT', '/api/v1/me/password', {
-    currentPassword,
-    newPassword,
-  }) as Promise<{ updated: true }>
+  const outcome = await session().changePassword(currentPassword, newPassword)
+  if (outcome.kind === 'wrong-password') throw new RequestNotCompletedError(WRONG_PASSWORD)
+  if (outcome.kind === 'password-not-changed') {
+    throw new RequestNotCompletedError(PASSWORD_NOT_CHANGED)
+  }
+  return bodyOf(answerOf(outcome)) as { updated: true }
 }
 
 export async function getManageableTeams(): Promise<{ items?: ManageableTeam[] }> {
@@ -581,15 +542,11 @@ export async function getDesktopEnvironment(): Promise<DesktopEnvironmentRespons
   return apiGet('/api/v1/desktop/environment') as Promise<DesktopEnvironmentResponse>
 }
 
-// silentUnauthorized on purpose: the release identity only feeds a label, so a
-// 401 here must not run the global auth handler and bounce the user to login.
-// The page's own getMe() call owns that decision.
+// Silent on purpose: the release identity only feeds a label, so the end of the
+// session found here must not bounce the user to login. The page's own getMe()
+// call owns that decision.
 export async function getDesktopRelease(): Promise<DesktopReleaseResponse> {
-  return apiGet(
-    '/api/v1/desktop/release',
-    {},
-    { silentUnauthorized: true }
-  ) as Promise<DesktopReleaseResponse>
+  return apiGet('/api/v1/desktop/release', {}, { silent: true }) as Promise<DesktopReleaseResponse>
 }
 
 export function getConfiguredExternalRestApiBaseUrl(): string {

@@ -17,9 +17,6 @@ const authState = vi.hoisted(
       id: 'user-1',
       email: 'ada@example.com',
       name: 'Ada Admin',
-      role: 'admin',
-      teamId: 'team-1',
-      teamName: 'Core Team',
       profile: {
         displayName: 'Ada Admin',
         channels: {

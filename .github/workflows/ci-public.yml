@@ -1446,6 +1446,7 @@ jobs:
           tests/e2e/playwright/profile-ui-recovery/j1-invitation-onboarding.spec.ts
           tests/e2e/playwright/profile-ui-recovery/j2-password-recovery.spec.ts
           tests/e2e/playwright/profile-ui-recovery/j3-logout.spec.ts
+          tests/e2e/playwright/profile-ui-recovery/j4-session-renewal.spec.ts
           tests/e2e/playwright/profile-ui-recovery/negative-routes.spec.ts
 
   # ─── Registry contract — boot evenfire-registry and drive the real client ──

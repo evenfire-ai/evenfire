@@ -45,6 +45,13 @@ The routes under `/api/v1/team/` and `/api/v1/directory/search` act on the team 
 session has none, so use `/api/v1/teams/:teamId` instead. The lists of members, contexts and agents
 have no equivalent there.
 
+A request of a session may send `X-Evenfire-Expected-User` with the id of the user it is for. If the
+session is of another user, the answer is a 409 with the code `session_account_changed` and nothing
+is done. Profile UI sends it with every change: the tabs of a browser share one session cookie, and
+one of them may still show the account that was signed in before. Without the header nothing is
+compared. `GET /api/v1/me` and the routes that sign in, renew, sign out or are proved by a link do
+not look at it.
+
 ## Roles
 
 - `admin`: invite and delete members
