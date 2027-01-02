@@ -404,7 +404,8 @@ export async function checkSession(): Promise<Me> {
 
 /**
  * `userId` is the account whose profile was edited. The cookie may belong to another account by
- * now (another tab signed in), and only with this field does the server refuse the write.
+ * now (another tab signed in). The server refuses the write for it, also an edge that does not know
+ * the header every change carries.
  */
 export async function updateProfile(
   userId: string,

@@ -256,8 +256,129 @@ describe('guards of the session coordinator', () => {
     await b.run(act.readMe(0), act.rest())
     await luisElsewhere()
     await b.run(act.save(0), act.rest())
-    expect(b.op('save').outcome).toMatchObject({ status: 403 })
+    expect(b.op('save').outcome).toEqual({ kind: 'dropped' })
+    expect(b.count('reload')).toBe(1)
     expect(b.w.server.effects).toEqual([])
+  })
+
+  // ── A change for somebody else than who is signed in ─────────────────────
+
+  it('the refusal of a change does not reload the page of who has signed in since', async () => {
+    await open()
+    await luisElsewhere()
+    await b.run(act.mutate(0))
+    await b.f.until(b.w, /mutate #\d+ headers 409/)
+    await b.run(act.logout(0))
+    await b.allBut(/mutate/)
+    await b.run(act.login(0, 'ana'))
+    await b.allBut(/mutate/)
+    const before = b.w.requests.length
+    await b.run(act.rest())
+    expect(b.op('mutate').outcome).toEqual({ kind: 'dropped' })
+    expect(b.count('reload')).toBe(0)
+    expect(b.paths(before)).toEqual([])
+    expect(b.w.tabs[0]!.shown).toEqual(ANA)
+  })
+
+  it.each([
+    ['ends the session', false],
+    ['ends the session and another one brings who entered elsewhere', true],
+  ])('who signs in is known even if, meanwhile, a late read %s', async (_n, readsMe) => {
+    await open()
+    await b.run(act.logout(0), act.rest(), act.login(0, 'ana'))
+    await b.f.until(b.w, /0\.1 GET \/me #\d+ arrives/)
+    const me = new RegExp(`/me #${b.w.requests.length} `)
+    // The screen from before the sign-in is still at work when another page signs out.
+    const page = b.w.tabs[0]!
+    const lateRead = (kind: string, path: string) =>
+      b.w.run(kind, page, op => page.coordinator.request('GET', path, { op: op.id }))
+    await b.run(act.logout(1))
+    lateRead('get', '/api/v1/data')
+    await b.allBut(me)
+    expect(b.op('get').outcome).toEqual({ kind: 'ended' })
+    await b.run(act.oidc(1, 'luis'))
+    await b.allBut(me)
+    if (readsMe) {
+      lateRead('me', '/api/v1/me')
+      await b.allBut(me)
+      expect(b.op('me').outcome).toMatchObject({ status: 200, body: { id: LUIS.id } })
+    }
+    await b.run(act.rest())
+    expect(b.op('login').outcome).toMatchObject({ status: 200, me: null })
+    expect(page.shown).toEqual(ANA)
+
+    await b.run(act.mutate(0), act.rest())
+    expect(b.op('mutate')).toMatchObject({ user: ANA, outcome: { kind: 'dropped' } })
+    expect(b.sent('/mutate')).toMatchObject([{ status: 409, expectedUser: ANA.id }])
+    expect(b.w.server.effects).toEqual([])
+    expect(b.w.tabs[0]!.shown).toEqual(LUIS)
+  })
+
+  it('a silent request that finds the session over does not forget whose page it is', async () => {
+    await open()
+    await b.run(act.revoke('ana'), act.get(0, 1, true), act.rest())
+    expect(b.op('silent').outcome).toEqual({ kind: 'ended' })
+    expect(b.w.tabs[0]!.shown).toEqual(ANA)
+    await b.run(act.logout(1), act.rest(), act.login(1, 'luis'), act.rest())
+    await b.run(act.mutate(0), act.rest())
+    expect(b.sent('/mutate')).toMatchObject([{ status: 409, expectedUser: ANA.id }])
+    expect(b.w.server.effects).toEqual([])
+    expect(b.count('reload')).toBe(1)
+  })
+
+  it('several changes refused at once reload the page once, with its notice', async () => {
+    await open()
+    await luisElsewhere()
+    await b.run(act.mutate(0), act.mutate(0), act.password(0, true), act.rest())
+    expect(b.w.server.effects).toEqual([])
+    expect(b.w.server.attempts).toEqual([])
+    expect(b.count('reload')).toBe(1)
+    expect(b.w.seen.filter(e => e.type === 'notice')).toMatchObject([{ me: LUIS }])
+    // The page that loaded is of Luis, and works.
+    await b.run(act.mutate(0), act.rest())
+    expect(b.op('mutate').outcome).toMatchObject({ kind: 'response', status: 200 })
+    expect(b.w.server.effects).toMatchObject([{ user: LUIS }])
+    expect(b.count('reload')).toBe(1)
+  })
+
+  it.each([
+    ['a 409 with another code', 409, { error: { code: 'fixture_other_conflict' } }],
+    ['a 409 with the code in another place', 409, { error: 'session_account_changed' }],
+    ['a 409 with no body', 409, null],
+    ['the code with another status', 403, { error: { code: 'session_account_changed' } }],
+  ])('%s reaches the page as it is', async (_n, status, body) => {
+    await open()
+    b.answers('/mutate', a => ({ ...a, status, body }))
+    await b.run(act.mutate(0), act.rest())
+    expect(b.op('mutate').outcome).toMatchObject({ kind: 'response', status, body })
+    expect(b.count('reload')).toBe(0)
+  })
+
+  it('a 409 of the password change that is not of the account reaches the page too', async () => {
+    await open()
+    b.w.server.passwordless.add(ANA.id)
+    await b.run(act.password(0, true), act.rest())
+    expect(b.op('password').outcome).toMatchObject({ kind: 'response', status: 409 })
+    expect(b.count('reload')).toBe(0)
+  })
+
+  it('an expired token is refused before anybody looks at whose page it is', async () => {
+    await open()
+    await luisElsewhere()
+    await b.run(act.expire(), act.mutate(0), act.rest())
+    expect(b.sent('/mutate').map(r => r.status)).toEqual([401])
+    expect(b.op('mutate').outcome).toEqual({ kind: 'dropped' })
+    expect(b.count('reload')).toBe(1)
+  })
+
+  it('a sign-out in the page of one ends the session of the other, and a read brings their data', async () => {
+    await open()
+    await luisElsewhere()
+    await b.run(act.get(0, 1), act.rest())
+    expect(b.op('get').outcome).toMatchObject({ status: 200, body: { owner: LUIS.id } })
+    await b.run(act.logout(0), act.rest())
+    expect(b.op('logout').outcome).toMatchObject({ confirmed: true })
+    expect(b.w.server.alive(b.w.jar)).toBeNull()
   })
 
   it.each([
@@ -355,7 +476,9 @@ describe('guards of the session coordinator', () => {
     const held = new RegExp(`/me #${b.w.requests.length} `)
     await b.run(act.login(1, 'ana'))
     await b.allBut(held)
-    await b.run(act.check(0))
+    // No page asks while it signs in; the rule does not depend on that.
+    const page = b.w.tabs[0]!
+    b.w.run('check', page, () => page.coordinator.checkSession())
     await b.allBut(new RegExp(`${held.source}|reloads`))
     expect(b.count('reload')).toBe(1)
     await b.allBut(/reloads/)
@@ -1485,7 +1608,10 @@ describe('guards of the session coordinator', () => {
     const hang = act.fault('/auth/session/renew', 'hang-before')
     await b.run(act.accept(0), act.rest(), act.expire(), hang, hang, act.get(1, 1))
     await b.f.until(b.w, /1\.1 GET \/me #\d+ arrives/)
-    await b.run(act.invitationPassword(0), act.login(0, 'ana'))
+    await b.run(act.invitationPassword(0))
+    // No page sends the two at once; the rule does not depend on that.
+    const page = b.w.tabs[0]!
+    b.w.run('login', page, () => page.coordinator.login(ANA.email, 'right'))
     for (let i = 0; i < 2; i += 1) {
       await b.slow(/1\.1 GET \/me/, 3_000)
       await b.f.until(b.w, /renew #\d+ arrives/)

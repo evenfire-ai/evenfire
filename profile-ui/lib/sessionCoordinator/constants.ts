@@ -18,3 +18,8 @@ export const ME_FRESH_MS = 5_000
 export const CLICK_AGE_MS = 60_000
 /** The second one recovers an answer that was lost, inside the overlap that the server allows. */
 export const MAX_RENEWALS = 2
+
+/** Sent with every change: the user the page showed when it was asked for. */
+export const EXPECTED_USER_HEADER = 'X-Evenfire-Expected-User'
+/** What the edge answers, before doing anything, when the session is of somebody else. */
+export const SESSION_ACCOUNT_CHANGED = 'session_account_changed'

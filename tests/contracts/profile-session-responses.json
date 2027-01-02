@@ -420,6 +420,38 @@
       "error": "You can only update your own profile details"
     }
   },
+  "changeForAnotherAccount": {
+    "request": {
+      "method": "PUT",
+      "path": "/me/profile",
+      "body": {
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "displayName": "Saved name",
+        "channels": {
+          "emails": [],
+          "telegramHandles": [],
+          "slackUserNames": [],
+          "telegramIds": [],
+          "discordUserNames": [],
+          "whatsappNumbers": []
+        }
+      },
+      "headers": {
+        "X-Evenfire-Expected-User": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    "session": "other",
+    "controlApi": [],
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "session_account_changed",
+        "message": "Another account is signed in on this browser.",
+        "correlationId": "contract-correlation",
+        "retryable": false
+      }
+    }
+  },
   "renewed": {
     "request": {
       "method": "POST",

@@ -91,6 +91,8 @@ export type Request = {
   /** A sign-out not confirmed yet, as this page can know it. */
   fenced: boolean
   asksV2: boolean
+  /** For whom it says it is, if it does. */
+  expectedUser: string | null
   idempotencyKey: string | null
   keepalive: boolean
   credentials: string | undefined
@@ -382,6 +384,7 @@ export class World {
         coveredSeq: null,
         fenced: this.fenceUp() || tab.fencedInMemory,
         asksV2: new Headers(init.headers).get('x-evenfire-session-contract') === 'v2',
+        expectedUser: new Headers(init.headers).get('x-evenfire-expected-user'),
         idempotencyKey: new Headers(init.headers).get('idempotency-key'),
         keepalive: init.keepalive === true,
         credentials: init.credentials,
@@ -449,13 +452,13 @@ export class World {
           if (outage) {
             // Only a sign-in is limited by a route that answers in JSON.
             const kind = outage === '429' && path === '/auth/password-login' ? '429 json' : outage
-            answer = this.server.fail(kind, r.method, path, r.cookie, r.body)
+            answer = this.server.fail(kind, r.method, path, r.cookie, r.body, r.expectedUser)
           } else if (fault === '503' || fault === '429') {
             answer = { status: Number(fault), body: { error: 'authority_unavailable' } }
             if (path === '/auth/logout') answer.cookie = null
           } else {
             this.serverRequest = r
-            answer = this.server.handle(r.method, path, r.cookie, r.body, r.asksV2)
+            answer = this.server.handle(r.method, path, r.cookie, r.body, r.asksV2, r.expectedUser)
             this.serverRequest = null
             if (fault === '503-applied') answer = { status: 503, body: {} }
           }

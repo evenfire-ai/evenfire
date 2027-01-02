@@ -81,7 +81,7 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
   }
 
   async function requestReal(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     path: string,
     input: { body?: unknown; sessionToken?: string } = {}
   ) {
@@ -107,7 +107,7 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
   }
 
   async function requestFixture(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     path: string,
     input: { body?: unknown; sessionToken?: string } = {}
   ) {
@@ -120,7 +120,7 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
   }
 
   async function expectParity(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     path: string,
     input: { body?: unknown; sessionToken?: string } = {}
   ) {
@@ -232,6 +232,9 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
     const { createExternalAuthRouter } = await import('../src/routes/external/auth.js')
     const { createExternalUsersRouter } = await import('../src/routes/external/users.js')
 
+    const { createExternalWorkflowApprovalMediumsRouter } =
+      await import('../src/routes/external/workflow-approval-mediums.routes.js')
+
     const app = express()
     app.use(express.json())
     app.use(requireInternalToken)
@@ -240,6 +243,9 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
     controlApi.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
     controlApi.use(createExternalAuthRouter({} as Parameters<typeof createExternalAuthRouter>[0]))
     controlApi.use(createExternalUsersRouter({} as Parameters<typeof createExternalUsersRouter>[0]))
+    controlApi.use(
+      createExternalWorkflowApprovalMediumsRouter(fakeChannelGateway({ channels: [] }))
+    )
     app.use('/api/v1', controlApi)
     app.use(clerumErrorHandler)
     controlServer = app.listen(0, '127.0.0.1')
@@ -767,6 +773,49 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
         Number(real.exp) - Number(real.iat)
       )
       expect((await me(tokens)).real.status).toBe(200)
+    })
+
+    it('saves the profile of its own account, and of no other', async () => {
+      const tokens = await signIn()
+      const channels = {
+        emails: [],
+        telegramHandles: [],
+        slackUserNames: [],
+        telegramIds: [],
+        discordUserNames: [],
+        whatsappNumbers: [],
+      }
+      const save = async (userId: string, { real, fixture: synthetic }: Pair) => {
+        const path = `/external/users/${userId}/profile`
+        const body = { displayName: 'Saved name', channels }
+        const answers = {
+          real: await requestReal('PUT', path, { body, sessionToken: real }),
+          synthetic: await requestFixture('PUT', path, { body, sessionToken: synthetic }),
+        }
+        expect(answers.synthetic.status).toBe(answers.real.status)
+        expect(bodyShape(answers.synthetic.body)).toEqual(bodyShape(answers.real.body))
+        return answers
+      }
+      const nameIn = ({ body }: { body: unknown }) =>
+        (body as { profile: { displayName: string } }).profile.displayName
+
+      const other = fixtureModule.RECOVERY_USERS.logout
+      expect((await save(other.id, tokens)).real.status).toBe(403)
+      const saved = await save(user.id, tokens)
+      expect(saved.real.status).toBe(200)
+      expect(saved.synthetic.body).toEqual(saved.real.body)
+      const read = await me(tokens)
+      expect([nameIn(read.real), nameIn(read.synthetic)]).toEqual(['Saved name', 'Saved name'])
+      expect((await save(user.id, await expired(tokens))).real.status).toBe(401)
+    })
+
+    it('reaches no approval channel, which is what Settings reads', async () => {
+      const tokens = await signIn()
+      const targets = (of: Pair) => both('GET', '/external/workflow-approval-mediums/targets', of)
+      const answers = await targets(tokens)
+      expect(answers.real).toMatchObject({ status: 200, body: { items: [] } })
+      expect(answers.synthetic.body).toEqual(answers.real.body)
+      expect((await targets(await expired(tokens))).real.status).toBe(401)
     })
 
     it('expires: only renewing and signing out still take its token', async () => {

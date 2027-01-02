@@ -9,6 +9,9 @@
  * database that is down, a control-api that never answers, the other fields of the bodies (of an
  * acceptance, all but `replay`), and more than four cookies on the routes that ignore them, the
  * sign-in and the reset.
+ *
+ * Known to differ: a person has 20 live sessions at most and one more ends the one that has
+ * gone unused the longest. Here there is no limit, and no run comes close to it.
  */
 export const TOKEN_S = 3_600
 export const SKEW_S = 5
@@ -58,6 +61,8 @@ export type ServerEvent =
   | { type: 'reuse'; sid: string; token: Token; path: string }
   | { type: 'revoked'; sid: string; reason: string }
 
+/** Before anything else of the request, also before looking at the session. */
+const ACCOUNT_CHANGED = { status: 409, body: { error: { code: 'session_account_changed' } } }
 const WRONG_PASSWORD = { status: 401, body: { error: 'Invalid current password' } }
 
 export class FakeServer {
@@ -218,7 +223,14 @@ export class FakeServer {
    * What the edge answers by itself while control-api fails, where nothing changes. It still refuses
    * a token that expired, so only a valid one gets the 404 of `/me`.
    */
-  fail(kind: Outage, method: string, path: string, cookie: Token | null, body: any): Answer {
+  fail(
+    kind: Outage,
+    method: string,
+    path: string,
+    cookie: Token | null,
+    body: any,
+    expectedUser: string | null = null
+  ): Answer {
     const plain: Answer = {
       down: { status: 500, body: { error: { code: 'internal_error' } } },
       '500': { status: 500, body: { error: 'Internal Server Error' } },
@@ -251,21 +263,33 @@ export class FakeServer {
     }
     if (path === '/me') return { status: 404, body: { error: 'User not found' } }
     const owner = this.sessions.get(cookie.sid)?.user
+    if (expectedUser !== null && expectedUser !== owner?.id) return ACCOUNT_CHANGED
     if (path === '/me/profile' && body.userId && body.userId !== owner?.id) {
       return { status: 403, body: { error: 'You can only update your own profile details' } }
     }
     return path === '/me/password' ? credentials : plain
   }
 
-  /** `asksV2`: the request named the V2 contract. */
-  handle(method: string, path: string, cookie: Token | null, body: any, asksV2 = true): Answer {
+  /**
+   * `asksV2`: the request named the V2 contract. `expectedUser`: for whom it says it is, if it does;
+   * only what goes through the common authentication of the edge looks at it, and `/me` does not.
+   */
+  handle(
+    method: string,
+    path: string,
+    cookie: Token | null,
+    body: any,
+    asksV2 = true,
+    expectedUser: string | null = null
+  ): Answer {
     switch (`${method} ${path}`) {
       case 'POST /auth/session/renew': {
         if (!cookie) return this.unauthorized('no cookie')
         if (!this.issuesV2) return this.unauthorized('v2 off')
         const row = this.accept(cookie, path)
         if (!row) return this.unauthorized()
-        row.idleUntil = this.now() + IDLE_S
+        // The token it replaced gets the current one, and does not count as a use of the session.
+        if (cookie === row.current) row.idleUntil = this.now() + IDLE_S
         if (this.now() < row.overlapUntil) {
           this.emit({ type: 'same-successor', sid: row.sid, from: cookie })
         } else {
@@ -322,6 +346,9 @@ export class FakeServer {
       return path === '/me' ? this.invalidSession() : this.unauthorized()
     }
     const owner = this.sessions.get(cookie.sid)?.user
+    if (path !== '/me' && expectedUser !== null && expectedUser !== owner?.id) {
+      return ACCOUNT_CHANGED
+    }
     if (path === '/me/profile' && body.userId && body.userId !== owner?.id) {
       // The edge compares the person the form was loaded for, when it says so, with the token's. It
       // does so before anybody looks at the session.

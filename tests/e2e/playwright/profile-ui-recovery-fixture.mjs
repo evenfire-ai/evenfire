@@ -54,7 +54,7 @@ const controlApiServer = createServer(async (request, response) => {
     return
   }
   let body
-  if (request.method === 'POST') {
+  if (['POST', 'PUT'].includes(request.method)) {
     try {
       body = await readJson(request)
     } catch {

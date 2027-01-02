@@ -447,9 +447,11 @@ Read the notes for every release you skip over, not only the target release.
 
 4. **Then roll out the images** for the new release, all from the same tag.
    Before you do, check the feature-specific notes below for an order that
-   replaces this step. The [user access foundation
-   upgrade](user-access-foundation-upgrade.md) is one: it runs the migration
-   Job, then External REST and Profile UI, and only then control-api.
+   replaces this step. [V2 user sessions](#v2-user-sessions) is one: External
+   REST goes before control-api, and Profile UI after it. The [user access
+   foundation upgrade](user-access-foundation-upgrade.md) is another: it runs
+   the migration Job, then External REST, and only then control-api. Its place
+   for Profile UI depends on the release you install.
    gfs-controller images that include the upload authority change write
    `gfs_upload_sessions.action_authority`, so control-api migration
    `0152_gfs_upload_authority_bindings` must be applied first; do not bump
@@ -495,8 +497,10 @@ Before you roll images from `:v0.12.1` to `:v0.13.0`:
 3. Roll the images only after those two steps. If this upgrade also crosses
    the user-access migration, follow
    [User access foundation](user-access-foundation-upgrade.md): External REST
-   and Profile UI before control-api. Roll workflow-recipes after the
-   control-api migration Job, or new runs stay `Pending`.
+   and Profile UI before control-api. That place of Profile UI is for v0.13.0;
+   from the release with [V2 user sessions](#v2-user-sessions), it goes after
+   control-api. Roll workflow-recipes after the control-api migration Job, or
+   new runs stay `Pending`.
 4. Read [Changed code defaults](#changed-code-defaults-v0130-and-one-later-change)
    for variables you left unset. The session-lifetime item in that section is
    not in the v0.13.0 tag.
@@ -541,6 +545,7 @@ sign-in screen offers **Continue with** only then. See
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
 | [Remote desktop view removed](#remote-desktop-view-removed)                              | You run rpc-proxy, or you create its secrets with `gen-jwt-keys.sh`. rpc-proxy no longer reads six settings, but the earlier image does not start without two of them. Delete them only after the rollback window. Deploy rpc-proxy right after control-api.                                                                                                                                                                                                                                                |
 | [Access token for one resource](#access-token-for-one-resource)                          | You run rpc-proxy and control-api. Roll control-api before rpc-proxy, and roll rpc-proxy back first. The release adds `CONTROL_API_RESOURCE_TOKEN_TTL_SECONDS`, waking a Host requires access to it, and the activity and progress streams end when their token expires.                                                                                                                                                                                                                                    |
+| [V2 user sessions](#v2-user-sessions)                                                    | You upgrade to the release where Profile UI asks for V2 sessions. Roll external-rest-api, control-api, rpc-proxy and mcp-host, and Profile UI last. Roll Profile UI back first.                                                                                                                                                                                                                                                                                                                             |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
 
 #### Snippet runner Node permissions
@@ -2142,8 +2147,10 @@ same member or while one of their connectors is being renewed. If it cannot go o
 it answers `503` with the code `removal_busy` and `Retry-After`, and it changes
 nothing. Send the same request again.
 
-**Rolling out.** control-api, control-ui and profile-ui change, in any order, and
-there is no migration. Until control-api is updated, a removal behaves as before.
+**Rolling out.** control-api, control-ui and profile-ui change, and there is no
+migration. This change needs no order, but the same release needs Profile UI after
+control-api: see [V2 user sessions](#v2-user-sessions). Until control-api is updated,
+a removal behaves as before.
 
 ### Google ID token sign-in removed
 
@@ -2242,6 +2249,11 @@ the resource. The routes that connect or disconnect an MCP account take a token
 for any Host, and check the session but not the access to that Host. The RPC
 access token of `POST /api/v1/rpc/token` keeps working.
 
+An open recipe app sends its cookie, not the token, and its pages do not check the
+session or the access again. See the
+[security model of rpc-proxy](../../rpc-proxy/README.md#security-model) for how long
+an open app goes on after a logout or a lost access.
+
 - `POST /api/v1/rpc/resource-token` issues it, for V2 sessions only. A V1 session
   gets 403 `session_v2_required`. No Desktop App asks for it yet.
 - `CONTROL_API_RESOURCE_TOKEN_TTL_SECONDS` sets its lifetime: 120 by default,
@@ -2339,9 +2351,24 @@ The order matters. It also covers [Access token for one resource](#access-token-
 1. Roll out external-rest-api. It works with the earlier control-api.
 2. Roll out control-api and wait until every pod runs the new image.
 3. Roll out rpc-proxy and mcp-host, in any order.
-4. Roll out the clients that ask for V2.
+4. Roll out the clients that ask for V2: Profile UI, which always asks for it from
+   this release, and any client of your own that does.
 
-To go back, follow it in reverse.
+To go back, follow it in reverse: Profile UI goes back before control-api.
+
+An earlier control-api does not issue V2 sessions. If Profile UI runs against one,
+because it was rolled out first or because only control-api was rolled back:
+
+- A password sign-in fails with 426 `upgrade_required`. The page asks the user to
+  reload, but reloading does not help.
+- Setting the first password with the link of an invitation fails with 400
+  `Invitation is not pending`, although the invitation stays pending.
+- A sign-in with an external provider still works and gives a V1 session.
+- Open V2 sessions cannot renew. Each one ends when its token expires, one hour at
+  most.
+
+The password sign-in and the invitation link work again once control-api is on this
+release, or once Profile UI is back on the earlier one too.
 
 To stop issuing V2 sessions without changing images, set
 `CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE` to `false` on control-api:

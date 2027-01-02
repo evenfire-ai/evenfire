@@ -23,10 +23,32 @@ export function authenticateRequest(req: Request): AuthClaims | null {
   return verifyToken(token)
 }
 
+/**
+ * The user a Profile UI page shows, sent with its changes. All the tabs of a browser share one
+ * session cookie, so a page can still show one account when another has signed in from another tab.
+ */
+const EXPECTED_USER_HEADER = 'x-evenfire-expected-user'
+
+/** Whether the request names somebody else. Node joins a repeated header, so it never matches. */
+function expectsAnotherUser(req: Request, claims: AuthClaims): boolean {
+  const expected = req.headers[EXPECTED_USER_HEADER]
+  return expected !== undefined && expected !== claims.userId
+}
+
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const claims = authenticateRequest(req)
   if (!claims) {
     res.status(401).json({ error: 'Unauthorized' })
+    return
+  }
+  if (expectsAnotherUser(req, claims)) {
+    sendPublicApiError(
+      req,
+      res,
+      409,
+      'session_account_changed',
+      'Another account is signed in on this browser.'
+    )
     return
   }
   req.auth = claims

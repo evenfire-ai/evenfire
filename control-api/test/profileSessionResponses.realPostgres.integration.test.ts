@@ -26,7 +26,12 @@ const describeRealPostgres = adminUrl ? describe : describe.skip
 
 type Said = { status: number; body: unknown; headers?: Record<string, string> }
 type Entry = {
-  request: { method: string; path: string; body?: Record<string, unknown> }
+  request: {
+    method: string
+    path: string
+    body?: Record<string, unknown>
+    headers?: Record<string, string>
+  }
   link?: Said
   controlApi: Array<Said | 'unreachable'>
   status: number
@@ -288,6 +293,7 @@ describeRealPostgres('the answers Profile UI is tested with', () => {
     passwordUnavailable: [withControlApiDown],
     profileSaved: [signedIn],
     profileOfAnotherAccount: [somebodyElse],
+    changeForAnotherAccount: [somebodyElse],
     renewed: [signedIn],
     renewRefused: [ended],
     renewWithoutSession: [signedOut],
@@ -341,7 +347,13 @@ describeRealPostgres('the answers Profile UI is tested with', () => {
     const { request, link, controlApi, status, body } = contract[name]
     const cookie = await reach()
 
-    const reply = await pair.send(request.method, request.path, cookie, request.body)
+    const reply = await pair.send(
+      request.method,
+      request.path,
+      cookie,
+      request.body,
+      request.headers
+    )
 
     const expected = [link, controlApi[index]].filter(answer => answer !== undefined)
     const last = got.at(-1)

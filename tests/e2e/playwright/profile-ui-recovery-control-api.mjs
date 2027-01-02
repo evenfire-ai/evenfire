@@ -234,6 +234,7 @@ export async function createRecoveryControlApi({
     logoutRequests: [],
     renewRequests: [],
     passwordUpdates: [],
+    profileUpdates: [],
     unauthorizedMeRequests: [],
   }
 
@@ -650,8 +651,8 @@ export async function createRecoveryControlApi({
           teamName: memberTeam ? user.teamName : null,
           role: memberTeam ? user.role : null,
           profile: {
-            displayName: user.name || user.email,
-            channels: {
+            displayName: user.displayName || user.name || user.email,
+            channels: user.channels ?? {
               emails: [],
               telegramHandles: [],
               slackUserNames: [],
@@ -662,6 +663,26 @@ export async function createRecoveryControlApi({
           },
         },
       }
+    }
+
+    // Settings reads them when it opens, and does not load without them.
+    if (method === 'GET' && path === '/external/workflow-approval-mediums/targets') {
+      return activeSession(sessionToken(headers))
+        ? { status: 200, body: { items: [] } }
+        : { status: 401, body: { error: 'Unauthorized' } }
+    }
+
+    const profileMatch = pathname.match(/^\/external\/users\/([^/]+)\/profile$/)
+    if (method === 'PUT' && profileMatch) {
+      const session = activeSession(sessionToken(headers))
+      if (!session) return { status: 401, body: { error: 'Unauthorized' } }
+      const { user } = session
+      if (user.id !== profileMatch[1]) return { status: 403, body: { error: 'Forbidden' } }
+      user.displayName = String(body?.displayName || '').trim() || null
+      user.channels = body?.channels
+      const saved = { userId: user.id, displayName: user.displayName }
+      metrics.profileUpdates.push(saved)
+      return { status: 200, body: { ...saved, channels: user.channels } }
     }
 
     if (method === 'POST' && path === '/external/auth/session/logout') {

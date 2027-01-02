@@ -376,17 +376,71 @@ describe('session coordinator, one order at a time', () => {
     expect(op('get').outcome).toEqual({ kind: 'ended' })
   })
 
-  it('an OIDC sign-in between /me and the replay runs the click in the other account', async () => {
+  // ── Two accounts in one browser ──────────────────────────────────────────
+
+  const luisEnters = {
+    'with a password': async () => {
+      await run(act.logout(1), act.rest(), act.login(1, 'luis'), act.rest())
+    },
+    'from an external provider': async () => {
+      await run(act.logout(1), act.rest(), act.oidc(1, 'luis'), act.rest())
+    },
+  }
+
+  it.each(Object.entries(luisEnters))(
+    'with somebody else signed in %s, the first click reloads the page and the next ones are theirs',
+    async (_n, enter) => {
+      await world()
+      await enter()
+      for (let click = 0; click < 5; click += 1) {
+        await run(act.mutate(0), act.rest())
+        await w.advance(600_000)
+      }
+      const clicks = w.ops.filter(o => o.kind === 'mutate')
+      expect(clicks.map(o => o.user)).toEqual([ANA, LUIS, LUIS, LUIS, LUIS])
+      expect(clicks[0]!.outcome).toEqual({ kind: 'dropped' })
+      expect(w.server.effects.map(e => e.op)).toEqual(clicks.slice(1).map(o => o.id))
+      expect(w.tabs[0]!.shown).toEqual(LUIS)
+      expect(w.seen.filter(e => e.type === 'notice')).toMatchObject([{ me: LUIS }])
+    }
+  )
+
+  /** Ana in page 0 and Luis about to come back from the provider in page 1. */
+  async function anaAndTheProvider() {
     await world()
     await run(act.logout(1), act.rest(), act.check(0), act.rest())
-    await run(act.login(0, 'ana'), act.rest(), act.expire(), act.mutate(0))
-    await f.until(w, /renew #\d+ body/)
-    await run(act.step(1))
-    await f.only(w, /GET \/me #\d+ arrives/)
+    await run(act.login(0, 'ana'), act.rest())
+  }
+  async function luisComesBack() {
     w.oidc(w.tabs[1]!, LUIS)
     await f.only(w, /oidc luis answers/)
     await run(act.rest())
-    expect(op('mutate').user).toEqual(ANA)
-    expect(w.server.effects.map(e => e.user)).toEqual([LUIS])
+    expect(w.tabs[0]!.shown).toEqual(LUIS)
+    expect(w.seen.filter(e => e.type === 'notice')).toMatchObject([{ me: LUIS }])
+  }
+
+  it('an OIDC sign-in between /me and the replay does not run the click in the other account', async () => {
+    await anaAndTheProvider()
+    await run(act.expire(), act.mutate(0))
+    await f.until(w, /renew #\d+ body/)
+    await run(act.step(1))
+    await f.only(w, /GET \/me #\d+ arrives/)
+    await luisComesBack()
+    expect(sent('/mutate').map(r => r.status)).toEqual([401, 409])
+    expect(sent('/mutate').map(r => r.expectedUser)).toEqual([ANA.id, ANA.id])
+    expect(op('mutate')).toMatchObject({ user: ANA, outcome: { kind: 'dropped' } })
+    expect(w.server.effects).toEqual([])
+  })
+
+  it('an OIDC sign-in between /me and the password change spends no attempt of the other account', async () => {
+    await anaAndTheProvider()
+    await run(act.password(0, true))
+    await f.until(w, /GET \/me #\d+ arrives/)
+    await run(act.step(1))
+    await luisComesBack()
+    expect(sent('/me/password').map(r => r.status)).toEqual([409])
+    expect(op('password').outcome).toEqual({ kind: 'dropped' })
+    expect(w.server.attempts).toEqual([])
+    expect(w.server.effects).toEqual([])
   })
 })

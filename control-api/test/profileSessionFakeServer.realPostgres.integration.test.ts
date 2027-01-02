@@ -73,6 +73,7 @@ const LIMITS = [
   'a minute before the idle limit',
   'a minute past the idle limit',
   'a minute before the idle limit since its last use',
+  'past the idle limit, its previous one renewed in the overlap',
   'a minute before the absolute limit',
   'a minute past the absolute limit',
 ] as const
@@ -122,6 +123,8 @@ type Case = {
   /** What happened to the invitation before. */
   invitation?: 'pending' | 'accepted' | 'password set'
   usedReset?: boolean
+  /** For whom it says it is: Ana, who the page shows, or nobody. */
+  expects?: 'ana' | 'nobody'
   body?: (world: World) => Bodies
 }
 
@@ -172,6 +175,21 @@ const recover = { ...post, path: '/invitations/password-reset', cookies: COOKIES
 const put = { method: 'PUT', owner: 'ana' } as const
 const STATES = ['pending', 'accepted', 'password set'] as const
 const PREFERENCES = '/me/notification-preferences'
+const write = {
+  ...post,
+  path: '/mutate',
+  realRoute: ['PUT', PREFERENCES] as [string, string],
+  body: () => ({
+    real: { preferredMedium: null, channelFallbackEnabled: false },
+    fake: { op: 1 },
+  }),
+}
+const read = {
+  method: 'GET',
+  owner: 'ana',
+  path: '/data',
+  realRoute: ['GET', PREFERENCES],
+} satisfies Omit<Case, 'name'>
 const CASES: Case[] = [
   { name: 'renew', ...post, path: '/auth/session/renew', cookies: SESSION_COOKIES },
   { name: 'me', method: 'GET', owner: 'ana', path: '/me', cookies: SESSION_COOKIES },
@@ -212,17 +230,19 @@ const CASES: Case[] = [
     body: change('ines', true),
   },
   // Any other read and any other write of the session stand behind these two.
-  { name: 'read', method: 'GET', owner: 'ana', path: '/data', realRoute: ['GET', PREFERENCES] },
-  {
-    name: 'write',
-    ...post,
-    path: '/mutate',
-    realRoute: ['PUT', PREFERENCES],
-    body: () => ({
-      real: { preferredMedium: null, channelFallbackEnabled: false },
-      fake: { op: 1 },
-    }),
-  },
+  { name: 'read', ...read },
+  { name: 'write', ...write },
+  // And what says for whom it is: the page sends it with its changes, and the edge looks at it
+  // wherever it authenticates in the common way.
+  ...[
+    { name: 'write', ...write },
+    { name: 'profile', ...put, path: '/me/profile', body: profile(true) },
+    { name: 'password, right', ...put, path: '/me/password', body: change('ana', true) },
+    { name: 'read', ...read },
+    { name: 'me', method: 'GET', owner: 'ana' as const, path: '/me' },
+    { name: 'logout', ...post, path: '/auth/logout' },
+  ].map(c => ({ ...c, name: `${c.name}, for ana`, expects: 'ana' as const })),
+  { name: 'write, for nobody', ...write, expects: 'nobody' },
 ]
 
 type Side = {
@@ -384,6 +404,19 @@ describeRealPostgres('the fake server of the session model', () => {
           double: opened,
         }
       }
+      case 'past the idle limit, its previous one renewed in the overlap': {
+        // Past the limit counted from the rotation, and short of it from that second renewal.
+        const current = await renew(first)
+        await pass(IN_OVERLAP)
+        const again = await renew({
+          real: pair.issuedBefore(issued, IN_OVERLAP),
+          double: opened,
+        })
+        expect(again.double).toBe(current.double)
+        const rest = IDLE - IN_OVERLAP + 2
+        await pass(rest)
+        return { real: pair.issuedBefore(current.real, IN_OVERLAP + rest), double: current.double }
+      }
       case 'a minute before the absolute limit':
       case 'a minute past the absolute limit': {
         // Renewed on the way, so that it is never idle for too long.
@@ -530,13 +563,17 @@ describeRealPostgres('the fake server of the session model', () => {
     fake.issuesV2 = v2
     v2Issuance.on = v2
     if (outage) pair.edge.callControlApiAt(outage.controlApi)
-    const reply = await pair.send(method, path, token, body?.real).finally(() => {
+    // The page knows whose it is by the id that `/me` gave it.
+    const idOf = { ana: world.people.ana.userId, nobody: '' }
+    const headers = c.expects ? { 'x-evenfire-expected-user': idOf[c.expects] } : undefined
+    const expected = c.expects ? { ana: 'ana', nobody: '' }[c.expects] : null
+    const reply = await pair.send(method, path, token, body?.real, headers).finally(() => {
       v2Issuance.on = true
       pair.edge.callControlApiAt(pair.w.base)
     })
     const answer = outage
-      ? fake.fail(outage.kind, c.method, c.path, double, body?.fake ?? {})
-      : fake.handle(c.method, c.path, double, body?.fake ?? {})
+      ? fake.fail(outage.kind, c.method, c.path, double, body?.fake ?? {}, expected)
+      : fake.handle(c.method, c.path, double, body?.fake ?? {}, true, expected)
 
     const real = await leftBehind(opened, reply, token, before)
     const said = leftByTheFake(c, opened, answer, double, real)

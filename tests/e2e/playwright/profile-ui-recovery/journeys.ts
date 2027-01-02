@@ -36,6 +36,7 @@ type ControlApiMetrics = {
   passwordTokenRequests: Array<{ token: string; invitationId: string }>
   loginSuccesses: Array<{ userId: string }>
   passwordUpdates: Array<{ userId: string; invitationId: string | null }>
+  profileUpdates: Array<{ userId: string; displayName: string | null }>
   logoutRequests: Array<{ hasToken: boolean }>
   renewRequests: Array<{ userId: string | null; outcome: string }>
   unauthorizedMeRequests: Array<{ userId: string }>
