@@ -177,6 +177,8 @@ export interface ZipStreamDeps {
   copyFile?: typeof copyFile
   showSaveDialog?: typeof dialog.showSaveDialog
   tempDir?: string
+  /** Whether whoever asked for the archive is still there to have it. */
+  stays?: () => boolean
   /**
    * Overrides for the archive's ceilings. The DEFAULTS are the product
    * ceilings; the override exists so the limits can be exercised at a size a
@@ -629,6 +631,7 @@ export async function finishZipJob(
   deps: ZipStreamDeps = {}
 ): Promise<FinishZipJobResult> {
   const job = requireJob(jobId, ownerId)
+  const stays = deps.stays ?? (() => true)
   // No further append is accepted from here on.
   job.finishing = true
   // Wait for every accepted append to settle before the directory is built.
@@ -684,8 +687,8 @@ export async function finishZipJob(
     job.byteCount = writeOffset
     await job.handle.close()
     job.closed = true
-    // Nobody is left to choose where an archive goes once its document is gone.
-    if (job.destroyed) throw new Error('The ZIP job was destroyed')
+    // Nobody is left to choose where an archive goes once its document or its user is gone.
+    if (job.destroyed || !stays()) throw new Error('The ZIP job was destroyed')
   } catch (error) {
     await destroyJob(job, deps)
     throw error
@@ -702,6 +705,8 @@ export async function finishZipJob(
       jobs.delete(jobId)
       return { saved: false, filePath: null, entryCount }
     }
+    // The dialog outlives a session, and its temporary stays until the document is gone too.
+    if (!stays()) throw new Error('The ZIP job was destroyed')
     // rename fails across filesystems (EXDEV: /tmp tmpfs vs home) — fall back
     // to copy+unlink so the save works wherever the OS keeps its temp dir.
     try {

@@ -33,6 +33,7 @@ vi.mock('../appService.js', () => ({ AppService: class {} }))
 
 const service = {
   downloadGfsUriInto: vi.fn(async () => ({ resource: {}, bytes: 0 })),
+  watchSession: () => () => true,
 }
 
 const sender = (id: number) => Object.assign(new EventEmitter(), { id })

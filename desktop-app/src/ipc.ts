@@ -616,6 +616,21 @@ function currentMainDocument(
   }
 }
 
+/**
+ * Whether the session goes on, and the document that asks with it: for what ends in a dialog. Either can
+ * end first: an exit takes the user away before it replaces the document, and a window that falls loses its
+ * document with the user still inside.
+ */
+function askerStays(
+  event: IpcMainInvokeEvent,
+  service: Pick<AppService, 'watchSession'>,
+  getMainWindow: () => BrowserWindow | null
+): () => boolean {
+  const isCurrent = currentMainDocument(event, getMainWindow)
+  const stays = service.watchSession()
+  return () => isCurrent() && stays()
+}
+
 export function registerGfsResolveHandler(
   service: Pick<AppService, 'resolveGfsUri' | 'resolveGfsUriWithEditorEvidence'>,
   getMainWindow: () => BrowserWindow | null
@@ -1334,7 +1349,8 @@ export function registerIpcHandlers(
       return finishZipJob(
         sanitizeString(payload.jobId),
         documentIdOf(event),
-        sanitizeString(payload.suggestedName)
+        sanitizeString(payload.suggestedName),
+        { stays: askerStays(event, service, getMainWindow) }
       )
     }
   )
@@ -1782,13 +1798,16 @@ export function registerIpcHandlers(
       const relPath = String(payload?.path || '').trim()
       if (!relPath) throw new Error('path is required')
 
+      const stays = askerStays(event, service, getMainWindow)
       const result = await service.downloadSharedFile(contextId, sfsName, relPath)
+      if (!stays()) return { saved: false, filePath: null }
       const owner = BrowserWindow.fromWebContents(event.sender) ?? undefined
       const saveResult = await dialog.showSaveDialog(owner!, {
         defaultPath: result.filename,
         title: 'Save file',
       })
-      if (saveResult.canceled || !saveResult.filePath) {
+      // The dialog outlives a session, and whoever is there by now may have accepted it.
+      if (!stays() || saveResult.canceled || !saveResult.filePath) {
         return { saved: false, filePath: null }
       }
       await fs.writeFile(saveResult.filePath, result.bytes)
@@ -2706,7 +2725,11 @@ export function registerIpcHandlers(
       if (!ns || !name || !runId || !artifactName) {
         throw new Error('ns, name, runId, and artifactName are required')
       }
+      // It needs nobody to choose where it goes, so it outlives its window.
+      const stays = service.watchSession()
       const bytes = await service.downloadWorkflowRunArtifact(ns, name, runId, artifactName)
+      // Rejects, because the renderer takes any answer for a saved file.
+      if (!stays()) throw new Error('The session changed during the download')
       const filename = runScopedArtifactDownloadName(runId, artifactName)
       const saved = await writeUniqueDownload(app.getPath('downloads'), filename, bytes)
       return { saved: true, ...saved }

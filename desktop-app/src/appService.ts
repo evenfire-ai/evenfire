@@ -5432,6 +5432,17 @@ export class AppService {
   }
 
   /**
+   * Answers later whether the user who is inside now still is, in the same environment: what they
+   * asked for is for nobody else. A renewal changes the token and not the user.
+   */
+  watchSession(): () => boolean {
+    const askedBy = this.getCachedUserId()
+    const askedIn = getActiveEnvKey()
+    return () =>
+      askedBy !== null && this.getCachedUserId() === askedBy && getActiveEnvKey() === askedIn
+  }
+
+  /**
    * control-api lists these by user, whatever the session's team, so one call
    * covers every team.
    *

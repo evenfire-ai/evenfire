@@ -30,20 +30,27 @@ vi.mock('electron', () => ({
   app: { getPath: () => testState.downloadsDir },
 }))
 
+/** The main window shows the document of the last trusted event. */
+let mainContents: unknown = null
+const mainWindow = () => ({ isDestroyed: () => false, webContents: mainContents })
+
 function makeTrustedEvent(senderId = 77) {
   const destroyedCallbacks: Array<() => void> = []
   const sender = {
     id: senderId,
     isDestroyed: vi.fn(() => false),
+    isCrashed: () => false,
+    mainFrame: { frameToken: `document-${senderId}` },
     send: vi.fn(),
     on: vi.fn((eventName: string, callback: () => void) => {
       if (eventName === 'destroyed') destroyedCallbacks.push(callback)
     }),
     off: vi.fn(),
   }
+  mainContents = sender
   return {
     event: {
-      senderFrame: { url: 'file:///index.html' },
+      senderFrame: { url: 'file:///index.html', ...sender.mainFrame },
       sender,
     },
     sender,
@@ -104,6 +111,7 @@ describe('ipc host status stream handlers', () => {
     deleteRuntimeConfig: vi.fn(),
     openProfileSettings: vi.fn(),
     logout: vi.fn(),
+    watchSession: () => () => true,
     listPendingWorkflowApprovals: vi.fn(),
     decideWorkflowApproval: vi.fn(),
     getInitialTeamsDirectory: vi.fn(),
@@ -169,10 +177,14 @@ describe('ipc host status stream handlers', () => {
       sessionGeneration: 7,
     })
     service.stopHostStatusStream.mockReturnValue(true)
-    registerIpcHandlers(service as never, async () => {
-      await service.logout()
-      return 0
-    })
+    registerIpcHandlers(
+      service as never,
+      async () => {
+        await service.logout()
+        return 0
+      },
+      mainWindow as never
+    )
   })
 
   it('exposes the team directory only through team:directory', () => {

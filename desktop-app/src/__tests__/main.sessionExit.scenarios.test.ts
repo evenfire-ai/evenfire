@@ -3,7 +3,10 @@
  * runs, step by step, and what is left as it is (titles that start with "left:"). Same world.
  */
 import { beforeAll, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
+import fs from 'node:fs'
+import path from 'node:path'
 import { claimsOf } from '../../testSupport/session/fakeSessionServer.js'
+import { always, atRest } from '../../testSupport/sessionExit/atRest.js'
 import {
   Doc,
   activate,
@@ -12,6 +15,7 @@ import {
   currentSession,
   currentToken,
   doc,
+  inOrder,
   keptStreams,
   observe,
   openEnvironmentLink,
@@ -20,6 +24,7 @@ import {
   otherEnvironment,
   pluginNotifies,
   restart,
+  sleep,
   startMain,
   temporaryFiles,
   world,
@@ -1056,4 +1061,356 @@ it('a window that stays after an exit was called off neither says that it is sig
     same: true,
   })
   expect(focus).not.toHaveBeenCalled()
+})
+
+const sharedFile = { contextId: 'team', sfsName: 'docs', path: '/salaries.txt' }
+/** The save dialogs that main has opened, and whether each left a file. */
+const saveDialogs = () => world.savedArchives.map(({ path }) => fs.existsSync(path))
+/** These files go to the real disk, outside the steps of this world: by now, one that was coming is there. */
+const diskSettles = async () => {
+  await new Promise(resolve => setTimeout(resolve, 50))
+  await letAll()
+}
+/** What Ana asked for, still to come. */
+const onItsWay = /^file of|^bytes of|^the save dialog/
+/** What can happen to Ana, and to the window where she asked, before what she asked for is there. */
+const departures: Array<[string, () => Promise<void>]> = [
+  [
+    'Bea is inside',
+    async () => {
+      openUrl('evenfire://logout')
+      await letAll(onItsWay)
+      void signIn('bea').then(() => doc()!.loadSession())
+      await letAll(onItsWay)
+      expect(currentSession()).toMatch(/^bea/)
+    },
+  ],
+  [
+    'Ana has left and her window is about to go',
+    async () => {
+      const old = doc()!
+      openUrl('evenfire://logout')
+      await letAll(new RegExp(`${onItsWay.source}|commits$`))
+      expect({ session: currentSession(), alive: old.alive }).toEqual({
+        session: null,
+        alive: true,
+      })
+    },
+  ],
+  [
+    'the window of Ana has fallen',
+    async () => {
+      doc()!.window.webContents.crash()
+      await letAll(onItsWay)
+      expect(currentSession()).toMatch(/^ana/)
+    },
+  ],
+]
+
+it('a shared file goes where the user says', async () => {
+  await inside('ana')
+  const answered = vi.fn()
+  void doc()!.invoke('sharedFiles:download', sharedFile).then(answered)
+  await letAll()
+  const { path: filePath } = world.savedArchives[0]!
+  await vi.waitFor(async () => {
+    await letAll()
+    expect(answered).toHaveBeenCalledWith({ saved: true, filePath })
+  })
+  expect(fs.readFileSync(filePath, 'utf8')).toMatch(/^of ana/)
+})
+
+it.each(departures)('a shared file that arrives when %s opens no dialog', async (_, leave) => {
+  await inside('ana')
+  ask('sharedFiles:download', sharedFile)
+  await letAll(/^file of/)
+  await leave()
+  await letAll()
+  expect(saveDialogs()).toEqual([])
+})
+
+it.each(departures)('a save dialog accepted when %s writes no file', async (_, leave) => {
+  await inside('ana')
+  ask('sharedFiles:download', sharedFile)
+  await letAll(/^the save dialog/)
+  await leave()
+  await let_(/^the save dialog/)
+  await diskSettles()
+  expect(saveDialogs()).toEqual([false])
+})
+
+/** Ana exports a folder whose bytes are still to come. Returns how her window asks for the archive. */
+async function exportBegins() {
+  const d = doc()!
+  const started = d.invoke('gfs:zipStream:start')
+  await letAll()
+  const { jobId } = await started
+  const uri = `gfs://main/${'b'.repeat(32)}`
+  ask('gfs:zipStream:appendFromUri', { jobId, name: 'a.txt', uri, maxBytes: 99 })
+  await letAll(/^bytes of/)
+  return () =>
+    void d
+      .invoke('gfs:zipStream:finish', { jobId, suggestedName: 'folder.zip' })
+      .catch(() => undefined)
+}
+/** The save dialogs, each with whether it left a file, and what is left of the exports. */
+const exportsNow = () => [saveDialogs(), temporaryFiles().length, openExports()]
+
+it('an export goes where the user says', async () => {
+  await inside('ana')
+  const finish = await exportBegins()
+  finish()
+  await letAll()
+  expect(exportsNow()).toEqual([[true], 0, 0])
+})
+
+it.each(departures)('an export that is ready when %s opens no dialog', async (_, leave) => {
+  await inside('ana')
+  const finish = await exportBegins()
+  finish()
+  await letAll(/^bytes of/)
+  await leave()
+  await letAll(/commits$/)
+  expect(exportsNow()).toEqual([[], 0, 0])
+})
+
+it('an export asked for once Ana has left, in the window that is about to go, opens no dialog', async () => {
+  await inside('ana')
+  const finish = await exportBegins()
+  await letAll()
+  openUrl('evenfire://logout')
+  await letAll(/commits$/)
+  expect({ session: currentSession(), alive: doc()!.alive }).toEqual({ session: null, alive: true })
+  finish()
+  await letAll(/commits$/)
+  expect(exportsNow()).toEqual([[], 0, 0])
+})
+
+it.each(departures)('the dialog of an export accepted when %s leaves no file', async (_, leave) => {
+  await inside('ana')
+  const finish = await exportBegins()
+  finish()
+  await letAll(/^the save dialog/)
+  await leave()
+  await let_(/^the save dialog/)
+  expect(exportsNow()).toEqual([[false], 0, 0])
+})
+
+/** Ana asks for the result of a workflow, something happens before it comes, and then it does. */
+async function resultComesAfter(happens: () => Promise<void>) {
+  const { app } = await import('electron')
+  const saved = path.join(app.getPath('downloads'), 'run1-report.md')
+  onTestFinished(() => fs.rmSync(saved, { force: true }))
+  await inside('ana')
+  const artifact = { ns: 'ns', name: 'flow', runId: 'run1', artifactName: 'report.md' }
+  ask('workflows:downloadRunArtifact', artifact)
+  await letAll(/^file of/)
+  await happens()
+  await letAll()
+  await diskSettles()
+  return fs.existsSync(saved) ? fs.readFileSync(saved, 'utf8').slice(0, 6) : null
+}
+
+it.each(departures.slice(0, 2))(
+  'the result of a workflow that arrives when %s is not saved',
+  async (_, leave) => {
+    expect(await resultComesAfter(leave)).toBeNull()
+  }
+)
+
+it('nor is it when Ana herself is inside, in another environment', async () => {
+  const result = await resultComesAfter(async () => {
+    // Two names of one server: she is saved in the second too.
+    for (const [env, token] of world.saved)
+      if (token !== currentToken()) world.saved.set(env, world.server.issue(currentSession()!))
+    const ana = world.service.getCachedUserId()
+    ask('auth:selectRuntimeConfig', { optionId: otherEnvironment() })
+    await letAll(/^file of/)
+    expect(activeEnvironment()).toContain('two')
+    expect(world.service.getCachedUserId()).toBe(ana)
+  })
+  expect(result).toBeNull()
+})
+
+it.each<[string, () => void]>([
+  ['falls', () => doc()!.window.webContents.crash()],
+  ['closes', () => world.windows[0]!.close()],
+  ['starts again', () => doc()!.window.webContents.reload()],
+])('the result of a workflow arrives although the window of Ana %s', async (_, goes) => {
+  const result = await resultComesAfter(async () => {
+    const old = doc()!
+    goes()
+    await letAll(/^file of/)
+    expect(old.alive).toBe(false)
+  })
+  expect(result).toBe('of ana')
+})
+
+it('a token renewed meanwhile takes no download away from Ana', async () => {
+  const renewed = async () => {
+    const before = currentToken()
+    sleep()
+    await letAll(onItsWay)
+    expect(currentToken()).not.toBe(before)
+  }
+  expect(await resultComesAfter(renewed)).toBe('of ana')
+
+  ask('sharedFiles:download', sharedFile)
+  await letAll(/^file of/)
+  await renewed()
+  await letAll(/^the save dialog/)
+  await renewed()
+  await letAll()
+  await diskSettles()
+  expect(saveDialogs()).toEqual([true])
+})
+
+const toTheOther = () =>
+  void doc()!.changeEnvironment('auth:selectRuntimeConfig', { optionId: otherEnvironment() })
+const comesIn = (user: string) => void signIn(user).then(() => doc()!.loadSession())
+/** A change of environment has raised the barrier over the links, and its question is on its way. */
+async function barrierAsks() {
+  world.saved.clear()
+  toTheOther()
+  await letAll(/asks auth:getSessionGeneration/)
+  expect(doc()!.links.isUp).toBe(true)
+}
+/** Somebody comes in through the browser, and their window has not loaded them yet. */
+async function evaComesIn(but: RegExp) {
+  ask('auth:startBrowserSignIn')
+  await letAll(but)
+  browserReturns(true)
+  await letAll(new RegExp(`${but.source}|asks auth:getSessionState`))
+  expect({ session: currentSession()?.slice(0, 3), screen: doc()!.screen }).toEqual({
+    session: 'eva',
+    screen: 'login',
+  })
+}
+/** Ana is inside, and asks for a change of environment that fails once her window has fallen. */
+async function changeFailsForAWindowThatFell() {
+  await inside('ana')
+  world.uploadsFail = true
+  toTheOther()
+  await letAll(/^the uploads stop/)
+  doc()!.window.webContents.crash()
+  await letAll(/^the uploads stop/)
+  expect(doc()!.screen).toBe('shell')
+}
+
+/** What the model lets pass, each reached on purpose: its runs come to most of them once in thousands. */
+const excuses: Record<keyof typeof world.excused, () => Promise<void>> = {
+  'login over a live session': async () => {
+    await evaComesIn(/^$/)
+    comesIn('ana')
+  },
+  'login over the one of a window that fell': async () => {
+    comesIn('ana')
+    await letAll(/^login of/)
+    doc()!.window.webContents.crash()
+    await letAll(/^login of/)
+    await let_(/^login of/)
+    // Main is letting Ana in, and the window that took the place of hers does not know.
+    comesIn('bea')
+    await let_(/asks auth:passwordLogin/)
+  },
+  'login again in a form that a setup freed': async () => {
+    const d = doc()!
+    d.signingIn = true
+    comesIn('ana')
+    await letAll(/^save the token/)
+    setup(forTwo)
+    await letAll(/^auth:passwordLogin answers/)
+    expect({ busy: d.busy, screen: d.screen }).toEqual({ busy: false, screen: 'login' })
+    comesIn('bea')
+  },
+  'saved session skipped during a login': async () => {
+    ask('auth:selectRuntimeConfig', { optionId: otherEnvironment() })
+    await letAll()
+    ask('auth:startBrowserSignIn')
+    await letAll()
+    browserReturns(false)
+    await settle()
+    doc()!.window.webContents.crash()
+    await letAll(/^redeem/)
+  },
+  'saved session within five seconds': async () => {
+    ask('auth:selectRuntimeConfig', { optionId: otherEnvironment() })
+    await letAll()
+    world.service.savedSessionRestoreAttemptedAtMs = -Infinity
+    world.meDown = true
+    doc()!.window.webContents.crash()
+  },
+  'barrier up until somebody signs in': async () => {
+    await barrierAsks()
+    void doc()!
+      .invoke('auth:passwordLogin', { email: 'ana@example.test', password: 'bad' })
+      .catch(() => undefined)
+    await letAll(/asks auth:getSessionGeneration/)
+  },
+  'saved session after a crossed restore': async () => {
+    ask('auth:selectRuntimeConfig', { optionId: otherEnvironment() })
+    await letAll()
+    // A setup of this same environment, asked for by a window that falls, ends while main asks who is saved.
+    setup(forTwo)
+    await let_(/asks auth:completeDesktopSetup/)
+    await letAll(/^setup /)
+    world.service.savedSessionRestoreAttemptedAtMs = -Infinity
+    doc()!.window.webContents.crash()
+    await letAll(/^setup |^[/]me of/)
+    await let_(/^setup /)
+  },
+  'barrier up after a change that did not happen': async () => {
+    await barrierAsks()
+    comesIn('ana')
+    await letAll(/asks auth:getSessionGeneration/)
+    world.uploadsFail = true
+    toTheOther()
+    await let_(/asks auth:selectRuntimeConfig/)
+  },
+  'barrier up after a login crossed in vain': async () => {
+    await barrierAsks()
+    await evaComesIn(/asks auth:getSessionGeneration/)
+    void doc()!
+      .invoke('auth:passwordLogin', { email: 'ana@example.test', password: 'bad' })
+      .catch(() => undefined)
+    await letAll(/asks auth:getSessionGeneration/)
+  },
+  'reload after a change that did not happen': changeFailsForAWindowThatFell,
+  'window lost in its first load': async () => {
+    world.windows[0]!.destroy()
+    activate()
+    await letAll(/^load 1 stops/)
+    doc()!.window.webContents.crash()
+  },
+  'warning of a token that a change of environment removed': async () => {
+    world.saved.clear()
+    await inside('ana')
+    world.removalFails = true
+    ask('auth:logout')
+    await letAll()
+    world.removalFails = false
+    ask('auth:selectRuntimeConfig', { optionId: otherEnvironment() })
+    await letAll()
+    expect(world.saved.size).toBe(0)
+    await newWindow()
+  },
+}
+it.each(Object.entries(excuses))('left, and nothing else is wrong: %s', async (excuse, reach) => {
+  world.look = always
+  await reach()
+  await letAll()
+  world.s = inOrder
+  expect(await atRest()).toEqual([])
+  expect(Object.entries(world.excused).filter(([, times]) => times)).toContainEqual([excuse, 1])
+})
+
+it('a window that unsaved text keeps after that change knows all that another would', async () => {
+  world.look = always
+  await changeFailsForAWindowThatFell()
+  const d = doc()!
+  d.unsavedText = true
+  await letAll()
+  expect({ kept: d.kept, same: doc() === d }).toEqual({ kept: true, same: true })
+  world.s = inOrder
+  expect(await atRest()).toEqual([])
 })

@@ -465,7 +465,7 @@ describe('gfs zipStream — concurrent entries (R4-M1, R3-M2)', () => {
     }
   })
 
-  it('reserves per-document job slots atomically across concurrent starts (R3-M2)', async () => {
+  it('reserves per-document job slots atomically across concurrent starts', async () => {
     const deps = await makeDeps(join(tmpdir(), 'owner-batch.zip'))
     // ONE window racing for its own ceiling.
     const attempts = Array.from({ length: MAX_ACTIVE_ZIP_JOBS_PER_OWNER + 3 }, () =>

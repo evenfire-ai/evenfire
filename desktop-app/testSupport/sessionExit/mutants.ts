@@ -16,8 +16,9 @@ const window = 'src/mainWindowDocument.ts'
 const service = 'src/appService.ts'
 const main = 'src/main.ts'
 const replay = 'ui/src/hooks/useSessionInvalidationReplay.ts'
-const lateMessage = /I6 .* went to a document while a session was ending/
-const appOfAna = /I4 the document shows shell with null|I1/
+const lateMessage = /went to a document while a session was ending/
+const appOfAna =
+  /the document shows shell with null|is alive with|goes on in another|took the place of another/
 const stays = (reason: string): Mutant => ({
   file: exits,
   find: '        exit.done()\n',
@@ -42,34 +43,34 @@ export const mutants: Record<string, Mutant> = {
     file: service,
     find: '          await leaveOldEnvironment().catch(() => undefined)\n',
     replace: '',
-    cause: /I1 .* goes on in another environment/,
+    cause: /goes on in another environment/,
   },
   failedLoginReloads: {
     file: service,
     find: '  private async settleInteractiveLoginAttempt(): Promise<void> {\n',
     replace:
       '  private async settleInteractiveLoginAttempt(): Promise<void> {\n    if (!this.sessionToken) await this.endCommittedSession(this.beginSessionExit())\n',
-    cause: /I5/,
+    cause: /exits by|reloads for/,
   },
   noVerdictReloads: {
     file: 'src/session/sessionCore.ts',
     find: '    if (this.refusal === refusal) this.refusal = null\n    return verdict\n',
     replace:
       "    if (this.refusal === refusal) this.refusal = null\n    if (verdict === 'inconclusive') void this.deps.runInCommit(() => this.deps.endSession(this.current!))\n    return verdict\n",
-    cause: /I5/,
+    cause: /exits by|reloads for/,
   },
   // One at a time, and never over a load.
   reloadOverLoading: {
     file: window,
     find: "if (this.window.isLoading()) this.replacement = 'waiting'\n    else this.reload()",
     replace: 'this.reload()',
-    cause: /I4 the window is gone/,
+    cause: /the window is gone/,
   },
   twoReloadsPending: {
     file: window,
     find: "    if (!this.window || this.replacement !== 'idle') return\n",
     replace: '    if (!this.window) return\n',
-    cause: /I7/,
+    cause: /reloads for|a reload over one/,
   },
   // What arrives from the moment the exit is asked for is for the next window.
   linkToDyingDocument: {
@@ -110,7 +111,7 @@ export const mutants: Record<string, Mutant> = {
     file: service,
     find: '      releaseWake()\n      exit.calledOff()\n',
     replace: '      releaseWake()\n',
-    cause: /I6 the setup link .* arrived 0/,
+    cause: /the setup link .* arrived 0/,
   },
   calledOffKeepsLinks: {
     file: main,
@@ -124,7 +125,7 @@ export const mutants: Record<string, Mutant> = {
     file: main,
     find: '    if (mainWindow && !mainWindow.isDestroyed()) tellWhetherItStays(mainWindow)\n',
     replace: '',
-    cause: /I4 the window does not say/,
+    cause: /the window does not say/,
   },
   signingOutTakenBack: {
     file: 'ui/src/hooks/domain/useAuthController.ts',
@@ -165,13 +166,13 @@ export const mutants: Record<string, Mutant> = {
     file: main,
     find: '  return mainWindowDocument.isLeaving()\n',
     replace: '  return false\n',
-    cause: /I4 the window does not say/,
+    cause: /the window does not say/,
   },
   vetoStopsReload: {
     file: window,
     find: "return this.isLeaving() || (this.replacement !== 'idle' && !this.mayStay)",
     replace: 'return false',
-    cause: /I4 unsaved text kept/,
+    cause: /unsaved text kept/,
   },
   vetoKeepsLeavingWindowOpen: {
     file: window,
@@ -185,49 +186,49 @@ export const mutants: Record<string, Mutant> = {
     file: main,
     find: 'const appDeepLinkMinimumId = sandboxUiDeepLinkQueue.clear(later?.app)',
     replace: 'const appDeepLinkMinimumId = 1',
-    cause: /I2 ns\/app|I6 offered/,
+    cause: /^(ns\/app|offered)/,
   },
   exitKeepsDriveLinks: {
     file: main,
     find: 'const gfsDeepLinkMinimumId = gfsResourceDeepLinkQueue.clear(later?.gfs)',
     replace: 'const gfsDeepLinkMinimumId = 1',
-    cause: /I2 gfs:|I6 offered gfs:/,
+    cause: /^(offered )?gfs:\/\//,
   },
   exitKeepsMcpOauth: {
     file: main,
     find: '    mcpOauthCompletionQueue.clear()\n',
     replace: '',
-    cause: /I2 mcp-/,
+    cause: /^mcp-\d+ of a session/,
   },
   exitClearsLateLinks: {
     file: main,
     find: '  onLeaving: () => {\n',
     replace: '  onLeaving: () => {\n    setTimeout(() => sandboxUiDeepLinkQueue.clear())\n',
-    cause: /I6 offered/,
+    cause: /^offered/,
   },
   emptyExitClearsLinks: {
     file: service,
     find: 'if (!keepLinks) this.onSandboxUiSessionInvalidated',
     replace: 'this.onSandboxUiSessionInvalidated',
-    cause: /I6 (offered|mcp-\d+ arrived 0)/,
+    cause: /^(offered|mcp-\d+ arrived 0)/,
   },
   linkCrossesEnvironment: {
     file: service,
     find: 'keepLinks: keepUnclaimedLinks && !hadSession',
     replace: 'keepLinks: !hadSession',
-    cause: /I6 offered|I2 (ns|gfs)/,
+    cause: /^(offered|ns\/app|gfs:\/\/)/,
   },
   handoffLost: {
     file: main,
     find: '  evenfireDeepLinkRouter.enqueuePending(link)\n',
     replace: '',
-    cause: /I6 the environment link .* arrived 0/,
+    cause: /the environment link .* arrived 0/,
   },
   handoffBehindLaterLinks: {
     file: main,
     find: '  evenfireDeepLinkRouter.enqueuePending(link)\n  await leaving\n',
     replace: '  await leaving\n  evenfireDeepLinkRouter.enqueuePending(link)\n',
-    cause: /I6 .* went ahead of the accepted/,
+    cause: /went ahead of the accepted/,
   },
   'handoffLost:preload': {
     file: 'src/preload.ts',
@@ -237,12 +238,17 @@ export const mutants: Record<string, Mutant> = {
     by: 'src/__tests__/preload.sessionState.test.ts',
   },
   // The next window does not bring back who left.
-  newWindowRestores: { file: service, find: forgetsMarks, replace: 'void envKeys', cause: /I3/ },
+  newWindowRestores: {
+    file: service,
+    find: forgetsMarks,
+    replace: 'void envKeys',
+    cause: /came back after it ended|the next start finds/,
+  },
   onlyLastEnvironmentMarked: {
     file: service,
     find: forgetsMarks,
     replace: `this.exitedEnvKeys.clear(); ${forgetsMarks}`,
-    cause: /I3/,
+    cause: /came back after it ended|the next start finds/,
   },
   olderNameUnmarked: {
     file: service,
@@ -327,68 +333,68 @@ export const mutants: Record<string, Mutant> = {
     file: service,
     find: "if (signIn.phase === 'ended') this",
     replace: 'if (false) this',
-    cause: /I4 it says Signed in\./,
+    cause: /it says Signed in\./,
   },
   reasonLost: {
     file: exits,
     find: 'return signedInUserId === null ? this.last : null',
     replace: 'return null',
-    cause: /I4 the reason is/,
+    cause: /the reason is/,
   },
   reasonShownSignedIn: {
     file: exits,
     find: 'return signedInUserId === null ? this.last : null',
     replace: 'return this.last',
-    cause: /C3/,
+    cause: /is told with someone inside/,
   },
   addressLost: {
     file: exits,
     find: 'exit.email ?? before?.email ?? null',
     replace: 'exit.email',
-    cause: /CA-68/,
+    cause: /^the address is/,
   },
   environmentLost: {
     file: service,
     find: 'exit.ended({ reason, email, environment, savedTokenLeft }, envKeys)',
     replace:
       'exit.ended({ reason, email, environment: describeDesktopEnvironment(config.externalRestApiBaseUrl), savedTokenLeft }, envKeys)',
-    cause: /I4 the environment is/,
+    cause: /the environment is/,
   },
   'removalFailureSilent:logout': {
     file: service,
     find: '{ ...left, envKeys }, { reason, savedTokenLeft }',
     replace: '{ ...left, envKeys }, { reason, savedTokenLeft: false }',
-    cause: /I4 a token remains: true/,
+    cause: /a token remains: true/,
   },
   'removalFailureSilent:server': {
     file: service,
     find: "{ reason: 'expired', savedTokenLeft }",
     replace: "{ reason: 'expired', savedTokenLeft: false }",
-    cause: /I4 a token remains: true/,
+    cause: /a token remains: true/,
   },
   'removalFailureSilent:environment': {
     file: service,
     find: "{ reason: 'environment_switch', savedTokenLeft }",
     replace: "{ reason: 'environment_switch', savedTokenLeft: false }",
-    cause: /I4 a token remains: true/,
+    cause: /a token remains: true/,
   },
   'removalFailureSilent:renderer': {
     file: 'ui/src/lib/sessionExitStatuses.ts',
     find: '  if (exit.savedTokenLeft)\n',
     replace: '  if (false)\n',
-    cause: /I4 a token remains: true/,
+    cause: /a token remains: true/,
   },
   tokenLeftForgotten: {
     file: exits,
     find: '      ...(tokenStays && { savedTokenLeft: true, environment: before.environment }),\n',
     replace: '',
-    cause: /I4 a token remains: true/,
+    cause: /a token remains: true/,
   },
   tokenLeftSaidOnceGone: {
     file: exits,
     find: 'before?.savedTokenLeft && !this.tokenKeys.every(envKey => envKeys.includes(envKey))',
     replace: 'before?.savedTokenLeft',
-    cause: /I4 a token remains: false/,
+    cause: /a token remains: false/,
   },
   'rejectedRemovalSilent:server': {
     file: service,
@@ -444,51 +450,51 @@ export const mutants: Record<string, Mutant> = {
     file: service,
     find: '      if (!restore) {\n',
     replace: '      if (false) {\n',
-    cause: /I4 the document shows login with/,
+    cause: /the document shows login with/,
   },
   barrierDropsLaterLinks: {
     file: replay,
     find: '          offerApps(finalQueues.apps)\n          return\n',
     replace: '          return\n',
-    cause: /I6 offered/,
+    cause: /^offered/,
   },
   setupCrossesLinks: {
     file: service,
     find: '            this.invalidateSandboxUiSession({ cause: { setupToken: authorizationToken } })\n',
     replace: '            void 0\n',
-    cause: /I6 offered|I2 (ns|gfs)/,
+    cause: /^(offered|ns\/app|gfs:\/\/)/,
   },
   // What main shows of the user who left.
   exitKeepsNotifications: {
     file: main,
     find: '  retire: () => shownNotifications.closeAll(),\n',
     replace: '  retire: () => undefined,\n',
-    cause: /C5 a notification/,
+    cause: /^a notification of/,
   },
   lateNotification: {
     file: 'src/ipc.ts',
     find: '    if (!service.getCachedUserId()) return { supported: true, id }\n',
     replace: '',
-    cause: /C5 a notification/,
+    cause: /^a notification of/,
   },
   pluginNotificationKept: {
     file: 'src/pluginSdkRuntime.ts',
     find: 'const sessionGoesOn = shownNotifications.add(notification)',
     replace: 'const sessionGoesOn = () => true',
-    cause: /C5 a notification/,
+    cause: /^a notification of/,
   },
   latePluginNotification: {
     file: 'src/pluginSdkRuntime.ts',
     find: "    if (!this.currentUserId()) return { delivered: false, reason: 'failed' }\n",
     replace: '',
-    cause: /C5 a notification|shows nothing once/,
+    cause: /shows nothing once/,
     by: 'src/__tests__/pluginSdkRuntime.notificationDelivery.test.ts',
   },
   clickOutlivesSession: {
     file: 'src/shownNotifications.ts',
     find: 'return () => this.exits === exits',
     replace: 'return () => true',
-    cause: /C5 a click/,
+    cause: /^a click/,
   },
   'dialogOutlivesSession:user': {
     file: service,
@@ -510,6 +516,84 @@ export const mutants: Record<string, Mutant> = {
     replace: '',
     cause: /is not opened with somebody else/,
     by: 'src/__tests__/appService.mcpConnectorDisconnect.test.ts',
+  },
+  downloadOpensDialogForTheNext: {
+    file: 'src/ipc.ts',
+    find: '      if (!stays()) return { saved: false, filePath: null }\n',
+    replace: '',
+    cause: /opens no dialog/,
+    by: 'scenarios',
+  },
+  saveDialogOutlivesSession: {
+    file: 'src/ipc.ts',
+    find: 'if (!stays() || saveResult.canceled',
+    replace: 'if (saveResult.canceled',
+    cause: /a save dialog accepted when .* writes no file/,
+    by: 'scenarios',
+  },
+  'downloadOutlivesSession:user': {
+    file: service,
+    find: 'this.getCachedUserId() === askedBy && ',
+    replace: '',
+    cause: /when Ana has left and her window is about to go/,
+    by: 'scenarios',
+  },
+  'downloadOutlivesSession:nobody': {
+    file: service,
+    find: 'askedBy !== null && ',
+    replace: '',
+    cause: /asked for once Ana has left/,
+    by: 'scenarios',
+  },
+  'downloadOutlivesSession:environment': {
+    file: service,
+    find: ' && getActiveEnvKey() === askedIn',
+    replace: '',
+    cause: /Ana herself is inside, in another environment/,
+    by: 'scenarios',
+  },
+  'downloadOutlivesSession:document': {
+    file: 'src/ipc.ts',
+    find: 'return () => isCurrent() && stays()',
+    replace: 'return stays',
+    cause: /when the window of Ana has fallen/,
+    by: 'scenarios',
+  },
+  downloadEndsWithTheToken: {
+    file: service,
+    find: 'watchSession(): () => boolean {\n',
+    replace:
+      'watchSession(): () => boolean {\n    const token = this.sessionToken\n    if (token) return () => this.sessionToken === token\n',
+    cause: /a token renewed meanwhile/,
+    by: 'scenarios',
+  },
+  workflowResultEndsWithItsWindow: {
+    file: 'src/ipc.ts',
+    find: 'const stays = service.watchSession()\n      const bytes',
+    replace: 'const stays = askerStays(event, service, getMainWindow)\n      const bytes',
+    cause: /arrives although the window of Ana/,
+    by: 'scenarios',
+  },
+  exportOpensDialogForTheNext: {
+    file: 'src/gfs/zipStream.ts',
+    find: 'if (job.destroyed || !stays())',
+    replace: 'if (job.destroyed)',
+    cause: /an export that is ready when .* opens no dialog/,
+    by: 'scenarios',
+  },
+  exportDialogOutlivesSession: {
+    file: 'src/gfs/zipStream.ts',
+    find: "    if (!stays()) throw new Error('The ZIP job was destroyed')\n",
+    replace: '',
+    cause: /the dialog of an export accepted when .* leaves no file/,
+    by: 'scenarios',
+  },
+  workflowResultOutlivesSession: {
+    file: 'src/ipc.ts',
+    find: "      if (!stays()) throw new Error('The session changed during the download')\n",
+    replace: '',
+    cause: /the result of a workflow that arrives when .* is not saved/,
+    by: 'scenarios',
   },
   pluginFileOutlivesSession: {
     file: 'src/pluginSdkRuntime.ts',
@@ -679,12 +763,12 @@ export const mutants: Record<string, Mutant> = {
     file: 'src/ipc.ts',
     find: '    service.stopStreamsForOwner(sender.id)\n',
     replace: '',
-    cause: /I9 \d+ streams of dead/,
+    cause: /\d+ streams of dead/,
   },
   zipOutlivesDocument: {
     file: 'src/ipc.ts',
     find: '    closeZipJobsOf(documentId)\n',
     replace: '',
-    cause: /I9 \d+ files and \d+ exports|I9 no room/,
+    cause: /\d+ files and \d+ exports|^no room/,
   },
 }

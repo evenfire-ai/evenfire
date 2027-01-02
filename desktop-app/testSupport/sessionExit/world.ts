@@ -36,7 +36,7 @@ export type Scheduler = {
   waitOne(): Promise<void>
 }
 /** Steps run in the order they were asked for until a run brings its own scheduler. */
-const inOrder: Scheduler = {
+export const inOrder: Scheduler = {
   schedule: task => task,
   count: () => 0,
   waitOne: async () => undefined,
@@ -172,7 +172,6 @@ export const world = {
     'saved session after a crossed restore': 0,
     'barrier up after a change that did not happen': 0,
     'barrier up after a login crossed in vain': 0,
-    'window that unsaved text keeps as it was': 0,
     'reload after a change that did not happen': 0,
     'window lost in its first load': 0,
     'warning of a token that a change of environment removed': 0,
@@ -229,7 +228,7 @@ export function observe() {
     for (const completion of world.completions) completion.gone = true
   }
   if (before && session !== null) {
-    if (!world.loginOver) broke('I1 a session took the place of another')
+    if (!world.loginOver) broke('a session took the place of another')
     world.replaced.add(before.session)
     const why = world.loginOver?.why
     if (why === 'fallen') world.excused['login over the one of a window that fell'] += 1
@@ -238,7 +237,7 @@ export function observe() {
   }
   world.current = session === null ? null : { session, env: config.getActiveEnvKey(), place }
   if (world.current) world.leftIn.delete(place)
-  if (session !== null && world.ended.has(session)) broke(`I3 ${session} came back after it ended`)
+  if (session !== null && world.ended.has(session)) broke(`${session} came back after it ended`)
 }
 class Emitter {
   private listeners = new Map<string, Listener[]>()
@@ -273,7 +272,7 @@ const fromBrowser = 'eva'
 
 const linkHooks = {} as Record<'subscribe' | 'replay', (options: any) => void>
 
-/** A document of the window. It does what the renderer of the patch does, and no more. */
+/** A document of the window. It does what the renderer does, and no more. */
 export class Doc {
   readonly token = `frame-${++world.serial}`
   alive = true
@@ -334,7 +333,7 @@ export class Doc {
         took: link => {
           const gone = world.goneLinks.get(link)
           if (gone !== undefined && gone < this.born)
-            broke(`I2 ${link} of a session that ended was offered`)
+            broke(`${link} of a session that ended was offered`)
         },
       },
       linkHooks
@@ -513,7 +512,7 @@ export class Doc {
       await this.invoke('gfs:zipStream:finish', { jobId, suggestedName: 'folder.zip' })
       world.exports += 1
     } catch (error: any) {
-      if (/too many ZIP jobs/i.test(error.message)) broke(`I9 no room to export: ${error.message}`)
+      if (/too many ZIP jobs/i.test(error.message)) broke(`no room to export: ${error.message}`)
       if (jobId) await this.invoke('gfs:zipStream:abort', { jobId })
     } finally {
       this.exporting -= 1
@@ -523,7 +522,7 @@ export class Doc {
     if (channel === 'sandboxUi:deepLink' && this.listening) this.links.appLink(payload)
     if (channel === 'gfs:deepLink' && this.listening) this.links.gfsLink(payload)
     if (/:deepLink$/.test(channel) && (world.leaving || world.logouts > 0))
-      broke(`I6 ${channel} went to a document while a session was ending`)
+      broke(`${channel} went to a document while a session was ending`)
     if (channel === 'sandboxUi:sessionInvalidated' && this.listening)
       this.links.invalidated(payload)
     if (channel === 'auth:browserSignInResult' && this.listening) void this.browser(payload)
@@ -540,28 +539,27 @@ export class Doc {
         const url = payload.externalRestApiBaseUrl
         // The renderer takes the first one and refuses the rest until it is done.
         for (const accepted of world.behindAccepted.get(url) ?? [])
-          if (!world.handoffs.get(accepted))
-            broke(`I6 ${url} went ahead of the accepted ${accepted}`)
+          if (!world.handoffs.get(accepted)) broke(`${url} went ahead of the accepted ${accepted}`)
         count(world.handoffs, url)
       },
       'rpc:mcpOauthCompleted': () => {
         const completion = world.completions.find(c => c.name === payload.mcpServerName)
         if (!completion) return
         completion.received += 1
-        if (completion.gone) broke(`I2 ${completion.name} of a session that ended was delivered`)
+        if (completion.gone) broke(`${completion.name} of a session that ended was delivered`)
       },
     }
     if (once[channel]) {
       if (!this.listening || this.window.webContents.replacing())
-        broke(`I6 ${channel} went to a document that is going away`)
+        broke(`${channel} went to a document that is going away`)
       else if (world.leaving || world.logouts > 0)
-        broke(`I6 ${channel} went to a document while a session was ending`)
+        broke(`${channel} went to a document while a session was ending`)
       once[channel]()
     }
     if (/^notifications:(click|action)$|^pluginSdk:notificationClicked$/.test(channel)) {
       const { owner } = world.clicked!
       if (currentSession() && owner !== currentSession() && !world.replaced.has(owner ?? ''))
-        broke(`C5 a click on a notification of ${owner} went to ${currentSession()}`)
+        broke(`a click on a notification of ${owner} went to ${currentSession()}`)
     }
     if (channel === 'notifications:action' && this.handlers.has(payload.id))
       void this.invoke('approvals:decide', {
@@ -601,7 +599,7 @@ export class FakeWebContents extends Emitter {
   send(channel: string, payload?: any) {
     if (this.destroyed) throw new Error('Object has been destroyed')
     if (this.doc?.alive) this.doc.receive(channel, payload)
-    else if (/^auth:desktop|mcpOauth/.test(channel)) broke(`I6 ${channel} went to nobody`)
+    else if (/^auth:desktop|mcpOauth/.test(channel)) broke(`${channel} went to nobody`)
   }
   load(): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -613,7 +611,7 @@ export class FakeWebContents extends Emitter {
     if (this.destroyed) throw new Error('Object has been destroyed')
     world.reloads += 1
     world.owed = false
-    if (this.pendingReload) broke('I7 a reload over one that is pending')
+    if (this.pendingReload) broke('a reload over one that is pending')
     const first = this.firstLoad
     this.firstLoad = null
     this.navigate(true)
@@ -639,7 +637,7 @@ export class FakeWebContents extends Emitter {
         this.emit('will-prevent-unload', { preventDefault: () => (allowed = true) })
         if (!allowed) {
           this.doc.kept = true
-          if (world.toGo) broke('I4 unsaved text kept the window of a session that ended')
+          if (world.toGo) broke('unsaved text kept the window of a session that ended')
           return stop()
         }
         this.pendingReload = reload
@@ -805,7 +803,7 @@ async function serve(input: unknown, init: RequestInit = {}) {
   const session = sessionOf(token)
   const from = clicked.getStore()
   if (session && from?.token && from.token !== session && !world.replaced.has(from.token))
-    broke(`I2 ${from.what} asked by ${from.token} went out as ${session}`)
+    broke(`${from.what} asked by ${from.token} went out as ${session}`)
   if (url.pathname === '/api/v1/auth/password-login') {
     const { email, password } = JSON.parse(String(init.body))
     const id = `${email.split('@')[0]}-${++world.logins}`
@@ -889,6 +887,10 @@ async function serve(input: unknown, init: RequestInit = {}) {
     const answer = world.server.me(token)
     return json(answer.status, answer.status === 200 ? meOf(session) : answer.body)
   }
+  if (/\/shared-filesystems\/.*\/download$|\/artifacts\/.*\/download$/.test(url.pathname)) {
+    await step(`file of ${session}`, null)
+    return new Response(`of ${session}`)
+  }
   if (url.pathname.endsWith('/decide')) {
     await step(`decide of ${session}`, null)
     return json(200, { ok: true, run: { id: 'run-1' } })
@@ -896,7 +898,7 @@ async function serve(input: unknown, init: RequestInit = {}) {
   return json(404, { error: 'not here' })
 }
 
-/** As the store of C-A2: a removal never rejects, and says whether a token is still there. */
+/** As the real store: a removal never rejects, and says whether a token is still there. */
 class FakeTokenStore {
   private async operation<T>(label: string, run: () => T): Promise<T> {
     if (world.storeClosed) await new Promise<void>(resolve => world.storeWaiters.push(resolve))
@@ -911,9 +913,9 @@ class FakeTokenStore {
     const run = restoreRun.getStore()
     if (run && !run.read) {
       run.read = true
-      if (++world.restoring > 1) broke('I8 two restores at once')
+      if (++world.restoring > 1) broke('two restores at once')
     }
-    if (currentToken()) broke('I8 a restore over a session')
+    if (currentToken()) broke('a restore over a session')
     return this.operation('read the token', () => {
       world.readIn.add(activeEnvironment())
       return world.saved.get(env) ?? null
@@ -976,7 +978,10 @@ async function showSaveDialog() {
   const asking = asker.getStore()
   await step('the save dialog', null)
   const filePath = path.join(root, `saved-${++world.serial}.zip`)
-  world.savedArchives.push({ path: filePath, wanted: Boolean(asking?.alive) && !world.dead })
+  // Whoever asked is still inside, and so is the document where they did.
+  const wanted =
+    Boolean(asking?.alive) && !world.dead && currentSession() === clicked.getStore()?.token
+  world.savedArchives.push({ path: filePath, wanted })
   return { canceled: false, filePath }
 }
 
@@ -998,10 +1003,10 @@ export function quit() {
   appListeners.get('will-quit')?.(event)
   if (held) return
   observe()
-  for (const name of temporaryFiles()) broke(`I9 a quit left ${name}`)
+  for (const name of temporaryFiles()) broke(`a quit left ${name}`)
   for (const [session, ended] of world.ended)
     if (ended.finished && savedSession(ended.env) === session && !world.kept.has(session))
-      broke(`I3 the next start finds ${session}`)
+      broke(`the next start finds ${session}`)
   world.dead = true
 }
 
@@ -1287,7 +1292,7 @@ export function savedSessionForgotten() {
   const here = activeEnvironment()
   if (doc()?.bootedIn !== here) return false
   if (doc()!.askedDuringLogin) world.excused['saved session skipped during a login'] += 1
-  // F9: main does not ask again within five seconds.
+  // Main does not ask again within five seconds.
   else if (world.unanswered.has(here)) world.excused['saved session within five seconds'] += 1
   // The same five seconds, after a restore that a change of environment or a login crossed.
   else if (world.readIn.has(here)) world.excused['saved session after a crossed restore'] += 1
@@ -1460,7 +1465,6 @@ export async function restart() {
       'saved session after a crossed restore': 0,
       'barrier up after a change that did not happen': 0,
       'barrier up after a login crossed in vain': 0,
-      'window that unsaved text keeps as it was': 0,
       'reload after a change that did not happen': 0,
       'window lost in its first load': 0,
       'warning of a token that a change of environment removed': 0,

@@ -312,6 +312,9 @@ const dialogs = () =>
   )
 const link = (url: string) => void app.emit('open-url', { preventDefault() {} }, url)
 const emailShown = () => js<string>(`document.querySelector('#email-input')?.value`)
+/** The form is there before main has told it who left. */
+const showsEmail = (email: string) =>
+  until(`the address ${email}`, async () => (await emailShown()) === email)
 const atLogin = () =>
   until('the sign-in screen', () =>
     js(`Boolean(document.querySelector('#email-input:not([disabled])'))`)
@@ -428,14 +431,14 @@ check('each exit ends at the sign-in screen, with its reason and the address', a
     await replaced(exit)
     await atLogin()
     await sees(reason)
-    assert.equal(await emailShown(), 'ana@example.test')
+    await showsEmail('ana@example.test')
     assert.equal(isSignedIn(), false)
     ended.clear()
   }
   await signIn('ana')
   await replaced(() => saveEnvironment(elsewhere, 'Elsewhere'))
   await atLogin()
-  assert.equal(await emailShown(), 'ana@example.test')
+  await showsEmail('ana@example.test')
   assert.equal(isSignedIn(), false)
   assert.equal(service.getRuntimeConfigState().currentConfig?.appName, 'Elsewhere')
 })
@@ -502,7 +505,7 @@ check('a setup link during a slow logout is for the next window, and only once',
   assert.deepEqual([await documentId(), setups()], [old, before])
   release()
   await until('the setup', () => setups() > before)
-  await until('the new address', async () => (await emailShown()) === 'new@example.test')
+  await showsEmail('new@example.test')
   assert.notEqual(await documentId(), old)
   assert.equal(setups(), before + 1)
   assert.equal(service.getRuntimeConfigState().currentConfig?.appName, 'Elsewhere')
