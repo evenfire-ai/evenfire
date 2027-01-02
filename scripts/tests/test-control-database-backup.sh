@@ -763,6 +763,22 @@ cat >"$TMP/gfs-bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
 # State in $GFS_MODEL. While the file $GFS_MODEL.slow exists, a rollout times out.
 import base64, json, os, re, sys
+from datetime import datetime, timezone
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def mark_pods_born(deployment):
+    # Scale-up and rollout restart create pods at the real time of this run.
+    state.setdefault("created", {})[deployment] = utc_now()
+    state["ready"] = [name for name in state["ready"] if name != deployment]
+
+
+def mark_pods_gone(deployment):
+    state.setdefault("created", {}).pop(deployment, None)
+    state["ready"] = [name for name in state["ready"] if name != deployment]
 
 model = os.environ["GFS_MODEL"]
 state = json.load(open(model))
@@ -860,7 +876,13 @@ if match:
 
 match = re.match(r"scale --replicas=(\d+) deployment/(\S+)", line)
 if match:
-    state["deployments"][match.group(2)] = int(match.group(1))
+    replicas, deployment = int(match.group(1)), match.group(2)
+    previous = state["deployments"].get(deployment, 0)
+    state["deployments"][deployment] = replicas
+    if replicas == 0:
+        mark_pods_gone(deployment)
+    elif previous == 0 or deployment not in state.get("created", {}):
+        mark_pods_born(deployment)
     done()
 match = re.match(r"get deployment (\S+) -o (.*)", line)
 if match:
@@ -874,13 +896,20 @@ if line.startswith("get pods "):
     for name in ("gfsc-writer", "gfsc-reader"):
         role = name.split("-")[1]
         if state["deployments"][name] and ("gfsc-role" not in line or "gfsc-role=" + role in line):
-            # The pods are newer than every rotation of this test, which has the real time of
-            # its run, and not ready before a rollout has finished.
+            # Creation time is recorded when the pods start or a rollout recreates them,
+            # so a rotation after that moment sees them as old until the restart.
+            created = state.get("created", {}).get(name)
+            if not created:
+                sys.exit("pod has no creation time: " + name)
             ready = "True" if name in state["ready"] else "False"
-            fields = [name + "-rs", "2099-01-01T00:00:00Z", ready, ""]
+            fields = [name + "-rs", created, ready, ""]
             rows += "|".join([name + "-pod"] + fields[1:] + fields[:1] if "gfsc-role" in line else fields) + "\n"
     done(rows)
-if line.startswith("rollout restart "):
+match = re.match(r"rollout restart deployment/(\S+)", line)
+if match:
+    deployment = match.group(1)
+    if state["deployments"].get(deployment):
+        mark_pods_born(deployment)
     done()
 match = re.match(r"rollout status deployment/(\S+)", line)
 if match:
@@ -915,7 +944,7 @@ for role, secret, value in zip(
         "data": {"connection-string": base64.b64encode(dsn.encode()).decode()},
     }
 deployments = {"gfsc-writer": 0, "gfsc-reader": 0}
-json.dump({"roles": roles, "secrets": secrets, "deployments": deployments, "ready": []}, open(sys.argv[1], "w"))
+json.dump({"roles": roles, "secrets": secrets, "deployments": deployments, "ready": [], "created": {}}, open(sys.argv[1], "w"))
 PY
 paste_gfs() { # <block>
   (cd "$ROOT" && PATH="$TMP/gfs-bin:$PATH" KCTX=fixture-context NS=control-plane \
@@ -959,6 +988,7 @@ behind_the_secrets() { # <restored|old>: no controller runs, and no role was cha
   gfs_model '
     s["deployments"].transform_values! { 0 }
     s["ready"] = []
+    s["created"] = {}
     s["roles"].each { |name, role| role.update("login" => true, "password" => nil) }
   '
   [ "$1" = restored ] || gfs_model 's["roles"].each { |name, role| role["password"] = s["committed"][name] }'
