@@ -74,6 +74,11 @@ export type ResourceListPage = Readonly<{
   resourceVersion: string
 }>
 
+export type ResourceListOptions = Readonly<{
+  /** In the syntax of Kubernetes; the apiserver applies it. */
+  labelSelector?: string
+}>
+
 type BoundedKubernetesRequest = Readonly<{
   signal: AbortSignal
   timeoutSeconds: number
@@ -241,7 +246,7 @@ function strictRejection(name: string, err: unknown): HostSchemaFieldsRejectedEr
 }
 
 /** Preserve the kubeconfig client's server, auth and TLS middleware per call. */
-function cancellationOptions(signal?: AbortSignal): k8s.ConfigurationOptions | undefined {
+export function cancellationOptions(signal?: AbortSignal): k8s.ConfigurationOptions | undefined {
   signal?.throwIfAborted()
   if (!signal) return undefined
   const cancellation = k8s.createConfiguration({
@@ -302,7 +307,8 @@ export class ResourceService {
   async listResource(
     plural: ClerumResourceType,
     namespace?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    { labelSelector }: ResourceListOptions = {}
   ): Promise<unknown[]> {
     signal?.throwIfAborted()
     if (namespace === '*') {
@@ -315,6 +321,7 @@ export class ResourceService {
               version: CLERUM_VERSION,
               namespace: nsName,
               plural,
+              ...(labelSelector ? { labelSelector } : {}),
             },
             cancellationOptions(signal)
           )) as unknown as ResourceListResponse
@@ -335,6 +342,7 @@ export class ResourceService {
         version: CLERUM_VERSION,
         namespace: resolvedNamespace,
         plural,
+        ...(labelSelector ? { labelSelector } : {}),
       },
       cancellationOptions(signal)
     )) as unknown as ResourceListResponse

@@ -541,8 +541,6 @@ export function runtimeHostEdgeContext(
     }
   } = {}
 ): {
-  accessScope?: 'team' | 'user'
-  teamId?: string | null
   requestId?: string
   directRunBinding?: {
     runId: string
@@ -556,8 +554,5 @@ export function runtimeHostEdgeContext(
   // because its destination is missing or malformed; the resolver fails closed.
   if (authorized) return { ...extra, authorizedActionV2: authorized }
   if (req.userDelegationV2) throw new RouteActionBindingError('invalid_binding')
-  return {
-    ...extra,
-    teamId: req.auth?.teamId ?? null,
-  }
+  return { ...extra }
 }

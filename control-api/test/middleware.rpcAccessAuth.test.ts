@@ -5,7 +5,6 @@ import request from 'supertest'
 import { config } from '../src/config.js'
 import {
   requireRpcTokenHostMatch,
-  requireRpcTokenTeamMatch,
   requireRpcTokenUserMatch,
   requireValidRpcAccessToken,
   requireValidRpcAccessTokenAny,
@@ -18,12 +17,6 @@ function buildApp() {
     '/rpc/access/users/:userId/check',
     requireValidRpcAccessToken(),
     requireRpcTokenUserMatch(),
-    (_req, res) => res.status(200).json({ ok: true })
-  )
-  app.get(
-    '/rpc/access/teams/:teamId/check',
-    requireValidRpcAccessToken(),
-    requireRpcTokenTeamMatch(),
     (_req, res) => res.status(200).json({ ok: true })
   )
   app.get(
@@ -92,17 +85,7 @@ describe('middleware/rpcAccessAuth', () => {
       .expect(403)
   })
 
-  it('returns 403 for team mismatch', async () => {
-    const app = buildApp()
-    const token = signUserRpcToken({ teamId: 'team-1', jti: 'rpc-jti-team-mismatch' })
-
-    await request(app)
-      .get('/rpc/access/teams/team-2/check')
-      .set('x-rpc-access-token', token)
-      .expect(403)
-  })
-
-  it('allows user routes but rejects team routes for a user-scoped token', async () => {
+  it('allows user routes for a user-scoped token', async () => {
     const app = buildApp()
     const token = signUserRpcToken({
       accessScope: 'user',
@@ -114,11 +97,6 @@ describe('middleware/rpcAccessAuth', () => {
       .get('/rpc/access/users/user-1/check')
       .set('x-rpc-access-token', token)
       .expect(200)
-
-    await request(app)
-      .get('/rpc/access/teams/team-1/check')
-      .set('x-rpc-access-token', token)
-      .expect(403)
   })
 
   it('returns 401 for expired token', async () => {

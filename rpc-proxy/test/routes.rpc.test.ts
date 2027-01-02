@@ -237,9 +237,7 @@ describe('routes/rpc', () => {
       'user-1',
       'agent2',
       'token',
-      {
-        teamId: 'team-1',
-      }
+      {}
     )
   })
 
@@ -274,7 +272,6 @@ describe('routes/rpc', () => {
       'agent2',
       'rpc-token',
       {
-        teamId: 'team-1',
         directRunBinding: {
           runId: expect.any(String),
           sessionId: 'session-1',
@@ -588,9 +585,7 @@ describe('routes/rpc', () => {
       'user-1',
       'agent2',
       'token',
-      {
-        teamId: 'team-1',
-      }
+      {}
     )
   })
 

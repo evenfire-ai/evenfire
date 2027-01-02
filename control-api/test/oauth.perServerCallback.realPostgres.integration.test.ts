@@ -469,18 +469,20 @@ describeRealPostgres('per-server remote callback (real Postgres)', () => {
     expect(res.body).toEqual({ error: 'context_membership_denied' })
   })
 
-  it('per-user gate: access only through a team (team_contexts, team_agents) is refused', async () => {
+  it('per-user gate: an agent of a team admits, a Context of a team alone does not', async () => {
     await installAtlassian('atlassian')
     await seedAgentHost(gateway, 'host-c', CONTEXT)
     const teamOnly = await seedActiveMember(db, {})
     const operator = await seedControlAdmin(db)
     const team = await createTeamForUser(teamOnly, `team-${teamOnly}`)
     await setTeamContexts(team.id, [CONTEXT], operator)
-    await setTeamAgents(team.id, ['host-c'], operator)
 
     const res = await mintRequest('atlassian', teamOnly)
     expect(res.status).toBe(403)
     expect(res.body).toEqual({ error: 'context_membership_denied' })
+
+    await setTeamAgents(team.id, ['host-c'], operator)
+    expect((await mintRequest('atlassian', teamOnly)).status).toBe(200)
   })
 
   /**

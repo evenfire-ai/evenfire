@@ -3,15 +3,22 @@ import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import { isHostRefAuthorized } from '../../utils/auth/mcpHostJwtToken.js'
-import { K8sNotFoundError } from '../resourceService.js'
-import type { RuntimeWorkflowDto, TriggerAllowedActor, WorkflowRouteCaller } from './types.js'
 import {
-  listApprovalTargetWorkflowTriggerKeys,
-  resolveWorkflowTriggerGrant,
-} from './workflowTriggerGrantResolver.js'
+  isWorkflowAccessAllowed,
+  recipeKey,
+  resolveWorkflowAccess,
+  workflowAccessOf,
+} from '../access/workflowAccess.js'
+import { K8sNotFoundError, type ResourceListOptions } from '../resourceService.js'
+import { RECIPE_NAMESPACES, isRecipeNamespaceAllowed } from './recipeNamespaces.js'
+import type { RuntimeWorkflowDto, TriggerAllowedActor, WorkflowRouteCaller } from './types.js'
+import { listApprovalTargetWorkflowTriggerKeys } from './workflowTriggerGrantResolver.js'
+
+export { isRecipeNamespaceAllowed }
 
 export const WORKFLOW_RECIPE_PLURAL = 'workflowrecipes' as const
-export const RECIPE_NAMESPACES: readonly string[] = [config.sandboxNamespace] as const
+/** On every child recipe that workflow-recipes creates, one per run. */
+export const WORKFLOW_RUN_ID_LABEL = 'clerum.io/workflow-run-id'
 export const MAX_TTL_SECONDS_AFTER_FINISHED = 30 * 24 * 60 * 60
 const SHARED_MCP_HOST_RECIPE_NAME = 'standalone'
 const WORKFLOW_CONTEXT_NAME_MAX_LENGTH = 63
@@ -29,10 +36,6 @@ export type WorkflowApprovalTarget = {
 export function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   return value as Record<string, unknown>
-}
-
-export function isRecipeNamespaceAllowed(ns: string): boolean {
-  return RECIPE_NAMESPACES.includes(ns)
 }
 
 export function isSharedMcpHostControlCaller(caller: WorkflowRouteCaller): boolean {
@@ -86,11 +89,12 @@ export async function findRecipeNamespace(
 }
 
 async function listWorkflowRecipeResources(
-  gateway: K8sGateway
+  gateway: K8sGateway,
+  options?: ResourceListOptions
 ): Promise<Record<string, unknown>[]> {
   const byNamespace = await Promise.all(
     RECIPE_NAMESPACES.map(ns =>
-      gateway.listResource(WORKFLOW_RECIPE_PLURAL, ns).catch(err => {
+      gateway.listResource(WORKFLOW_RECIPE_PLURAL, ns, undefined, options).catch(err => {
         if (err instanceof K8sNotFoundError) return []
         throw err
       })
@@ -98,6 +102,18 @@ async function listWorkflowRecipeResources(
   )
   return byNamespace.flat() as Record<string, unknown>[]
 }
+
+/** Selects the recipes that `listRecipesWithoutRuns` lists. */
+export const WITHOUT_RUNS_SELECTOR = `!${WORKFLOW_RUN_ID_LABEL}`
+
+/**
+ * The recipes without the child recipes of their runs, which get no grants
+ * and which outnumber the others by far: each keeps a full spec for as long as
+ * its run is retained. Not told apart by the parent label: a recipe may carry
+ * that one without being a child, and it can be granted.
+ */
+export const listRecipesWithoutRuns = (gateway: K8sGateway): Promise<Record<string, unknown>[]> =>
+  listWorkflowRecipeResources(gateway, { labelSelector: WITHOUT_RUNS_SELECTOR })
 
 function filterAllowedRecipeKeys(keys: Set<string>): Set<string> {
   return new Set([...keys].filter(key => isRecipeNamespaceAllowed(key.split('/', 1)[0] ?? '')))
@@ -179,40 +195,14 @@ export async function getAuthorizedRecipeResources(
     return [...hostRefRecipes, ...targetVisible]
   }
 
-  const grants = await pool.query(
-    `SELECT recipe_namespace, recipe_name
-       FROM user_workflow_triggers
-      WHERE user_id = $1
-     UNION
-     SELECT twt.recipe_namespace, twt.recipe_name
-       FROM team_workflow_triggers twt
-      JOIN team_members tm
-         ON tm.team_id = twt.team_id
-        AND tm.user_id = $1
-        AND tm.status = 'active'
-      WHERE $2::uuid IS NOT NULL
-        AND twt.team_id = $2::uuid`,
-    [caller.claims.userId, caller.claims.teamId]
+  const access = await workflowAccessOf(pool, caller.claims.userId)
+  if (access.size === 0) return []
+  // One LIST instead of a GET per recipe: a user may reach many.
+  return (await listRecipesWithoutRuns(gateway)).filter(resource =>
+    access.has(
+      recipeKey({ namespace: getResourceNamespace(resource), name: getResourceName(resource) })
+    )
   )
-
-  const recipes = await Promise.all(
-    grants.rows.map(async row => {
-      const recipeNamespace = String(row.recipe_namespace || '')
-      if (!isRecipeNamespaceAllowed(recipeNamespace)) return null
-      try {
-        return (await gateway.getResource(
-          WORKFLOW_RECIPE_PLURAL,
-          row.recipe_name,
-          recipeNamespace
-        )) as Record<string, unknown>
-      } catch (err) {
-        if (err instanceof K8sNotFoundError) return null
-        throw err
-      }
-    })
-  )
-
-  return recipes.filter(Boolean) as Record<string, unknown>[]
 }
 
 export async function ensureRecipeAuthorized(
@@ -228,14 +218,12 @@ export async function ensureRecipeAuthorized(
     return isApprovalTargetAuthorizedForRecipe(recipeNamespace, recipeName, approvalTarget)
   }
 
-  const grant = await resolveWorkflowTriggerGrant({
-    userId: caller.claims.userId,
-    recipeNamespace,
-    recipeName,
-    mode: 'direct-user-session',
-    currentTeamId: caller.claims.teamId,
-  })
-  return grant.granted
+  return isWorkflowAccessAllowed(
+    await resolveWorkflowAccess(pool, caller.claims.userId, {
+      namespace: recipeNamespace,
+      name: recipeName,
+    })
+  )
 }
 
 async function isApprovalTargetAuthorizedForRecipe(
@@ -531,9 +519,7 @@ export async function getWorkflowRuntimeReadiness(
   return { ready: true }
 }
 
-export function getOnDemandAllowedActors(
-  resource: Record<string, unknown>
-): TriggerAllowedActor[] | null {
+function getOnDemandAllowedActors(resource: Record<string, unknown>): TriggerAllowedActor[] | null {
   const onDemand = getOnDemandTrigger(resource)
   if (!onDemand) return null
   const allowedActors = onDemand.allowedActors
@@ -544,6 +530,15 @@ export function getOnDemandAllowedActors(
       value === 'user' || value === 'autonomous' || value === 'scheduled'
   )
   return filtered
+}
+
+/** Whether `actor` may use the on-demand trigger of a recipe that declares one. */
+export function isOnDemandActorAllowed(
+  resource: Record<string, unknown>,
+  actor: TriggerAllowedActor
+): boolean {
+  const allowedActors = getOnDemandAllowedActors(resource)
+  return !allowedActors || allowedActors.includes(actor)
 }
 
 export function getOnDemandRequiresApproval(resource: Record<string, unknown>): boolean {

@@ -1,5 +1,6 @@
 import { type Response, Router } from 'express'
 import { config } from '../../config.js'
+import { pool } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import type { K8sGateway } from '../../k8s.js'
 import { createExternalClientRateLimiters } from '../../middleware/externalClientIdentity.js'
@@ -8,7 +9,7 @@ import {
   markAuthorityUnavailable,
   requireValidExternalSessionToken,
 } from '../../middleware/externalSessionAuth.js'
-import { getLiveTeamMembership } from '../../services/access/liveTeamAuthorization.js'
+import { contextsOf } from '../../services/access/contextAccess.js'
 import { relationshipInstanceId } from '../../services/access/operationalAccessProjection.js'
 import {
   type ExternalSessionBackendUnavailableError,
@@ -19,7 +20,6 @@ import {
   listActiveContextIds,
   partitionAccessValues,
 } from '../../services/directory/accessReconciliation.js'
-import { getTeamContexts, getUserContexts } from '../../services/directory/index.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import {
   WorkflowAuthorityError,
@@ -33,8 +33,8 @@ import { wfcServiceUrl } from '../../utils/wfcServiceUrl.js'
  *
  *   GET  /external/contexts/:contextId/shared-filesystems
  *        → list of { name, mountPath, phase, pvcName? } for SFS attached to
- *          the Context. Caller must have access to the Context (user-direct
- *          or via current team). Returns 403 otherwise.
+ *          the Context. Caller must have access to the Context (directly or
+ *          through any of their teams). Returns 403 otherwise.
  *
  *   GET|HEAD /external/contexts/:contextId/shared-filesystems/:sfsName/proxy/*
  *        → reverse proxy to the per-SFS workspace-files-controller. Methods
@@ -78,12 +78,7 @@ class ContextAuthorizationUnavailableError extends Error {
   }
 }
 
-async function loadAccessibleContextIds(
-  gateway: K8sGateway,
-  userId: string,
-  teamId: string | null
-): Promise<Set<string>> {
-  const accessible = new Set<string>()
+async function loadAccessibleContextIds(gateway: K8sGateway, userId: string): Promise<Set<string>> {
   let activeContextIds: string[]
   try {
     activeContextIds = await listActiveContextIds(gateway)
@@ -91,33 +86,17 @@ async function loadAccessibleContextIds(
     // Logged once, where the 503 is answered (resolveAccessibleContextIdsForRequest).
     throw new ContextAccessReconciliationError(err)
   }
-  const userCtx = await getUserContexts(userId)
-  const userContextIds = partitionAccessValues(userCtx.contextIds, activeContextIds).active
-  for (const id of userContextIds) {
-    accessible.add(id)
+  let reached: Set<string>
+  try {
+    reached = await contextsOf(pool, userId)
+  } catch (err) {
+    // Only a database outage is an outage. Anything else (a programmer or
+    // policy failure) keeps the global handler's sanitized 500.
+    const failure = externalSessionDatabaseFailure(err)
+    if (!isExternalSessionBackendUnavailableError(failure)) throw err
+    throw new ContextAuthorizationUnavailableError(failure)
   }
-  if (teamId && teamId.trim()) {
-    const compatibilityTeamId = teamId.trim()
-    let membership
-    try {
-      membership = await getLiveTeamMembership(userId, compatibilityTeamId, {
-        onDatabaseFailure: externalSessionDatabaseFailure,
-      })
-    } catch (err) {
-      // Only the database-outage provenance is an outage. Anything else (a
-      // programmer or policy failure) keeps the global handler's sanitized 500.
-      if (!isExternalSessionBackendUnavailableError(err)) throw err
-      throw new ContextAuthorizationUnavailableError(err)
-    }
-    if (membership) {
-      const teamCtx = await getTeamContexts(compatibilityTeamId)
-      const teamContextIds = partitionAccessValues(teamCtx.contextIds, activeContextIds).active
-      for (const id of teamContextIds) {
-        accessible.add(id)
-      }
-    }
-  }
-  return accessible
+  return new Set(partitionAccessValues([...reached], activeContextIds).active)
 }
 
 function requestCache(res: { locals: Record<string, unknown> }): SharedFilesystemsRequestCache {
@@ -133,8 +112,7 @@ function loadAccessibleContextIdsForRequest(
   res: { locals: Record<string, unknown> }
 ): Promise<Set<string>> {
   const cache = requestCache(res)
-  const claims = req.externalAuth!
-  cache.accessibleContextIds ??= loadAccessibleContextIds(gateway, claims.userId, claims.teamId)
+  cache.accessibleContextIds ??= loadAccessibleContextIds(gateway, req.externalAuth!.userId)
   return cache.accessibleContextIds
 }
 

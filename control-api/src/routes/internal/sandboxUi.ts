@@ -3,9 +3,15 @@ import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import { requireInternalService } from '../../middleware/internalServiceAuth.js'
+import {
+  isWorkflowAccessAllowed,
+  recipeKey,
+  resolveWorkflowAccess,
+  workflowAccessOf,
+} from '../../services/access/workflowAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
-import { resolveWorkflowTriggerGrant } from '../../services/workflows/workflowTriggerGrantResolver.js'
-import { isSandboxUiTeamId, sandboxUiTeamGrantsCte } from '../../utils/auth/sandboxUiGrantSql.js'
+import { projectSandboxApp } from '../../services/workflows/sandboxApps.js'
+import { isSandboxUiTeamId } from '../../utils/auth/sandboxUiGrantSql.js'
 
 /**
  * Sandbox UI registry — server-side resolution of `(recipeNs, recipeName)` to
@@ -16,8 +22,7 @@ import { isSandboxUiTeamId, sandboxUiTeamGrantsCte } from '../../utils/auth/sand
  *
  * Status semantics:
  *   200 — recipe is `active`, has a `spec.ui` block, and (when forUser is
- *         provided) the user has a direct trigger grant or active-current-team
- *         trigger grant for it
+ *         provided) the user reaches it directly or through any active team
  *   403 — `forUser` was provided and the user is NOT in the allowlist
  *         (returned only after we have already confirmed the recipe exists
  *         AND has a UI; presence is leaked but the same is true of every
@@ -45,8 +50,8 @@ import { isSandboxUiTeamId, sandboxUiTeamGrantsCte } from '../../utils/auth/sand
  * `forUser` is optional so the same endpoint serves both the rpc-proxy
  * session-mint precheck (user-bound) and view proxy refreshes (user-agnostic;
  * the short-lived sandbox-ui cookie was minted only after this ACL gate).
- * When rpc-proxy supplies `forTeam`, control-api verifies that team grant
- * through active membership instead of trusting the query string alone.
+ * rpc-proxy still sends `forTeam`; it is ignored, since the access of a user
+ * covers every team they are active in.
  */
 
 const PLURAL = 'workflowrecipes' as const
@@ -199,20 +204,14 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
         }
 
         // Optional per-user ACL check. Only fires when `forUser` is provided.
-        // Session-mint passes the requesting user's id and current team id;
-        // direct user grants and active team grants must match the trigger
-        // service's direct-user-session semantics.
+        // Session-mint passes the requesting user's id.
         const forUser = typeof req.query.forUser === 'string' ? req.query.forUser.trim() : ''
-        const forTeam = typeof req.query.forTeam === 'string' ? req.query.forTeam.trim() : ''
         if (forUser) {
-          const grant = await resolveWorkflowTriggerGrant({
-            userId: forUser,
-            currentTeamId: forTeam || null,
-            recipeNamespace: recipeNs,
-            recipeName,
-            mode: 'direct-user-session',
+          const access = await resolveWorkflowAccess(pool, forUser, {
+            namespace: recipeNs,
+            name: recipeName,
           })
-          if (!grant.granted) {
+          if (!isWorkflowAccessAllowed(access)) {
             return res.status(403).json({ error: 'recipe_acl_denied' })
           }
         }
@@ -238,12 +237,12 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
   /**
    * Discovery endpoint that the Desktop App's sandbox UI picker hits via
    * rpc-proxy. Returns every UI-bearing recipe the requesting user can trigger
-   * directly or through the active team carried by the RPC JWT.
+   * directly or through any of their active teams.
    *
    * Query params: `forUser` (required) — the userId resolved from the RPC
-   * JWT in rpc-proxy. `forTeam` is optional and is accepted only as an active
-   * membership constraint in the DB join. Without forUser the endpoint cannot
-   * scope the response and returns 400.
+   * JWT in rpc-proxy. `forTeam` is optional: its format is checked and its
+   * value ignored. Without forUser the endpoint cannot scope the response and
+   * returns 400.
    *
    * Per-app `ready` here is the WEAKER `status.phase === "active"` signal,
    * NOT the full endpoint-routability check the /registry endpoint applies.
@@ -292,57 +291,15 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
         )
         if (uiBearing.length === 0) return res.status(200).json({ apps: [] })
 
-        // 2. DB: intersect with direct user grants and active-current-team
-        //    grants in one round-trip via unnest($3::text[], $4::text[]).
-        //    This mirrors resolveWorkflowTriggerGrant's direct-user-session
-        //    semantics; keep both paths in sync when grant sources change.
-        //    The query returns only the (ns, name) pairs the user may trigger.
-        const namespaces = uiBearing.map(r => r.metadata!.namespace!)
-        const names = uiBearing.map(r => r.metadata!.name!)
-        const aclResult = await pool.query(
-          `WITH ui_recipes(recipe_namespace, recipe_name) AS (
-             SELECT * FROM unnest($3::text[], $4::text[])
-           ),
-           direct_grants AS (
-             SELECT uwt.recipe_namespace, uwt.recipe_name
-             FROM user_workflow_triggers uwt
-             JOIN ui_recipes ui
-               ON ui.recipe_namespace = uwt.recipe_namespace
-              AND ui.recipe_name = uwt.recipe_name
-             WHERE uwt.user_id = $1
-           ),
-           ${sandboxUiTeamGrantsCte('recipe')}
-           SELECT recipe_namespace, recipe_name FROM direct_grants
-           UNION
-           SELECT recipe_namespace, recipe_name FROM team_grants`,
-          [forUser, forTeam || null, namespaces, names]
-        )
-        const allowed = new Set<string>()
-        for (const row of aclResult.rows as Array<{
-          recipe_namespace: string
-          recipe_name: string
-        }>) {
-          allowed.add(`${row.recipe_namespace}/${row.recipe_name}`)
-        }
+        // 2. DB: every recipe the user reaches, in one round-trip.
+        const access = await workflowAccessOf(pool, forUser)
 
         // 3. Project the intersection into the picker response shape.
         const apps = uiBearing
-          .filter(r => allowed.has(`${r.metadata!.namespace!}/${r.metadata!.name!}`))
-          .map(r => {
-            const meta = r.metadata!
-            const ui = r.spec!.ui!
-            const phase = typeof r.status?.phase === 'string' ? r.status.phase : null
-            const normalizedPhase = phase?.trim().toLowerCase() ?? null
-            return {
-              appRef: `${meta.namespace!}/${meta.name!}`,
-              title: ui.title,
-              icon: ui.icon,
-              defaultPath: ui.defaultPath ?? '/',
-              phase,
-              ready: normalizedPhase === 'active',
-              updatedAt: r.status?.lastReconciledAt ?? meta.creationTimestamp ?? null,
-            }
-          })
+          .filter(r =>
+            access.has(recipeKey({ namespace: r.metadata!.namespace!, name: r.metadata!.name! }))
+          )
+          .map(r => projectSandboxApp(r as Record<string, unknown>))
 
         return res.status(200).json({ apps })
       } catch (err) {

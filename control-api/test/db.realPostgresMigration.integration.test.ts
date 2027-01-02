@@ -14,7 +14,6 @@ import type { K8sGateway } from '../src/k8s.js'
 import { type GfsSubject, writeGfsGrantBatchInTransaction } from '../src/routes/gfs/grants.js'
 import { writeGfsShareBatchInTransaction } from '../src/routes/gfs/shares.js'
 import { createRpcAccessUsersRouter } from '../src/routes/rpc-access/users.js'
-import { getCurrentTeam, getTeamAgents, getUserAgents } from '../src/services/directory/index.js'
 import { runWithAdministrativeRequestContext } from '../src/services/tracing/adminOperationContext.js'
 import { PostgresAdministrativeIntentLookup } from '../src/services/tracing/adminOperationService.js'
 import { AdministrativeEventService } from '../src/services/tracing/administrativeEvents.js'
@@ -32,6 +31,7 @@ import { PostgresGovernedSessionReplayRepository } from '../src/services/tracing
 import { projectAcceptedUsageEvents } from '../src/services/tracing/usageProjection.js'
 import { ingestUsageEventsInTransaction } from '../src/services/usageEvents.js'
 import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import { createFakeOperationalGateway, hostObject } from './helpers/fakeOperationalGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -3384,23 +3384,14 @@ describeRealPostgres('control-api real Postgres migrations', () => {
         client.release()
       }
     })
-    const gateway = {
-      listResource: async (plural: string, namespace: string) => {
-        expect(plural).toBe('hosts')
-        expect(namespace).toBe(config.hostsNamespace)
-        return [{ metadata: { name: hostRef }, spec: { enabled: true } }]
-      },
-    } as unknown as K8sGateway
+    const { gateway } = createFakeOperationalGateway({
+      objects: { hosts: [hostObject(hostRef)] },
+    })
     const app = express()
     app.use(
-      createRpcAccessUsersRouter(gateway, {
+      createRpcAccessUsersRouter(gateway as unknown as K8sGateway, {
         bindingService,
-        directory: {
-          getUserAgents: userId => getUserAgents(userId, dbPool),
-          getCurrentTeam: (userId, resolvedTeamId) =>
-            getCurrentTeam(userId, resolvedTeamId, dbPool),
-          getTeamAgents: resolvedTeamId => getTeamAgents(resolvedTeamId, dbPool),
-        },
+        db: dbPool,
       })
     )
 
@@ -3470,7 +3461,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       run_id: string
       actor_human_sub: string
       user_id: string
-      team_id: string
+      team_id: string | null
     }>(
       `SELECT run_id::text, actor_human_sub, user_id::text, team_id::text
          FROM governed_run_attribution_bindings
@@ -3485,13 +3476,13 @@ describeRealPostgres('control-api real Postgres migrations', () => {
           run_id: directRunId,
           actor_human_sub: directUserId,
           user_id: directUserId,
-          team_id: deniedTeamId,
+          team_id: null,
         }),
         expect.objectContaining({
           run_id: teamRunId,
           actor_human_sub: teamUserId,
           user_id: teamUserId,
-          team_id: teamId,
+          team_id: null,
         }),
       ])
     )

@@ -77,8 +77,10 @@ Who may authorize depends on the Contexts that enable the server in their
 `spec.mcpServers` allowlist; the McpServer itself names no Context.
 
 - **`user`**: a user can authorize the server when at least one Context they
-  reach (directly, or through an agent assigned to them) enables it in its
-  allowlist. The grant then serves every such Context.
+  reach enables it in its allowlist. They reach a Context when it is assigned
+  to them, or through an agent assigned to them or to one of their teams. A
+  Context assigned to a team does not count without such an agent, because no
+  chat could use the account. The grant then serves every such Context.
 - **`context`**: the grant is keyed by (server, Context), so each Context that
   enables the server has its own shared grant. A user can authorize it only
   while that Context enables the server in its allowlist, and only if they
@@ -98,8 +100,8 @@ Who may authorize depends on the Contexts that enable the server in their
   after a failed cleanup, or when a consent completes while the server is
   being removed. To force a new consent, disconnect the shared grant.
 
-Membership through a team does not count as reaching a Context for either
-scope.
+Teams count only for the `user` scope, and only through their agents. For the
+`context` scope, access through a team does not count.
 
 If the user does not qualify, the request fails with
 `context_membership_denied`. Installing a connector enables it for no Context;

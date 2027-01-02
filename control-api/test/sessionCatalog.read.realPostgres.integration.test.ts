@@ -22,7 +22,9 @@ import {
   listSessionCatalogPage,
 } from '../src/services/sessionCatalog/readService.js'
 import { signExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
+import { type HostAccessState, referenceHostsOf } from './fixtures/hostAccessModel.js'
 import { expectContractFile } from './helpers/contractFixture.js'
+import { writeHostAccessState } from './helpers/hostAccessRows.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { grantUserAgent, readAll, readPage, revokeUserAgent } from './helpers/sessionCatalogRead.js'
 import {
@@ -255,7 +257,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         const warn = vi.fn()
         const before = await unreadableCount(reason)
         const outcome = await listSessionCatalogPage(
-          { userId, teamId: null, agent: hostRef, limit: 50, cursor: null },
+          { userId, agent: hostRef, limit: 50, cursor: null },
           { pool: db.runtime, titleCrypto: crypto, log: { warn } as unknown as Logger }
         )
         if (outcome.kind !== 'page') throw new Error(outcome.kind)
@@ -276,7 +278,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       // Only the served rows count: the extra row that tells a next page exists does not.
       const warn = vi.fn()
       await listSessionCatalogPage(
-        { userId, teamId: null, agent: hostRef, limit: 1, cursor: null },
+        { userId, agent: hostRef, limit: 1, cursor: null },
         {
           pool: db.runtime,
           titleCrypto: { ...TEST_TITLE_KEY, keyVersion: 'v2' },
@@ -301,7 +303,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         ['key_version', 'auth_failed', 'key_unavailable'].map(unreadableCount)
       )
       const outcome = await listSessionCatalogPage(
-        { userId, teamId: null, agent: hostRef, limit: 50, cursor: null },
+        { userId, agent: hostRef, limit: 50, cursor: null },
         { pool: db.runtime, titleCrypto: TEST_TITLE_KEY, log: { warn } as unknown as Logger }
       )
       if (outcome.kind !== 'page') throw new Error(outcome.kind)
@@ -314,43 +316,48 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
   })
 
   describe('C7 authorization (S1)', () => {
-    it('lists only Hosts granted to an active user or to its current team with an active membership', async () => {
+    it('lists only Hosts granted to an active user or to any team with an active membership', async () => {
       const userId = await db.seedUser()
-      const [own, viaTeam, viaDeletedTeam, viaOtherTeam, ungranted] = Array.from(
+      const [own, viaTeam, viaOtherTeam, viaDeletedTeam, ungranted] = Array.from(
         { length: 5 },
         newHostRef
       )
       await grantUserAgent(db.admin, userId, own)
-      const teamId = await seedTeam(userId)
-      const deletedTeamId = await seedTeam(userId, 'deleted')
-      const otherTeamId = await seedTeam(userId)
-      await db.admin.query(`INSERT INTO team_agents (team_id, agent_name) VALUES ($1, $2)`, [
-        teamId,
-        viaTeam,
-      ])
-      await db.admin.query(`INSERT INTO team_agents (team_id, agent_name) VALUES ($1, $2)`, [
-        deletedTeamId,
-        viaDeletedTeam,
-      ])
-      await db.admin.query(`INSERT INTO team_agents (team_id, agent_name) VALUES ($1, $2)`, [
-        otherTeamId,
-        viaOtherTeam,
-      ])
-      for (const hostRef of [own, viaTeam, viaDeletedTeam, viaOtherTeam, ungranted]) {
+      for (const [hostRef, status] of [
+        [viaTeam, 'active'],
+        [viaOtherTeam, 'active'],
+        [viaDeletedTeam, 'deleted'],
+      ] as const) {
+        const teamId = await seedTeam(userId, status)
+        await db.admin.query(`INSERT INTO team_agents (team_id, agent_name) VALUES ($1, $2)`, [
+          teamId,
+          hostRef,
+        ])
+      }
+      for (const hostRef of [own, viaTeam, viaOtherTeam, viaDeletedTeam, ungranted]) {
         await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId: 'c' }))])
       }
 
-      expect(keys(await readAll(db.runtime, { userId, teamId })).sort()).toEqual(
-        [`${own}/c`, `${viaTeam}/c`].sort()
+      expect(keys(await readAll(db.runtime, { userId })).sort()).toEqual(
+        [`${own}/c`, `${viaTeam}/c`, `${viaOtherTeam}/c`].sort()
       )
-      // The team grant follows the session's team, not every team of the user.
-      expect(keys(await readAll(db.runtime, { userId, teamId: null }))).toEqual([`${own}/c`])
-      expect(keys(await readAll(db.runtime, { userId, teamId: deletedTeamId }))).toEqual([
-        `${own}/c`,
-      ])
-      // A user that is no longer active keeps no grant, its own or its team's.
+      // A user that is no longer active keeps no grant, its own or its teams'.
       await retireUser(userId)
-      expect(keys(await readAll(db.runtime, { userId, teamId }))).toEqual([])
+      expect(keys(await readAll(db.runtime, { userId }))).toEqual([])
+    })
+
+    it('a user id that is not a canonical uuid lists nothing, without a query', async () => {
+      const userId = await db.seedUser()
+      const hostRef = newHostRef()
+      await grantUserAgent(db.admin, userId, hostRef)
+      await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId: 'c' }))])
+      const query = vi.fn(async () => ({ rows: [] }))
+      // Postgres accepts this spelling of the entitled user's uuid.
+      const page = await readPage({ query } as unknown as Pool, { userId: `{${userId}}` }).catch(
+        (error: unknown) => error
+      )
+      expect(query).not.toHaveBeenCalled()
+      expect(page).toEqual({ items: [] })
     })
 
     it('another user never sees a row, even with the same Host granted', async () => {
@@ -405,24 +412,18 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       expect(keys(rest)).toEqual([`${kept}/c2`])
     })
 
-    it('S-16 (H17): a cursor of another team, agent or user answers invalid_cursor', async () => {
+    it('S-16 (H17): a cursor of another agent or user answers invalid_cursor', async () => {
       const userId = await db.seedUser()
       const hostRef = newHostRef()
       await grantUserAgent(db.admin, userId, hostRef)
       for (const chatId of ['a', 'b']) {
         await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId }))])
       }
-      const teamId = await seedTeam(userId)
-      const first = await readPage(db.runtime, { userId, teamId, limit: 1 })
+      const first = await readPage(db.runtime, { userId, limit: 1 })
       expect(first.nextCursor).toBeDefined()
       const deps = { pool: db.runtime, titleCrypto: TEST_TITLE_KEY }
-      const base = { userId, teamId, agent: null, limit: 1, cursor: first.nextCursor! }
-      for (const changed of [
-        { teamId: await seedTeam(userId) },
-        { teamId: null },
-        { agent: hostRef },
-        { userId: await db.seedUser() },
-      ]) {
+      const base = { userId, agent: null, limit: 1, cursor: first.nextCursor! }
+      for (const changed of [{ agent: hostRef }, { userId: await db.seedUser() }]) {
         expect(await listSessionCatalogPage({ ...base, ...changed }, deps)).toEqual({
           kind: 'invalid_cursor',
         })
@@ -451,7 +452,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         },
       })
       const outcome = await listSessionCatalogPage(
-        { userId, teamId: null, agent: null, limit: 50, cursor: null },
+        { userId, agent: null, limit: 50, cursor: null },
         { pool: counting, titleCrypto: TEST_TITLE_KEY }
       )
       expect(outcome).toMatchObject({ kind: 'page' })
@@ -478,7 +479,6 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
 
     const TIMES = [1_699_999_999_999, 1_700_000_000_000, 1_700_000_000_001]
     const sessionArb = fc.record({
-      // 0: user grant, 1: grant of the session team, 2: not granted.
       host: fc.constantFrom(0, 1, 2),
       owner: fc.constantFrom('me' as const, 'other' as const),
       chatId: fc
@@ -495,56 +495,83 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       maxLength: 30,
     })
 
+    // Which grants each Host has: the user's own, and those of two teams the
+    // user is active in and of one they were removed from.
+    const TEAM_STATUS = ['active', 'active', 'deleted'] as const
+    const grantsArb = fc.array(fc.record({ direct: fc.boolean(), teams: fc.subarray([0, 1, 2]) }), {
+      minLength: 3,
+      maxLength: 3,
+    })
+
     it('walking every page returns each visible row exactly once, in keyset order', async () => {
       await fc.assert(
-        fc.asyncProperty(datasetArb, fc.integer({ min: 1, max: 7 }), async (dataset, limit) => {
-          // A fresh user, team and Hosts per run: runs never see each other's rows.
-          const userId = await db.seedUser()
-          const otherId = await db.seedUser()
-          const teamId = await seedTeam(userId)
-          const hosts = [newHostRef(), newHostRef(), newHostRef()]
-          await grantUserAgent(db.admin, userId, hosts[0])
-          await db.admin.query(`INSERT INTO team_agents (team_id, agent_name) VALUES ($1, $2)`, [
-            teamId,
-            hosts[1],
-          ])
-          for (const [index, hostRef] of hosts.entries()) {
-            const own = dataset.filter(s => s.host === index)
-            let version = 0
-            const events = own.flatMap(s => {
-              const input = session({
-                userId: s.owner === 'me' ? userId : otherId,
-                hostRef,
-                chatId: s.chatId,
-                lastActivityAtMs: s.at,
+        fc.asyncProperty(
+          datasetArb,
+          grantsArb,
+          fc.integer({ min: 1, max: 7 }),
+          async (dataset, grants, limit) => {
+            // Fresh users, teams and Hosts per run: runs never see each other's rows.
+            const [userId, otherId] = [randomUUID(), randomUUID()]
+            const teams = TEAM_STATUS.map(() => randomUUID())
+            const hosts = [newHostRef(), newHostRef(), newHostRef()]
+            const access: HostAccessState = {
+              users: [userId, otherId].map(id => ({ id, lifecycle: 'active' })),
+              teams,
+              memberships: teams.map((teamId, i) => ({
+                teamId,
+                userId,
+                status: TEAM_STATUS[i],
+                joinedAtUs: i,
+              })),
+              userAgents: hosts
+                .filter((_, i) => grants[i].direct)
+                .map(agentName => ({ userId, agentName })),
+              teamAgents: hosts.flatMap((agentName, i) =>
+                grants[i].teams.map(team => ({ teamId: teams[team], agentName }))
+              ),
+            }
+            await writeHostAccessState(db.admin, access)
+            const reached = referenceHostsOf(access, userId)
+            for (const [index, hostRef] of hosts.entries()) {
+              const own = dataset.filter(s => s.host === index)
+              let version = 0
+              const events = own.flatMap(s => {
+                const input = session({
+                  userId: s.owner === 'me' ? userId : otherId,
+                  hostRef,
+                  chatId: s.chatId,
+                  lastActivityAtMs: s.at,
+                })
+                version += 1
+                const upsert = upsertEvent(version, input)
+                if (!s.deleted) return [upsert]
+                version += 1
+                return [upsert, deleteEvent(version, input)]
               })
-              version += 1
-              const upsert = upsertEvent(version, input)
-              if (!s.deleted) return [upsert]
-              version += 1
-              return [upsert, deleteEvent(version, input)]
-            })
-            if (events.length > 0) await ingest(hostRef, events)
-          }
-          // Hiding is the user's own: their hidden keys of the other user's
-          // sessions name rows they could never see anyway.
-          const hidden = dataset
-            .filter(s => s.hidden)
-            .map(s => ({ agent: hosts[s.host], chatId: s.chatId }))
-          await hideSessionCatalogItems(userId, hidden, { pool: db.runtime })
+              if (events.length > 0) await ingest(hostRef, events)
+            }
+            // Hiding is the user's own: their hidden keys of the other user's
+            // sessions name rows they could never see anyway.
+            const hidden = dataset
+              .filter(s => s.hidden)
+              .map(s => ({ agent: hosts[s.host], chatId: s.chatId }))
+            await hideSessionCatalogItems(userId, hidden, { pool: db.runtime })
 
-          const expected = dataset
-            .filter(s => s.owner === 'me' && s.host !== 2 && !s.deleted && !s.hidden)
-            .map(s => ({ at: s.at, hostRef: hosts[s.host], chatId: s.chatId }))
-            .sort(
-              (x, y) =>
-                y.at - x.at ||
-                codePointOrder(x.hostRef, y.hostRef) ||
-                codePointOrder(x.chatId, y.chatId)
-            )
-            .map(s => `${s.hostRef}/${s.chatId}`)
-          expect(keys(await readAll(db.runtime, { userId, teamId, limit }))).toEqual(expected)
-        }),
+            const expected = dataset
+              .filter(
+                s => s.owner === 'me' && reached.has(hosts[s.host]) && !s.deleted && !s.hidden
+              )
+              .map(s => ({ at: s.at, hostRef: hosts[s.host], chatId: s.chatId }))
+              .sort(
+                (x, y) =>
+                  y.at - x.at ||
+                  codePointOrder(x.hostRef, y.hostRef) ||
+                  codePointOrder(x.chatId, y.chatId)
+              )
+              .map(s => `${s.hostRef}/${s.chatId}`)
+            expect(keys(await readAll(db.runtime, { userId, limit }))).toEqual(expected)
+          }
+        ),
         { numRuns: 25 }
       )
     })
@@ -766,11 +793,11 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       return value
     }
 
-    function token(forUser = userId, teamId: string | null = null) {
+    function token(forUser = userId) {
       return signExternalSessionToken({
         userId: forUser,
         email: `${forUser}@fixture.test`,
-        teamId,
+        teamId: null,
         role: 'member',
         authGeneration: 1,
       })
@@ -872,7 +899,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       await expectContractFile(records, RATE_LIMITED_CONTRACT_FILE)
     })
 
-    it('pages through the route with nextCursor and the session team', async () => {
+    it('pages through the route with nextCursor', async () => {
       for (const chatId of ['a', 'b', 'c']) {
         await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId }))])
       }
@@ -887,29 +914,6 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       } while (cursor)
       expect(seen).toEqual(['a', 'b', 'c'])
       expect((await list({ agent: hostRef }).expect(200)).body.items).toHaveLength(3)
-    })
-
-    it('a session team that is not a UUID grants nothing and still lists the user grants', async () => {
-      await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId: 'a' }))])
-      const res = await request(app())
-        .get(`/external/users/${userId}/sessions`)
-        .set('x-user-session-token', token(userId, 'team-1'))
-      expect(res.status).toBe(200)
-      expect(res.body.items.map((i: SessionCatalogItemV1) => i.chatId)).toEqual(['a'])
-    })
-
-    it('a cursor of another team answers 400 invalid_cursor', async () => {
-      for (const chatId of ['a', 'b']) {
-        await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId }))])
-      }
-      const first = await list({ limit: '1' }).expect(200)
-      const teamId = await seedTeam(userId)
-      const res = await request(app())
-        .get(`/external/users/${userId}/sessions`)
-        .query({ limit: '1', cursor: first.body.nextCursor })
-        .set('x-user-session-token', token(userId, teamId))
-      expect(res.status).toBe(400)
-      expect(res.body).toEqual({ error: 'invalid_cursor' })
     })
 
     it.each([

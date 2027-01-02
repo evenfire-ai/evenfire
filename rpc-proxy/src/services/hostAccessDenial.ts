@@ -55,10 +55,7 @@ export type HostDenialAnswer = 'forbidden' | 'not_found'
  * (control-api `routes/rpc-access/users.ts`), so a mismatch is a request-shape
  * error, never a grant that was removed.
  */
-const REVOKED_CONTROL_API_REASONS: ReadonlySet<string> = new Set([
-  'team_membership_missing',
-  'directory_grant_missing',
-])
+const REVOKED_CONTROL_API_REASONS: ReadonlySet<string> = new Set(['directory_grant_missing'])
 
 export function hostAccessDenialCodeForReason(reason: unknown): HostAccessDenialCode {
   return typeof reason === 'string' && REVOKED_CONTROL_API_REASONS.has(reason)

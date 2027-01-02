@@ -44,6 +44,8 @@ vi.mock('../src/services/rateLimiterService.js', () => ({
 }))
 
 const MCP_NS = config.mcpServersNamespace
+const USER = '10000000-0000-4000-8000-000000000007'
+const OTHER_USER = '10000000-0000-4000-8000-000000000008'
 
 // The configured external-rest-api service token (shared control-api test value).
 // Kept in a const so the literal is not written inline on the Authorization header.
@@ -100,7 +102,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
 
   it('401 without any service token', async () => {
     seedOauthServer(gateway)
-    const res = await post(app).send({ mcpServerName: 'gdrive', userId: 'user-1' })
+    const res = await post(app).send({ mcpServerName: 'gdrive', userId: OTHER_USER })
     expect(res.status).toBe(401)
   })
 
@@ -109,21 +111,21 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     const res = await post(app)
       .set('Authorization', `Bearer ${EXTERNAL_REST_TOKEN}`)
       .set('x-service-token', 'external-rest-api')
-      .send({ mcpServerName: 'gdrive', userId: 'user-1' })
+      .send({ mcpServerName: 'gdrive', userId: OTHER_USER })
     expect(res.status).toBe(401)
   })
 
   it('mints an authorize-URL whose signed state binds the forwarded userId + the SERVER oauthClientId', async () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user' })
-    // user-7 is a member of ctx-9, whose allowlist enables gdrive.
+    // USER is a member of ctx-9, whose allowlist enables gdrive.
     await seedAllowlistedContext(gateway, 'ctx-9', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'user-7': ['ctx-9'] } })
+    membership(mockPoolQuery, { contexts: { [USER]: ['ctx-9'] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
       // A bogus oauthClientId in the body MUST be ignored — it is derived from
       // the server. userId is the value forwarded from the session.
-      .send({ mcpServerName: 'gdrive', userId: 'user-7', oauthClientId: 'attacker-client' })
+      .send({ mcpServerName: 'gdrive', userId: USER, oauthClientId: 'attacker-client' })
 
     if (res.status !== 200) {
       throw new Error(`got ${res.status}: ${JSON.stringify(res.body)}\n${res.text}`)
@@ -140,7 +142,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
         expect(verified.claims.mcpServerName).toBe('gdrive')
       }
       // userId comes from the seam-forwarded body value…
-      expect(verified.claims.userId).toBe('user-7')
+      expect(verified.claims.userId).toBe(USER)
       // …but oauthClientId is the server's, NOT the attacker body value.
       expect(verified.claims.oauthClientId).toBe('google-drive')
     }
@@ -160,7 +162,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'ghost', userId: 'user-1' })
+      .send({ mcpServerName: 'ghost', userId: OTHER_USER })
     expect(res.status).toBe(404)
     expect(res.body.error).toBe('server_not_found')
   })
@@ -171,7 +173,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
   it('404 server_not_found, NO authorizeUrl, for a CR without metadata.uid', async () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user' })
     await seedAllowlistedContext(gateway, 'ctx-9', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'user-7': ['ctx-9'] } })
+    membership(mockPoolQuery, { contexts: { [USER]: ['ctx-9'] } })
     const cr = (await gateway.getResource('mcpservers', 'gdrive', MCP_NS)) as {
       metadata: { uid?: string }
     }
@@ -180,7 +182,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-7' })
+      .send({ mcpServerName: 'gdrive', userId: USER })
 
     expect(res.status).toBe(404)
     expect(res.body).toEqual({ error: 'server_not_found' })
@@ -195,7 +197,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'plain', userId: 'user-1' })
+      .send({ mcpServerName: 'plain', userId: OTHER_USER })
     expect(res.status).toBe(400)
     expect(res.body.error).toBe('not_oauth_server')
   })
@@ -215,11 +217,11 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user', contextRef: 'ctx-owner' })
     await seedAllowlistedContext(gateway, 'ctx-owner', ['gdrive'])
     await seedAllowlistedContext(gateway, 'ctx-business', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'user-7': ['ctx-business', 'ctx-unrelated'] } })
+    membership(mockPoolQuery, { contexts: { [USER]: ['ctx-business', 'ctx-unrelated'] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-7' })
+      .send({ mcpServerName: 'gdrive', userId: USER })
     expect(res.status).toBe(200)
     expect(res.body.authorizeUrl).toContain('https://accounts.google.com/')
   })
@@ -227,11 +229,11 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
   it('user flavor: the requesting user is not a member but another user is → 403, NO authorizeUrl', async () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user', contextRef: 'ctx-owner' })
     await seedAllowlistedContext(gateway, 'ctx-business', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'someone-else': ['ctx-business'] } })
+    membership(mockPoolQuery, { contexts: { [OTHER_USER]: ['ctx-business'] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-7' })
+      .send({ mcpServerName: 'gdrive', userId: USER })
     expect(res.status).toBe(403)
     expect(res.body.error).toBe('context_membership_denied')
     expect(res.body.authorizeUrl).toBeUndefined()
@@ -246,13 +248,13 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     await seedAllowlistedContext(gateway, 'ctx-c', ['gdrive'])
     await seedAgentHost(gateway, 'host-c', 'ctx-c')
     membership(mockPoolQuery, {
-      contexts: { 'user-7': ['ctx-owner'] },
-      agents: { 'user-7': ['host-c'] },
+      contexts: { [USER]: ['ctx-owner'] },
+      agents: { [USER]: ['host-c'] },
     })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-7' })
+      .send({ mcpServerName: 'gdrive', userId: USER })
     expect(res.status).toBe(200)
     expect(res.body.authorizeUrl).toContain('https://accounts.google.com/')
   })
@@ -260,22 +262,22 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
   it('user flavor: the body contextId is ignored (neither required nor cross-checked)', async () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user', contextRef: 'ctx-owner' })
     await seedAllowlistedContext(gateway, 'ctx-business', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'user-7': ['ctx-business'] } })
+    membership(mockPoolQuery, { contexts: { [USER]: ['ctx-business'] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-7', contextId: 'ctx-anything' })
+      .send({ mcpServerName: 'gdrive', userId: USER, contextId: 'ctx-anything' })
     expect(res.status).toBe(200)
   })
 
   it('user flavor: no Context of the user allowlists the server → 403, NO authorizeUrl', async () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user', contextRef: 'ctx-9' })
     await seedAllowlistedContext(gateway, 'ctx-other', ['some-other-server'])
-    membership(mockPoolQuery, { contexts: { 'user-8': ['ctx-other'] } })
+    membership(mockPoolQuery, { contexts: { [OTHER_USER]: ['ctx-other'] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-8' })
+      .send({ mcpServerName: 'gdrive', userId: OTHER_USER })
     expect(res.status).toBe(403)
     expect(res.body.error).toBe('context_membership_denied')
     expect(res.body.authorizeUrl).toBeUndefined()
@@ -284,11 +286,11 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
   it('user flavor: a user with no Contexts at all → 403', async () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user', contextRef: 'ctx-9' })
     await seedAllowlistedContext(gateway, 'ctx-9', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'user-8': [] } })
+    membership(mockPoolQuery, { contexts: { [OTHER_USER]: [] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-8' })
+      .send({ mcpServerName: 'gdrive', userId: OTHER_USER })
     expect(res.status).toBe(403)
     expect(res.body.error).toBe('context_membership_denied')
   })
@@ -301,11 +303,11 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     await seedAllowlistedContext(gateway, 'ctx-9', ['gdrive'])
     await seedAllowlistedContext(gateway, 'ctx-business', ['gdrive'])
     await seedAllowlistedContext(gateway, 'ctx-other', [])
-    membership(mockPoolQuery, { contexts: { 'user-8': ['ctx-other'] } })
+    membership(mockPoolQuery, { contexts: { [OTHER_USER]: ['ctx-other'] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-8' })
+      .send({ mcpServerName: 'gdrive', userId: OTHER_USER })
     expect(res.status).toBe(403)
     expect(res.body.error).toBe('context_membership_denied')
     expect(res.body.authorizeUrl).toBeUndefined()
@@ -316,7 +318,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
   it('user flavor: 500 without authorizeUrl when listing Contexts fails', async () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user', contextRef: 'ctx-owner' })
     await seedAllowlistedContext(gateway, 'ctx-business', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'user-7': ['ctx-business'] } })
+    membership(mockPoolQuery, { contexts: { [USER]: ['ctx-business'] } })
     const realList = gateway.listResource.bind(gateway)
     vi.spyOn(gateway, 'listResource').mockImplementation((plural, ns) =>
       plural === 'contexts'
@@ -326,7 +328,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-7' })
+      .send({ mcpServerName: 'gdrive', userId: USER })
     expect(res.status).toBe(500)
     expect(res.body.authorizeUrl).toBeUndefined()
   })
@@ -335,7 +337,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     seedOauthServer(gateway, { name: 'gdrive', grantScope: 'user', contextRef: 'ctx-owner' })
     await seedAllowlistedContext(gateway, 'ctx-c', ['gdrive'])
     await seedAgentHost(gateway, 'host-c', 'ctx-c')
-    membership(mockPoolQuery, { agents: { 'user-7': ['host-c'] } })
+    membership(mockPoolQuery, { agents: { [USER]: ['host-c'] } })
     const realGet = gateway.getResource.bind(gateway)
     vi.spyOn(gateway, 'getResource').mockImplementation((plural, name, ns) =>
       plural === 'hosts'
@@ -345,7 +347,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-7' })
+      .send({ mcpServerName: 'gdrive', userId: USER })
     expect(res.status).toBe(500)
     expect(res.body.authorizeUrl).toBeUndefined()
   })
@@ -372,11 +374,11 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     // Member of ctx-9, which enables gdrive, so we reach the Secret read (past
     // the membership gate).
     await seedAllowlistedContext(gateway, 'ctx-9', ['gdrive'])
-    membership(mockPoolQuery, { contexts: { 'user-1': ['ctx-9'] } })
+    membership(mockPoolQuery, { contexts: { [OTHER_USER]: ['ctx-9'] } })
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-1' })
+      .send({ mcpServerName: 'gdrive', userId: OTHER_USER })
     expect(res.status).toBe(503)
     expect(res.body.error).toBe('integration_not_configured')
   })
@@ -397,7 +399,7 @@ describe('POST /api/v1/internal/mcp-oauth/authorize-url (U5)', () => {
     const res = await post(app)
       .set('Authorization', 'Bearer dev-rpc-proxy-token')
       .set('x-service-token', 'rpc-proxy')
-      .send({ mcpServerName: 'gdrive', userId: 'user-1' })
+      .send({ mcpServerName: 'gdrive', userId: OTHER_USER })
     expect(res.status).toBe(429)
     expect(res.body.error).toBe('Too Many Requests')
     // Denied before the handler — no membership lookup ran.

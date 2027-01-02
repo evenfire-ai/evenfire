@@ -1,9 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
-import { config } from '../src/config.js'
 import { initDb, pool } from '../src/db.js'
-import type { K8sGateway } from '../src/k8s.js'
 import type { RpcAccessClaims } from '../src/profileTypes.js'
 import { authorizeRpcHostAccess } from '../src/services/access/rpcHostAccessAuthorizer.js'
 import {
@@ -24,6 +22,7 @@ import {
   createSilentInvitationForTeams,
 } from '../src/services/directory/membership.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
+import { createFakeOperationalGateway, hostObject } from './helpers/fakeOperationalGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
@@ -702,13 +701,9 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       team,
       hostRef,
     ])
-    const gateway = {
-      listResource: async (plural: string, namespace: string) => {
-        expect(plural).toBe('hosts')
-        expect(namespace).toBe(config.hostsNamespace)
-        return [{ metadata: { name: hostRef }, spec: { enabled: true } }]
-      },
-    } as unknown as K8sGateway
+    const { gateway } = createFakeOperationalGateway({
+      objects: { hosts: [hostObject(hostRef)] },
+    })
     // A token minted before the handover stays valid until it expires.
     const claims: RpcAccessClaims = {
       sub: inviterDesktopId,
@@ -723,7 +718,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       exp: Math.floor(Date.now() / 1000) + 300,
     }
     await expect(
-      authorizeRpcHostAccess(gateway, claims, inviterDesktopId, hostRef)
+      authorizeRpcHostAccess(gateway, claims, inviterDesktopId, hostRef, testPool)
     ).resolves.toMatchObject({ authorized: true })
 
     const clientEmail = uniqueEmail('rpc-client')
@@ -747,16 +742,16 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
     )
     expect(rows.rows).toEqual([{ status: 'deleted' }])
     // Fixture: a member whom an earlier release removed still has an active
-    // row; the users.lifecycle_state join in getCurrentTeam closes team access
-    // then.
+    // row; the users.lifecycle_state filter of the access query closes team
+    // access then.
     await testPool.query(
       `UPDATE team_members SET status = 'active' WHERE team_id = $1::uuid AND user_id = $2::uuid`,
       [team, inviterDesktopId]
     )
     await expect(getCurrentTeam(inviterDesktopId, team)).resolves.toBeNull()
     await expect(
-      authorizeRpcHostAccess(gateway, claims, inviterDesktopId, hostRef)
-    ).resolves.toEqual({ authorized: false, reason: 'team_membership_missing' })
+      authorizeRpcHostAccess(gateway, claims, inviterDesktopId, hostRef, testPool)
+    ).resolves.toEqual({ authorized: false, reason: 'directory_grant_missing' })
   })
 
   it('raises an existing desktop user of the new admin to the inviter roles', async () => {

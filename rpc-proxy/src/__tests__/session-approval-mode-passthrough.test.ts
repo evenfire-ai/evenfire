@@ -148,7 +148,7 @@ describe('PATCH /rpc/hosts/:hostRef/sessions/:agent/:chatId/approval-mode', () =
       VALID_CLAIMS.sub,
       'chatllm',
       'user-token',
-      { teamId: 'team-1' }
+      {}
     )
     const [url, init] = fetchMock.mock.calls[0]
     expect(String(url)).toBe(UPSTREAM_MODE_URL)
@@ -312,7 +312,7 @@ describe('PATCH /rpc/hosts/:hostRef/sessions/:agent/:chatId/approval-mode', () =
 
     const [modeCall, renameCall] = serviceMock.resolveHostConnectionForUser.mock.calls
     expect(modeCall).toEqual(renameCall)
-    expect(modeCall?.[3]).toEqual({ teamId: null })
+    expect(modeCall?.[3]).toEqual({})
   })
 
   it('refuses a rename-only host:session:write token that rename still accepts', async () => {

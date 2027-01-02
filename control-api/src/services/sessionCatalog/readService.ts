@@ -9,6 +9,8 @@ import {
 import { pool as corePool, withTransaction } from '../../db.js'
 import { type Logger, rootLogger } from '../../observability/logger.js'
 import { sessionCatalogTitleUnreadableTotal } from '../../observability/metrics.js'
+import { isCanonicalUuid } from '../access/brokerHostBinding.js'
+import { HOSTS_OF_USER_SQL } from '../access/hostAccess.js'
 import { msToTimestamptz, resolveTitleCrypto } from './ingestService.js'
 import {
   type SessionCatalogTitleCryptoConfig,
@@ -29,8 +31,6 @@ export type SessionCatalogReadDeps = {
 
 export type SessionCatalogListRequest = {
   userId: string
-  /** The session's team; only a canonical UUID can name a team. */
-  teamId: string | null
   agent: string | null
   limit: number
   cursor: string | null
@@ -40,39 +40,27 @@ export type SessionCatalogListOutcome =
   | { kind: 'page'; page: SessionCatalogPageV1 }
   | { kind: 'invalid_cursor' }
 
-// `allowed` is the set of Hosts the desktop lists for the user today: while
-// the account is active, the user's own grants plus the grants of the
-// session's team while the membership is active. A retired account keeps no
-// grant through either branch, as in the broker's Host access check. It is
-// recomputed for every page, so a revoked grant drops its rows from the next
-// page on.
+// The Hosts are recomputed for every page, so a revoked grant drops its rows
+// from the next page on.
 // Milliseconds are read with floor from the exact numeric epoch: the stored
 // value is already truncated to ms, and the cursor carries that integer.
 const LIST_SQL = `
-  WITH allowed AS (
-    SELECT ua.agent_name FROM user_agents ua JOIN users u ON u.id = ua.user_id
-     WHERE ua.user_id = $1::uuid AND u.lifecycle_state = 'active'
-    UNION
-    SELECT ta.agent_name FROM team_agents ta
-      JOIN team_members tm ON tm.team_id = ta.team_id AND tm.user_id = $1::uuid AND tm.status = 'active'
-      JOIN users u ON u.id = tm.user_id AND u.lifecycle_state = 'active'
-     WHERE $2::uuid IS NOT NULL AND ta.team_id = $2::uuid)
   SELECT s.host_ref, s.chat_id, s.title_ct, s.title_nonce, s.title_key_version,
          floor(EXTRACT(EPOCH FROM s.last_activity_at) * 1000)::bigint::text AS last_activity_ms,
          s.turn_count, s.message_count, s.state, s.active_task_id, s.pending_approval,
          s.pending_connect_server, s.pending_connect_request_id
     FROM session_catalog s
    WHERE s.user_id = $1::uuid AND s.deleted_at IS NULL
-     AND s.host_ref IN (SELECT agent_name FROM allowed)
-     AND ($3::text IS NULL OR s.host_ref = $3::text)
+     AND s.host_ref IN (${HOSTS_OF_USER_SQL})
+     AND ($2::text IS NULL OR s.host_ref = $2::text)
      AND NOT EXISTS (SELECT 1 FROM session_catalog_hidden h
                       WHERE h.user_id = s.user_id AND h.host_ref = s.host_ref AND h.chat_id = s.chat_id)
-     AND ($5::bigint IS NULL
-          OR s.last_activity_at < ${msToTimestamptz('$5')}
-          OR (s.last_activity_at = ${msToTimestamptz('$5')}
-              AND (s.host_ref > $6::text OR (s.host_ref = $6::text AND s.chat_id > $7::text))))
+     AND ($4::bigint IS NULL
+          OR s.last_activity_at < ${msToTimestamptz('$4')}
+          OR (s.last_activity_at = ${msToTimestamptz('$4')}
+              AND (s.host_ref > $5::text OR (s.host_ref = $5::text AND s.chat_id > $6::text))))
    ORDER BY s.last_activity_at DESC, s.host_ref ASC, s.chat_id ASC
-   LIMIT $4::int`
+   LIMIT $3::int`
 
 type ListRow = {
   host_ref: string
@@ -99,7 +87,11 @@ export async function listSessionCatalogPage(
   request: SessionCatalogListRequest,
   deps: SessionCatalogReadDeps = {}
 ): Promise<SessionCatalogListOutcome> {
-  const query = { userId: request.userId, teamId: request.teamId, agent: request.agent }
+  // Such an id enters no Host, although Postgres would cast some spellings of it.
+  if (!isCanonicalUuid(request.userId)) return { kind: 'page', page: { items: [] } }
+  // The team is part of the cursor's wire contract but never of the query: a
+  // cursor continues in any session of the user.
+  const query = { userId: request.userId, teamId: null, agent: request.agent }
   let position: { t: number; h: string; c: string } | null = null
   if (request.cursor !== null) {
     const decoded = decodeSessionCatalogCursor(request.cursor, query)
@@ -110,7 +102,6 @@ export async function listSessionCatalogPage(
   const titleCrypto = resolveTitleCrypto(deps)
   const result = await db.query<ListRow>(LIST_SQL, [
     request.userId,
-    request.teamId,
     request.agent,
     request.limit + 1,
     position === null ? null : String(position.t),

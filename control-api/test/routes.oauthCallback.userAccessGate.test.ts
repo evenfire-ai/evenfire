@@ -42,7 +42,8 @@ const MCP_NS = config.mcpServersNamespace
 const SERVER = 'gdrive'
 const OAUTH_CLIENT_ID = 'google-drive'
 const OWNER_CONTEXT = 'ctx-owner'
-const USER_ID = 'user-7'
+const SOMEONE_ELSE = '10000000-0000-4000-8000-000000000008'
+const USER_ID = '10000000-0000-4000-8000-000000000007'
 
 async function seedUserScopedOauthServer(gateway: MockGateway): Promise<void> {
   await gateway.createResource(
@@ -134,7 +135,7 @@ describe('GET /api/v1/oauth-callback/:oauthClientId — per-user access re-check
 
   it('403 when the signed user is not a member but another user is; no exchange, no grant', async () => {
     await seedAllowlistedContext(gateway, 'ctx-business', [SERVER])
-    membership(mockPoolQuery, { contexts: { 'someone-else': ['ctx-business'] } })
+    membership(mockPoolQuery, { contexts: { [SOMEONE_ELSE]: ['ctx-business'] } })
 
     const res = await callback()
 

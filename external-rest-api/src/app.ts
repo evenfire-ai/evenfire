@@ -28,6 +28,7 @@ import { createOidcProfileFlowRouter } from './routes/oidcProfileFlow.js'
 import { createRpcRouter } from './routes/rpc.js'
 import { createRpcDelegationsRouter } from './routes/rpcDelegations.js'
 import { createTeamRouter } from './routes/team.js'
+import { createTeamsRouter } from './routes/teams.js'
 import { createUserApprovalDecisionsRouter } from './routes/userApprovalDecisions.js'
 import { createWorkflowApprovalMediumsRouter } from './routes/workflowApprovalMediums.js'
 import { createExternalWorkflowsRouter } from './routes/workflows.js'
@@ -122,6 +123,7 @@ export function createApp() {
   api.use(createGfsWatchRouter())
   api.use(createGfsRouter())
   api.use(createTeamRouter())
+  api.use(createTeamsRouter())
   const invitationsRouter = createInvitationsRouter()
   invitationsRouter.use(invitationPasswordErrorHandler)
   api.use(invitationsRouter)

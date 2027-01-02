@@ -13,8 +13,6 @@ import { requireInternalService } from '../../middleware/internalServiceAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { buildAuthorizeUrl } from '../../oauth/authorizeUrlHelper.js'
 import {
-  type McpServerOAuthReader,
-  type McpServerOAuthSubject,
   RecipeNotFoundError,
   type RecipeReader,
   type RecipeWithOAuthClients,
@@ -27,14 +25,19 @@ import {
   integrationNotConfigured,
   isSecretNotFound,
 } from '../../oauth/integrationNotConfigured.js'
+import { mcpServerConsentConfig } from '../../oauth/mcpServerConsentConfig.js'
 import {
-  type McpServerOAuthSpecInput,
   RemoteOAuthSpecIncoherentError,
   type ResolvedServerOAuthSubject,
   buildMcpServerGrantKey,
+  incoherentRemoteOAuthSpec,
   resolveServerOAuth,
-  resolveServerOAuthSubject,
 } from '../../oauth/mcpServerOAuthSpec.js'
+import {
+  mcpServerOAuthReader,
+  mcpServerSecretReader,
+  readMcpServer,
+} from '../../oauth/mcpServerReads.js'
 import {
   buildPerServerRedirectUri,
   resolvePerServerRegistration,
@@ -44,7 +47,6 @@ import { resolveExactRecipeOAuthClient } from '../../oauth/recipeOAuthClient.js'
 import {
   buildRemoteRedirectUri,
   isBareOrigin,
-  isValidRemoteServerNameSegment,
   remoteCallbackVariant,
 } from '../../oauth/remoteCallback.js'
 import { deleteOAuthGrant } from '../../oauth/store.js'
@@ -58,7 +60,7 @@ import { isValidK8sName } from '../../services/access/brokerHostBinding.js'
 import {
   userHasContextEnablingMcpServer,
   userReachesContext,
-} from '../../services/access/mcpInvocable.js'
+} from '../../services/access/mcpConsentAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import {
   buildPublicCallbackUrl,
@@ -108,11 +110,6 @@ function hasExpectedV2OAuthContext(
   } catch {
     return false
   }
-}
-
-/** McpServer shape used to read `spec.auth.type` for the OAuth gate. */
-interface McpServerAuthResource extends McpServerOAuthSpecInput {
-  spec?: McpServerOAuthSpecInput['spec'] & { auth?: { type?: unknown } }
 }
 
 type SandboxOAuthAdmission = {
@@ -257,9 +254,9 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
   }
 
   const secretReader: SecretReader = {
-    async read(name, namespace): Promise<Record<string, string>> {
+    async read(name, namespace, signal): Promise<Record<string, string>> {
       try {
-        const raw = (await gateway.getSecret(name, namespace)) as {
+        const raw = (await gateway.getSecret(name, namespace, signal)) as {
           data?: Record<string, string>
         }
         const decoded: Record<string, string> = {}
@@ -276,26 +273,8 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
     },
   }
 
-  // U5: resolver for OAuth McpServer subjects. Reads the CR from the mcp-servers
-  // namespace (authoritative for oauthClientId / grantScope).
-  const mcpServerReader: McpServerOAuthReader = {
-    async read(mcpServerName): Promise<McpServerOAuthSubject | null> {
-      let server: McpServerAuthResource
-      try {
-        server = (await gateway.getResource(
-          'mcpservers',
-          mcpServerName,
-          config.mcpServersNamespace
-        )) as McpServerAuthResource
-      } catch (err) {
-        if (err instanceof K8sNotFoundError) return null
-        throw err
-      }
-      const resolved = resolveServerOAuthSubject(server, 'consent')
-      if (!resolved) return null
-      return { namespace: config.mcpServersNamespace, ...resolved }
-    },
-  }
+  const mcpServerReader = mcpServerOAuthReader(gateway)
+  const mcpSecretReader = mcpServerSecretReader(secretReader)
 
   /**
    * The redirect URI an mcp-server's authorize URL carries — the one its client
@@ -307,7 +286,8 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
    * Per-server fails closed without a configured bare origin: the AS compares the URI
    * byte-for-byte, and a request-Host fallback would depend on how the caller reached
    * us. Minting for a server whose callback would reject the code is refused here
-   * rather than after the user has consented.
+   * rather than after the user has consented. The server's own configuration has
+   * already passed `mcpServerConsentConfig`.
    */
   async function mintRedirectUri(
     req: Request,
@@ -329,11 +309,6 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
           variant: 'shared',
         }),
       }
-    }
-    // Only a CR written outside the install can carry a name that is not a label; its
-    // callback route would never match, so there is no URI to mint.
-    if (!isValidRemoteServerNameSegment(mcpServerName)) {
-      return { ok: false, status: 400, body: { error: 'invalid_request' } }
     }
     const origin = normalizeConfiguredOrigin(config.oauthCallbackBaseUrl)
     if (origin === null || !isBareOrigin(origin)) {
@@ -421,34 +396,13 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
 
         // Read the server to derive oauthClientId + grant routing. Never trust
         // the body for these.
-        let server: McpServerAuthResource
-        try {
-          server = (await gateway.getResource(
-            'mcpservers',
-            mcpServerName,
-            config.mcpServersNamespace
-          )) as McpServerAuthResource
-        } catch (err) {
-          if (err instanceof K8sNotFoundError) {
-            return res.status(404).json({ error: 'server_not_found' })
-          }
-          throw err
-        }
+        const server = await readMcpServer(gateway, mcpServerName)
+        if (!server) return res.status(404).json({ error: 'server_not_found' })
 
-        const authType = server?.spec?.auth?.type
-        let subject: ReturnType<typeof resolveServerOAuthSubject> = null
-        let incoherent: RemoteOAuthSpecIncoherentError | undefined
-        try {
-          subject = resolveServerOAuthSubject(server, 'consent')
-        } catch (err) {
-          if (!(err instanceof RemoteOAuthSpecIncoherentError)) throw err
-          incoherent = err
-        }
-        // An incoherent remote server is refused only after the membership gate, so
-        // a non-member learns nothing about its configuration; until then the gates
-        // run on its grant coordinate, derived by the same rule.
-        const coord = subject ?? (incoherent ? resolveServerOAuth(server) : null)
-        if (authType !== 'oauth' || !coord) {
+        // Any other configuration the mint refuses is answered only after the access
+        // gate, so a caller without access learns nothing about it.
+        const consent = mcpServerConsentConfig(server)
+        if (consent.kind === 'not_oauth_server') {
           return res.status(400).json({ error: 'not_oauth_server' })
         }
 
@@ -467,9 +421,8 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
         //   - `user`: the grant is keyed by (user, server) and serves every
         //     Context that enables the server, so the user must reach at least
         //     one Context whose `spec.mcpServers` allowlist names it — directly
-        //     (`user_contexts`) or through an assigned agent's Host — which is
-        //     every Context the flat catalog or the connectors panel resolves
-        //     for them.
+        //     (`user_contexts`) or through the Host of an agent assigned to them
+        //     or to one of their teams.
         // Either way, connect shares the `mcp:server:invoke` scope with invoke,
         // so without this gate any user could start consent for (and enumerate)
         // integrations none of their Contexts expose.
@@ -479,10 +432,11 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
         // exactly the ones connect exists to bootstrap (chicken-and-egg). The
         // callback re-checks the same rules before exchanging the code.
         let grantContextId: string | undefined
-        if (coord.grantScope === 'context') {
+        if (consent.grantScope === 'context') {
           const requested = requireContextId(contextId)
           if (!requested.ok) return res.status(400).json(requested.body)
           const reaches = await userReachesContext({
+            db: pool,
             gateway,
             contextsNamespace: config.contextsNamespace,
             hostsNamespace: config.hostsNamespace,
@@ -497,6 +451,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
           grantContextId = requested.contextId
         } else {
           const enabled = await userHasContextEnablingMcpServer({
+            db: pool,
             gateway,
             contextsNamespace: config.contextsNamespace,
             hostsNamespace: config.hostsNamespace,
@@ -507,10 +462,21 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
             return res.status(403).json({ error: 'context_membership_denied' })
           }
         }
-        if (incoherent) throw incoherent
-        const resolved = subject
-        if (!resolved) return res.status(400).json({ error: 'not_oauth_server' })
-
+        switch (consent.kind) {
+          case 'incoherent':
+            throw incoherentRemoteOAuthSpec(server, consent.reason, 'consent')
+          case 'invalid_callback_name':
+            return res.status(400).json({ error: 'invalid_request' })
+          case 'unsupported_provider':
+            return res
+              .status(400)
+              .json({ error: 'unsupported_provider', provider: consent.provider })
+          case 'ok':
+            break
+          default:
+            consent satisfies never
+        }
+        const resolved = consent.subject
         const oauthClientId = resolved.decl.id
         const redirect = await mintRedirectUri(req, resolved, mcpServerName)
         if (!redirect.ok) return res.status(redirect.status).json(redirect.body)
@@ -534,7 +500,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
           {
             recipeReader,
             mcpServerReader,
-            secretReader,
+            secretReader: mcpSecretReader,
             stateSecret: config.oauthStateHmacSecret,
           }
         )
@@ -637,21 +603,10 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
         }
 
         // Read the server to derive the grant coordinate. Never trust the body.
-        let server: McpServerAuthResource
-        try {
-          server = (await gateway.getResource(
-            'mcpservers',
-            mcpServerName,
-            config.mcpServersNamespace
-          )) as McpServerAuthResource
-        } catch (err) {
-          if (err instanceof K8sNotFoundError) {
-            return res.status(404).json({ error: 'server_not_found' })
-          }
-          throw err
-        }
+        const server = await readMcpServer(gateway, mcpServerName)
+        if (!server) return res.status(404).json({ error: 'server_not_found' })
 
-        const authType = server?.spec?.auth?.type
+        const authType = server.spec?.auth?.type
         // `resolveServerOAuth` (not …Subject): revoke only needs the grant
         // coordinate (oauthClientId + grantScope), not the
         // client-secret refs — `resolveServerOAuth` never reads the Secret, so
@@ -668,6 +623,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
           const requested = requireContextId(contextId)
           if (!requested.ok) return res.status(400).json(requested.body)
           const reaches = await userReachesContext({
+            db: pool,
             gateway,
             contextsNamespace: config.contextsNamespace,
             hostsNamespace: config.hostsNamespace,

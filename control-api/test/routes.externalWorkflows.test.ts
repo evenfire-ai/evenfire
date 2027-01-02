@@ -7,9 +7,20 @@ import { workflowReadAuditLogger } from '../src/routes/external/workflows/readAu
 import { AccessExecutionBudget } from '../src/services/access/accessExecutionBudget.js'
 import { canonicalEnvironmentId } from '../src/services/access/operationalAccessProjection.js'
 import { canonicalResourceIdentity } from '../src/services/access/resourceIdentity.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 const RECIPE_NS = 'sandbox-recipes'
+const USER_ID = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
+const OTHER_USER_ID = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e02'
+const ACCESS_STATE = workflowMemberState(USER_ID, {
+  direct: [{ namespace: RECIPE_NS, name: 'test-recipe' }],
+})
+const ACCESS_TO_RECIPE = workflowAccessQueryResult(ACCESS_STATE, [
+  USER_ID,
+  RECIPE_NS,
+  'test-recipe',
+])
 
 const mockPoolQuery = vi.fn()
 const mockWithTransaction = vi.fn()
@@ -53,11 +64,11 @@ vi.mock('../src/services/auth/externalSessionAuthentication.js', () => ({
     mockAuthenticateExternalUserSession(...args),
   externalSessionUserIdForRateLimit: (token: string) =>
     token === 'user-session-token'
-      ? 'user-123'
+      ? USER_ID
       : token === 'user-session-token-b'
-        ? 'user-456'
+        ? OTHER_USER_ID
         : token === 'user-session-token-rotated'
-          ? 'user-123'
+          ? USER_ID
           : null,
 }))
 
@@ -119,7 +130,7 @@ const VALID_RECIPE = {
 }
 
 const USER_SESSION_CLAIMS = {
-  userId: 'user-123',
+  userId: USER_ID,
   email: 'user@example.com',
   teamId: 'team-1',
   role: 'member' as const,
@@ -253,10 +264,10 @@ describe('routes/external/workflows', () => {
         return Promise.resolve({
           status: 'authenticated',
           contract: 'v1',
-          claims: { ...USER_SESSION_CLAIMS, userId: 'user-456' },
+          claims: { ...USER_SESSION_CLAIMS, userId: OTHER_USER_ID },
           authorityContext: {
             contract: 'v1',
-            userId: 'user-456',
+            userId: OTHER_USER_ID,
             tokenHash: `${token}-hash`,
             issuedAt: USER_SESSION_CLAIMS.iat,
             authGeneration: USER_SESSION_CLAIMS.authGeneration,
@@ -336,10 +347,7 @@ describe('routes/external/workflows', () => {
   describe('Caller-kind gate (allowedCallerKinds: ["user-session"])', () => {
     it('accepts user-session callers on GET /external/workflows', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
-      mockPoolQuery.mockResolvedValueOnce({
-        rows: [{ recipe_namespace: RECIPE_NS, recipe_name: 'test-recipe' }],
-        rowCount: 1,
-      })
+      mockPoolQuery.mockResolvedValueOnce(workflowAccessQueryResult(ACCESS_STATE, [USER_ID]))
 
       const app = makeApp(gateway)
       const res = await request(app)
@@ -475,10 +483,7 @@ describe('routes/external/workflows', () => {
   describe('Cross-user isolation (ensureRecipeAuthorized)', () => {
     it('returns 403 when user-session caller has no grant for the recipe', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
-      // direct user grant miss, then current-session team grant miss.
-      mockPoolQuery
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
       const app = makeApp(gateway)
       await request(app)
@@ -489,7 +494,7 @@ describe('routes/external/workflows', () => {
 
     it('allows user-session caller to view a recipe they are granted', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
-      mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_RECIPE)
 
       const app = makeApp(gateway)
       const res = await request(app)
@@ -503,7 +508,7 @@ describe('routes/external/workflows', () => {
     it('WF-14: records an audit line instead of a binding for a v2 recipe read', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRecipeReadDelegation()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_RECIPE)
       const auditInfo = vi.spyOn(workflowReadAuditLogger, 'info')
 
       let res
@@ -554,7 +559,7 @@ describe('routes/external/workflows', () => {
     it('requires Idempotency-Key header', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_RECIPE)
 
       const app = makeApp(gateway)
       await request(app)
@@ -572,7 +577,7 @@ describe('routes/external/workflows', () => {
         recipe_name: 'test-recipe',
         phase: 'Pending',
         actor_type: 'user',
-        actor_id: 'user-123',
+        actor_id: USER_ID,
         idempotency_key: 'external-key-1',
         trigger_source: 'onDemand',
         inputs: { topic: 'alpha' },
@@ -592,7 +597,7 @@ describe('routes/external/workflows', () => {
       mockRateLimiterAllowed()
       mockPoolQuery
         // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. createRun INSERT ... ON CONFLICT DO NOTHING RETURNING * → winner
         .mockResolvedValueOnce({ rows: [dbRow], rowCount: 1 })
 
@@ -608,7 +613,7 @@ describe('routes/external/workflows', () => {
       expect(res.body.id).toBe('external-run-uuid')
       expect(res.body.phase).toBe('Pending')
       expect(res.body.source).toBe('live')
-      expect(res.body.actor).toEqual({ type: 'user-session', userId: 'user-123' })
+      expect(res.body.actor).toEqual({ type: 'user-session', userId: USER_ID })
       expect(res.body.executionRef).toBeNull()
     })
 
@@ -717,10 +722,8 @@ describe('routes/external/workflows', () => {
       mockRateLimiterAllowed()
       mockPoolQuery
         // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
-        // 2. allowlistCheck → direct user target allowed
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
-        // 3. createWorkflowTriggerApprovalRequest INSERT workflow_approval_requests
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        // 2. createWorkflowTriggerApprovalRequest INSERT workflow_approval_requests
         .mockResolvedValueOnce({
           rows: [
             {
@@ -731,9 +734,9 @@ describe('routes/external/workflows', () => {
           ],
           rowCount: 1,
         })
-        // 4. typed trigger intent insert
+        // 3. typed trigger intent insert
         .mockResolvedValueOnce({ rows: [], rowCount: 1 })
-        // 5. typed run intent insert
+        // 4. typed run intent insert
         .mockResolvedValueOnce({ rows: [], rowCount: 1 })
 
       const app = makeApp(gateway)
@@ -752,7 +755,7 @@ describe('routes/external/workflows', () => {
       expect(
         mockPoolQuery.mock.calls.some(call => String(call[0]).includes('INSERT INTO workflow_runs'))
       ).toBe(false)
-      expect(mockPoolQuery).toHaveBeenCalledTimes(5)
+      expect(mockPoolQuery).toHaveBeenCalledTimes(4)
     })
 
     it('rejects approval-gated user triggers before transport MCP runtime is ready', async () => {
@@ -772,8 +775,8 @@ describe('routes/external/workflows', () => {
       )
       mockRateLimiterAllowed()
       mockPoolQuery
-        // 1. direct/session trigger grant exists
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 1. the user reaches the recipe
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
 
       const app = makeApp(gateway)
       const res = await request(app)
@@ -836,12 +839,10 @@ describe('routes/external/workflows', () => {
       mockRateLimiterAllowed()
       mockPoolQuery
         // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
-        // 2. allowlistCheck → direct user target allowed
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
-        // 3. createWorkflowTriggerApprovalRequest INSERT hits idempotency conflict
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        // 2. createWorkflowTriggerApprovalRequest INSERT hits idempotency conflict
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
-        // 4. existing approval has matching request hash but no typed run intent
+        // 3. existing approval has matching request hash but no typed run intent
         .mockResolvedValueOnce({
           rows: [
             {
@@ -889,7 +890,7 @@ describe('routes/external/workflows', () => {
         RECIPE_NS
       )
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_RECIPE)
 
       const app = makeApp(gateway)
       const res = await request(app)
@@ -906,10 +907,7 @@ describe('routes/external/workflows', () => {
     it('returns 403 when user lacks recipe grant — prevents cross-user trigger', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRateLimiterAllowed()
-      // direct user grant miss, then current-session team grant miss.
-      mockPoolQuery
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
       const app = makeApp(gateway)
       await request(app)
@@ -927,15 +925,9 @@ describe('routes/external/workflows', () => {
     it('keys independent trigger buckets for two user sessions behind the same service bearer', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
-        rows: [],
-        rowCount: 0,
-      })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
-        rows: [],
-        rowCount: 0,
-      })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
       const app = makeApp(gateway)
       await request(app)
@@ -963,15 +955,9 @@ describe('routes/external/workflows', () => {
     it('reuses one trigger bucket for two session tokens of the same verified user', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
-        rows: [],
-        rowCount: 0,
-      })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
-        rows: [],
-        rowCount: 0,
-      })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
       const app = makeApp(gateway)
       await request(app)
@@ -998,15 +984,9 @@ describe('routes/external/workflows', () => {
     it('reuses one trigger bucket for the same user session and service bearer', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
-        rows: [],
-        rowCount: 0,
-      })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
       mockRateLimiterAllowed()
-      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
-        rows: [],
-        rowCount: 0,
-      })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
       const app = makeApp(gateway)
       await request(app)
@@ -1045,8 +1025,9 @@ describe('routes/external/workflows', () => {
         RECIPE_NS
       )
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. listRunsByRecipe → one active live run
         .mockResolvedValueOnce({
           rows: [
@@ -1056,7 +1037,7 @@ describe('routes/external/workflows', () => {
               recipe_name: 'test-recipe',
               phase: 'Running',
               actor_type: 'user',
-              actor_id: 'user-123',
+              actor_id: USER_ID,
               idempotency_key: null,
               trigger_source: 'onDemand',
               inputs: null,
@@ -1107,8 +1088,9 @@ describe('routes/external/workflows', () => {
         RECIPE_NS
       )
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. Scoped live DB lookup; in-memory guard rejects an over-broad DB result too.
         .mockResolvedValueOnce({
           rows: [
@@ -1157,9 +1139,7 @@ describe('routes/external/workflows', () => {
 
     it('returns 403 when the user-session caller has no health grant', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
-      mockPoolQuery
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
       const app = makeApp(gateway)
       await request(app)
@@ -1169,7 +1149,7 @@ describe('routes/external/workflows', () => {
     })
 
     it('returns 404 when the current recipe no longer exists', async () => {
-      mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_RECIPE)
 
       const app = makeApp(gateway)
       await request(app)
@@ -1183,7 +1163,8 @@ describe('routes/external/workflows', () => {
     it('leaves no read audit line and no binding when run retrieval fails', async () => {
       mockRecipeReadDelegation()
       mockPoolQuery
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockRejectedValueOnce(new Error('run read failed'))
       const auditInfo = vi.spyOn(workflowReadAuditLogger, 'info')
 
@@ -1201,15 +1182,16 @@ describe('routes/external/workflows', () => {
       expect(response.status).toBe(500)
       // Liveness witness: the V2 read was authorized and the run read was attempted.
       expect(mockCheckpointActionAuthority).toHaveBeenCalledTimes(1)
-      expect(mockPoolQuery).toHaveBeenCalledTimes(2)
+      expect(mockPoolQuery).toHaveBeenCalledTimes(3)
       expect(authorityBindingInserts()).toBe(0)
     })
 
     it('WF-14: records an audit line instead of a binding for a successful v2 run list', async () => {
       mockRecipeReadDelegation()
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. live runs → empty
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
         // 3. workflow_runs_audit → empty
@@ -1249,8 +1231,9 @@ describe('routes/external/workflows', () => {
     it('returns empty list when user has grant but no runs exist', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. listRunsByRecipe live DB lookup → empty
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
         // 3. workflow_runs_audit → empty
@@ -1269,8 +1252,9 @@ describe('routes/external/workflows', () => {
     it('does not expose another user run even when caller has a grant to the same recipe', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. Scoped live DB lookup; in-memory guard also rejects a buggy over-broad DB result.
         .mockResolvedValueOnce({
           rows: [
@@ -1307,7 +1291,7 @@ describe('routes/external/workflows', () => {
               recipe_name: 'test-recipe',
               phase: 'Succeeded',
               actor_type: 'user',
-              actor_id: 'user-123',
+              actor_id: USER_ID,
               team_id: 'team-1',
               usage_team_id: 'team-1',
               idempotency_key: null,
@@ -1360,14 +1344,15 @@ describe('routes/external/workflows', () => {
 
       expect(res.body.count).toBe(1)
       expect(res.body.items.map((item: { id: string }) => item.id)).toEqual(['own-run-id'])
-      expect(JSON.stringify(mockPoolQuery.mock.calls[1][0])).toContain('actor_id::text')
+      expect(JSON.stringify(mockPoolQuery.mock.calls[2][0])).toContain('actor_id::text')
     })
 
     it('exposes an approval-bound autonomous run to the approval target user only', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. Scoped live DB lookup returns one approval-targeted run and one foreign run.
         .mockResolvedValueOnce({
           rows: [
@@ -1391,7 +1376,7 @@ describe('routes/external/workflows', () => {
               max_duration_seconds: null,
               ttl_seconds_after_finished: null,
               approval_request_id: '00000000-0000-4000-8000-000000000123',
-              approval_target_user_id: 'user-123',
+              approval_target_user_id: USER_ID,
               approval_target_team_id: null,
               approval_target_team_member_user_id: null,
               idempotency_payload_hash: 'hash-1',
@@ -1447,16 +1432,12 @@ describe('routes/external/workflows', () => {
       expect(res.body.items.map((item: { id: string }) => item.id)).toEqual([
         'approved-target-run-id',
       ])
-      expect(String(mockPoolQuery.mock.calls[1][0])).toContain('workflow_approval_requests')
-      expect(String(mockPoolQuery.mock.calls[1][0])).toContain('team_workflow_triggers')
-      expect(String(mockPoolQuery.mock.calls[1][0])).toContain("tm.status = 'active'")
+      expect(String(mockPoolQuery.mock.calls[2][0])).toContain('workflow_approval_requests')
     })
 
     it('returns 403 when user-session caller is not granted to the recipe', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
-      mockPoolQuery
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
       const app = makeApp(gateway)
       await request(app)
@@ -1493,7 +1474,7 @@ describe('routes/external/workflows', () => {
         effectiveTeamId: null,
       })
       mockPoolQuery
-        .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
 

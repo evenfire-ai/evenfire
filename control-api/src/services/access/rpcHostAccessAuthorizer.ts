@@ -1,21 +1,16 @@
 import { config } from '../../config.js'
+import type { DbClient } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import type { RpcAccessClaims } from '../../profileTypes.js'
-import { getCurrentTeam, getTeamAgents, getUserAgents } from '../directory/index.js'
+import { K8sNotFoundError } from '../resourceService.js'
+import { isHostAccessAllowed, resolveHostAccess } from './hostAccess.js'
 
 export type RpcHostAccessDenialReason =
   | 'subject_mismatch'
   | 'host_claim_missing'
-  | 'team_membership_missing'
   | 'directory_grant_missing'
   | 'host_missing'
   | 'host_disabled'
-
-export type RpcHostAccessDirectory = {
-  getUserAgents: typeof getUserAgents
-  getCurrentTeam: typeof getCurrentTeam
-  getTeamAgents: typeof getTeamAgents
-}
 
 export type AuthorizedRpcHostAccess = {
   userId: string
@@ -27,18 +22,38 @@ export type RpcHostAccessAuthorization =
   | { authorized: true; connection: AuthorizedRpcHostAccess }
   | { authorized: false; reason: RpcHostAccessDenialReason }
 
-const defaultDirectory: RpcHostAccessDirectory = {
-  getUserAgents,
-  getCurrentTeam,
-  getTeamAgents,
+type HostResource = { spec?: { enabled?: boolean } }
+
+// Below rpc-proxy's default upstream timeout (8 s), so a stalled Kubernetes API
+// is answered by control-api as a failure instead of timing out in rpc-proxy.
+const HOST_READ_TIMEOUT_SECONDS = 5
+
+async function readHost(
+  gateway: Pick<K8sGateway, 'getResourceExact'>,
+  hostRef: string
+): Promise<HostResource | null> {
+  try {
+    return (await gateway.getResourceExact('hosts', hostRef, config.hostsNamespace, {
+      timeoutSeconds: HOST_READ_TIMEOUT_SECONDS,
+      // The signal is what bounds the read: a Kubernetes GET takes no timeout.
+      signal: AbortSignal.timeout(HOST_READ_TIMEOUT_SECONDS * 1_000),
+    })) as HostResource
+  } catch (error) {
+    if (error instanceof K8sNotFoundError) return null
+    throw error
+  }
 }
 
+/**
+ * The token's `teamId` is left out of the claims on purpose: it only says which
+ * team the user signed in with, and the user enters a Host through any of them.
+ */
 export async function authorizeRpcHostAccess(
-  gateway: K8sGateway,
-  claims: RpcAccessClaims,
+  gateway: Pick<K8sGateway, 'getResourceExact'>,
+  claims: Pick<RpcAccessClaims, 'sub' | 'hostRefs'>,
   userId: string,
   hostRef: string,
-  directory: RpcHostAccessDirectory = defaultDirectory
+  db: Pick<DbClient, 'query'>
 ): Promise<RpcHostAccessAuthorization> {
   if (claims.sub !== userId) {
     return { authorized: false, reason: 'subject_mismatch' }
@@ -46,27 +61,11 @@ export async function authorizeRpcHostAccess(
   if (!claims.hostRefs.includes(hostRef)) {
     return { authorized: false, reason: 'host_claim_missing' }
   }
-
-  const userAgents = await directory.getUserAgents(userId)
-  if (!userAgents.agentNames.includes(hostRef)) {
-    if (!claims.teamId) {
-      return { authorized: false, reason: 'directory_grant_missing' }
-    }
-    const activeTeam = await directory.getCurrentTeam(userId, claims.teamId)
-    if (!activeTeam) {
-      return { authorized: false, reason: 'team_membership_missing' }
-    }
-    const teamAgents = await directory.getTeamAgents(claims.teamId)
-    if (!teamAgents.agentNames.includes(hostRef)) {
-      return { authorized: false, reason: 'directory_grant_missing' }
-    }
+  if (!isHostAccessAllowed(await resolveHostAccess(db, userId, hostRef))) {
+    return { authorized: false, reason: 'directory_grant_missing' }
   }
 
-  const hosts = (await gateway.listResource('hosts', config.hostsNamespace)) as Array<{
-    metadata?: { name?: string }
-    spec?: { enabled?: boolean }
-  }>
-  const host = hosts.find(candidate => candidate.metadata?.name === hostRef)
+  const host = await readHost(gateway, hostRef)
   if (!host) {
     return { authorized: false, reason: 'host_missing' }
   }

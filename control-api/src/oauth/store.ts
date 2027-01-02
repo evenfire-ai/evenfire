@@ -13,6 +13,30 @@ import { decryptOAuthSecret, encryptOAuthSecret } from './encryption.js'
  */
 export type OAuthOwnerKind = 'recipe' | 'mcpserver'
 
+/** The keys of the grants an OAuth mcp-server owns; see {@link OAuthGrantKey}. */
+export type McpServerGrantKey =
+  | {
+      grantKind: 'user'
+      ownerKind: 'mcpserver'
+      recipeNamespace: string
+      recipeName: string
+      userId: string
+      oauthClientId: string
+      crUid?: string
+      legacyProvider?: string
+    }
+  | {
+      grantKind: 'shared'
+      /** Shared grants always belong to an mcp-server owner. */
+      ownerKind: 'mcpserver'
+      recipeNamespace: string
+      recipeName: string
+      contextId: string
+      oauthClientId: string
+      crUid?: string
+      legacyProvider?: string
+    }
+
 /**
  * Identifies one `oauth_grants` row.
  *
@@ -56,6 +80,7 @@ export type OAuthOwnerKind = 'recipe' | 'mcpserver'
  * that refresh inputs carry (the value to WRITE) so a spread never conflates them.
  */
 export type OAuthGrantKey =
+  | McpServerGrantKey
   | {
       grantKind: 'user'
       /** Owner domain; omit for the historical recipe domain (defaults to `'recipe'`). */
@@ -73,17 +98,6 @@ export type OAuthGrantKey =
       ownerKind?: OAuthOwnerKind
       recipeNamespace: string
       recipeName: string
-      oauthClientId: string
-      crUid?: string
-      legacyProvider?: string
-    }
-  | {
-      grantKind: 'shared'
-      /** Shared grants always belong to an mcp-server owner. */
-      ownerKind: 'mcpserver'
-      recipeNamespace: string
-      recipeName: string
-      contextId: string
       oauthClientId: string
       crUid?: string
       legacyProvider?: string
@@ -470,6 +484,13 @@ interface OAuthGrantDbRow {
 }
 
 /**
+ * The rows an installation sees; with a NULL `legacyProvider`, only those sealed with its uid.
+ * It does not refuse a NULL `crUid`, which must see none: that is the caller's to do.
+ */
+const visibleToInstall = (crUid: string, legacyProvider: string) =>
+  `(cr_uid = ${crUid} OR (cr_uid IS NULL AND provider = ${legacyProvider}))`
+
+/**
  * Installation-identity predicate for the row readers, appended to each flavor's
  * WHERE with `nextParam` (and `nextParam + 1`) as its placeholder indexes. Returns
  * null when the key can match no row (an mcp-server key without a uid). A row
@@ -487,7 +508,7 @@ function installIdentityFence(
   if (typeof input.crUid !== 'string' || input.crUid.length === 0) return null
   if (typeof input.legacyProvider === 'string' && input.legacyProvider.length > 0) {
     return {
-      sql: ` AND (cr_uid = $${nextParam} OR (cr_uid IS NULL AND provider = $${nextParam + 1}))`,
+      sql: ` AND ${visibleToInstall(`$${nextParam}`, `$${nextParam + 1}`)}`,
       params: [input.crUid, input.legacyProvider],
     }
   }
@@ -506,7 +527,7 @@ const GRANT_OF_ACTIVE_ACCOUNT = `EXISTS (
  * Read one grant row, decrypting tokens. Returns null when no row exists, when an
  * mcp-server row belongs to a different installation than `input.crUid`, or when
  * a recipe asks for the grant of an account that is not active. The brokers of
- * mcp-server grants check the account before they read (`hostAccessForUser`).
+ * mcp-server grants check the account before they read (`resolveHostAccess`).
  */
 export async function getOAuthGrant(
   db: DbClient,
@@ -647,6 +668,53 @@ export async function oauthGrantExists(db: DbClient, input: GetOAuthGrantInput):
             ]
           )
   return result.rows.length > 0
+}
+
+const MCP_SERVER_GRANTS_EXIST_SQL = `
+  SELECT key.position::int AS position
+    FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+         WITH ORDINALITY AS key (recipe_namespace, recipe_name, user_id, context_id,
+                                 oauth_client_id, cr_uid, legacy_provider, position)
+   WHERE key.cr_uid IS NOT NULL
+     AND (EXISTS (
+           SELECT 1 FROM oauth_grants g
+            WHERE g.owner_kind = 'mcpserver' AND g.grant_kind = 'user'
+              AND g.recipe_namespace = key.recipe_namespace AND g.recipe_name = key.recipe_name
+              AND g.user_id = key.user_id AND g.oauth_client_id = key.oauth_client_id
+              AND ${visibleToInstall('key.cr_uid', 'key.legacy_provider')}
+         )
+      OR EXISTS (
+           SELECT 1 FROM oauth_grants g
+            WHERE g.owner_kind = 'mcpserver' AND g.grant_kind = 'shared' AND g.user_id IS NULL
+              AND g.recipe_namespace = key.recipe_namespace AND g.recipe_name = key.recipe_name
+              AND g.context_id = key.context_id AND g.oauth_client_id = key.oauth_client_id
+              AND ${visibleToInstall('key.cr_uid', 'key.legacy_provider')}
+         ))`
+
+/**
+ * {@link oauthGrantExists} for each of `keys`, in their order, in a single query
+ * whatever their number. Throws on a database error: an unread grant is not an
+ * absent one.
+ */
+export async function mcpServerGrantsExist(
+  db: Pick<DbClient, 'query'>,
+  keys: readonly McpServerGrantKey[]
+): Promise<boolean[]> {
+  const exist = keys.map(() => false)
+  if (keys.length === 0) return exist
+  const column = (value: (key: McpServerGrantKey) => string | undefined) =>
+    keys.map(key => value(key) || null)
+  const { rows } = await db.query(MCP_SERVER_GRANTS_EXIST_SQL, [
+    column(key => key.recipeNamespace),
+    column(key => key.recipeName),
+    column(key => (key.grantKind === 'user' ? key.userId : undefined)),
+    column(key => (key.grantKind === 'shared' ? key.contextId : undefined)),
+    column(key => key.oauthClientId),
+    column(key => key.crUid),
+    column(key => key.legacyProvider),
+  ])
+  for (const { position } of rows as Array<{ position: number }>) exist[position - 1] = true
+  return exist
 }
 
 /**
@@ -1242,14 +1310,15 @@ export async function claimRemoteGrantForRefresh(
  * survives until COMMIT/ROLLBACK.
  *
  * F2 Class-check: the per-flavor WHERE (owner_kind + coordinate + grant_kind) is
- * repeated verbatim across `getOAuthGrant`, `oauthGrantExists`, `deleteOAuthGrant`,
- * `refreshOAuthGrantTokens`, `claimRemoteGrantForRefresh` — this is the 6th site.
+ * repeated verbatim across `getOAuthGrant`, `oauthGrantExists`, `mcpServerGrantsExist`,
+ * `deleteOAuthGrant`, `refreshOAuthGrantTokens`, `claimRemoteGrantForRefresh` — this is
+ * the 7th site.
  * Deliberately NOT extracted to a shared helper: that would touch the proactive
  * claim (hot path, green). If the key semantics change, grep `grant_kind = 'user'`
- * / `'shared'` / `'service'` and change all six together.
+ * / `'shared'` / `'service'` and change all seven together.
  *
  * One deliberate exception: the installation-identity fence (`cr_uid`,
- * {@link installIdentityFence}) lives ONLY in the two row readers. It is a read
+ * {@link installIdentityFence}) lives ONLY in the row readers. It is a read
  * fence. Deletes must still reach rows of a dead installation (a revoke, a
  * teardown, or a purge of rows no Context enables any more —
  * {@link deleteSharedGrantsForContextExcept},

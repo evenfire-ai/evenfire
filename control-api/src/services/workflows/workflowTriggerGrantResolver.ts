@@ -1,9 +1,6 @@
 import { type DbClient, pool } from '../../db.js'
 
-export type WorkflowTriggerGrantMode =
-  | 'direct-user-session'
-  | 'approval-target-user'
-  | 'approval-target-team'
+export type WorkflowTriggerGrantMode = 'approval-target-user' | 'approval-target-team'
 
 export type WorkflowTriggerGrantResult =
   | { granted: false }
@@ -22,18 +19,11 @@ type WorkflowTriggerGrantBaseParams = {
 
 export type ResolveWorkflowTriggerGrantParams =
   | (WorkflowTriggerGrantBaseParams & {
-      mode: 'direct-user-session'
-      currentTeamId?: string | null
-      targetTeamId?: never
-    })
-  | (WorkflowTriggerGrantBaseParams & {
       mode: 'approval-target-user'
-      currentTeamId?: never
       targetTeamId?: never
     })
   | (WorkflowTriggerGrantBaseParams & {
       mode: 'approval-target-team'
-      currentTeamId?: never
       targetTeamId?: string | null
     })
 
@@ -80,40 +70,9 @@ export async function resolveWorkflowTriggerGrant(
       WHERE user_id = $1 AND recipe_namespace = $2 AND recipe_name = $3`,
     [params.userId, params.recipeNamespace, params.recipeName]
   )
-
-  if (params.mode === 'approval-target-user') {
-    return (direct.rowCount ?? 0) > 0
-      ? { granted: true, source: 'user', userId: params.userId }
-      : { granted: false }
-  }
-
-  if (params.mode === 'direct-user-session') {
-    if ((direct.rowCount ?? 0) > 0) {
-      return { granted: true, source: 'user', userId: params.userId }
-    }
-
-    const currentTeamId = params.currentTeamId?.trim()
-    if (!currentTeamId) return { granted: false }
-
-    const team = await db.query(
-      `SELECT 1
-         FROM team_members tm
-         JOIN team_workflow_triggers twt
-           ON twt.team_id = tm.team_id
-          AND twt.recipe_namespace = $3
-          AND twt.recipe_name = $4
-        WHERE tm.user_id = $1
-          AND tm.team_id = $2
-          AND tm.status = 'active'`,
-      [params.userId, currentTeamId, params.recipeNamespace, params.recipeName]
-    )
-    return (team.rowCount ?? 0) > 0
-      ? { granted: true, source: 'team', teamId: currentTeamId }
-      : { granted: false }
-  }
-
-  const _exhaustive: never = params
-  throw new Error('Unhandled workflow trigger grant mode')
+  return (direct.rowCount ?? 0) > 0
+    ? { granted: true, source: 'user', userId: params.userId }
+    : { granted: false }
 }
 
 export async function listApprovalTargetWorkflowTriggerKeys(

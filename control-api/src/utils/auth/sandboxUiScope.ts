@@ -2,7 +2,7 @@ import { config } from '../../config.js'
 import { DbClient } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import { rootLogger } from '../../observability/logger.js'
-import { sandboxUiTeamGrantsCte } from './sandboxUiGrantSql.js'
+import { SANDBOX_UI_TEAM_GRANTS_CTE } from './sandboxUiGrantSql.js'
 
 const logger = rootLogger.child({ module: 'sandbox-ui-scope' })
 
@@ -43,8 +43,8 @@ export async function userHasUiBearingRecipeAccess(
   const teamId = currentTeamId?.trim() || null
 
   let raw: unknown
-  // Mirrors resolveWorkflowTriggerGrant's direct-user-session semantics while
-  // staying in one DB round-trip for token issuance; keep grant sources in sync.
+  // Counts only the team of the token, so a recipe reached through another team
+  // gives no scope, although the registry endpoint would admit the user.
   try {
     raw = await gateway.listResource('workflowrecipes', config.sandboxNamespace)
   } catch (err) {
@@ -77,7 +77,7 @@ export async function userHasUiBearingRecipeAccess(
           AND ui.recipe_name = uwt.recipe_name
          WHERE uwt.user_id = $1
        ),
-       ${sandboxUiTeamGrantsCte('exists')}
+       ${SANDBOX_UI_TEAM_GRANTS_CTE}
        SELECT 1 FROM direct_grants
        UNION ALL
        SELECT 1 FROM team_grants

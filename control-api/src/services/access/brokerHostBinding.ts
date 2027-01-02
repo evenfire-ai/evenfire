@@ -1,4 +1,3 @@
-import type { DbClient } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import { type McpHostControlClaims, isHccControlLineage } from '../../utils/auth/mcpHostJwtToken.js'
 import { isK8sResourceNotFound } from './mcpInvocable.js'
@@ -133,44 +132,4 @@ export async function resolveBrokerHostBinding(
 export function hasContextIdMismatch(ctx: ContextCR): boolean {
   const contextId = ctx.spec?.contextId
   return typeof contextId === 'string' && contextId !== ctx.metadata?.name
-}
-
-// Host entry rule: an active user with the agent assigned directly or through
-// any active team membership. rpc-proxy only counts the team of the current
-// session; the broker never sees that session, so it accepts any active team
-// (a superset, so nobody who can enter the Host loses their token).
-// Context membership (`user_contexts`) deliberately does not count: it never
-// admits a user to a Host, and counting it would let any Context member's
-// identity be used from every Host of that Context.
-const HOST_ACCESS_SQL = `
-  SELECT 1
-    FROM users u
-   WHERE u.id = $1::uuid
-     AND u.lifecycle_state = 'active'
-     AND (
-       EXISTS (SELECT 1 FROM user_agents ua WHERE ua.user_id = u.id AND ua.agent_name = $2)
-       OR EXISTS (
-         SELECT 1
-           FROM team_members tm
-           JOIN team_agents ta ON ta.team_id = tm.team_id
-          WHERE tm.user_id = u.id
-            AND tm.status = 'active'
-            AND ta.agent_name = $2
-       )
-     )
-   LIMIT 1`
-
-/**
- * Whether `userId` may act through Host `hostName`. A non-canonical id is a
- * denial without touching the DB. Throws on a DB error so the caller decides
- * between fail-closed (token mint) and fail-open (existence sweep).
- */
-export async function hostAccessForUser(
-  db: Pick<DbClient, 'query'>,
-  userId: string,
-  hostName: string
-): Promise<'allowed' | 'denied'> {
-  if (!isCanonicalUuid(userId)) return 'denied'
-  const result = await db.query(HOST_ACCESS_SQL, [userId, hostName])
-  return (result.rowCount ?? 0) > 0 ? 'allowed' : 'denied'
 }

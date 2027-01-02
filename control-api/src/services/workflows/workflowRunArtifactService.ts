@@ -8,6 +8,7 @@ import type { WorkflowRouteCaller, WorkflowRunArtifactDto } from './types.js'
 import type { WorkflowApprovalTarget } from './workflowRecipeAccessService.js'
 import {
   WORKFLOW_RECIPE_PLURAL,
+  WORKFLOW_RUN_ID_LABEL,
   asRecord,
   ensureRecipeAuthorized,
   isRecipeNamespaceAllowed,
@@ -17,7 +18,6 @@ import { buildWrcWorkflowArtifactsUrl } from './wrcClient.js'
 
 const WRC_ARTIFACT_FETCH_TIMEOUT_MS = 30_000
 const SAFE_ARTIFACT_NAME_RE = /^[A-Za-z0-9._-]+$/
-const WORKFLOW_RUN_ID_LABEL = 'clerum.io/workflow-run-id'
 const logger = rootLogger.child({ module: 'workflow-run-artifacts' })
 
 export class WorkflowArtifactHttpError extends Error {

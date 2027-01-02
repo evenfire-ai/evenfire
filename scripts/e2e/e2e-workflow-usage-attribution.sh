@@ -5,7 +5,9 @@
 #
 # Run after executing the workflow-recipes E2E fixtures. It validates the
 # business signal that powers /usage: new workflow LLM usage must carry a
-# canonical run-id task_id plus non-null Team and LLM Secret dimensions.
+# canonical run-id task_id, a non-null LLM Secret and the Team of its run. The
+# Team is null for a run a user starts without a team approval, and never null
+# for a scheduled run.
 #
 # Environment:
 #   K8S_CONTEXT                    (default: clerum-test)
@@ -158,7 +160,7 @@ trigger_seeded_fixtures() {
   [[ -n "$user_token" && -n "$user_id" ]] || fail "password-login response missing token/user id"
   pass "password-login succeeded for usage trigger user"
 
-  local recipe idempotency body run_id status
+  local recipe idempotency body run_id status teamless_run
   for recipe in $TRIGGER_RECIPES; do
     $KC -n sandbox-recipes get workflowrecipe "$recipe" >/dev/null 2>&1 \
       || fail "seeded WorkflowRecipe missing: sandbox-recipes/${recipe}"
@@ -173,7 +175,12 @@ trigger_seeded_fixtures() {
       || fail "trigger ${recipe} failed (HTTP $status): $HTTP_BODY"
     run_id=$(json_field "$HTTP_BODY" "o.id")
     [[ -n "$run_id" ]] || fail "trigger ${recipe} response missing run id"
-    pass "triggered ${recipe} (run_id=${run_id})"
+    [[ "$run_id" =~ ^[0-9a-f-]{36}$ ]] || fail "trigger ${recipe} returned an invalid run id: $run_id"
+    teamless_run=$(pg_psql "SELECT COUNT(*) FROM workflow_runs
+      WHERE run_id='${run_id}' AND team_id IS NULL AND usage_team_id IS NULL;" | tr -d ' \n')
+    [[ "$teamless_run" == "1" ]] \
+      || fail "user run ${run_id} of ${recipe} must carry no team"
+    pass "triggered ${recipe} (run_id=${run_id}, no team)"
   done
 
   # If SCHEDULE_RECIPE is also in TRIGGER_RECIPES, its live on-demand run makes
@@ -233,25 +240,31 @@ fi
   && pass "workflow usage_events present ($EVENT_COUNT requests)" \
   || fail "workflow usage_events below minimum ($EVENT_COUNT < $MIN_REQUESTS)"
 
-BAD_EVENT_COUNT=$(pg_psql "SELECT COUNT(*)
+BAD_EVENT_COUNT=$(pg_psql "WITH runs AS (
+  SELECT run_id::text AS run_id, actor_type, usage_team_id FROM workflow_runs
+  UNION ALL
+  SELECT run_id::text, triggerer_actor_type, usage_team_id FROM workflow_runs_audit
+)
+SELECT COUNT(*)
   FROM usage_events e
  WHERE e.source_kind='workflow'
    AND e.recipe_name LIKE ${RECIPE_LIKE_SQL}
    AND e.ts >= now() - make_interval(hours => ${LOOKBACK_HOURS})
    AND (
-     e.team_id IS NULL
-     OR e.team_id !~* ${UUID_RE}
-     OR NOT EXISTS (SELECT 1 FROM teams t WHERE t.id::text = e.team_id)
+     (e.team_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM teams t WHERE t.id::text = e.team_id))
      OR e.llm_secret_name IS NULL
      OR e.task_id IS NULL
      OR split_part(e.task_id, ':', 1) !~* ${UUID_RE}
-     OR NOT (
-       EXISTS (SELECT 1 FROM workflow_runs wr WHERE wr.run_id::text = split_part(e.task_id, ':', 1))
-       OR EXISTS (SELECT 1 FROM workflow_runs_audit wra WHERE wra.run_id::text = split_part(e.task_id, ':', 1))
+     OR NOT EXISTS (
+       SELECT 1 FROM runs r
+        WHERE r.run_id = split_part(e.task_id, ':', 1)
+          AND r.usage_team_id IS NOT DISTINCT FROM e.team_id
+          AND (r.actor_type <> 'scheduled' OR r.usage_team_id IS NOT NULL)
      )
    );" | tr -d ' \n')
 [[ "$BAD_EVENT_COUNT" == "0" ]] \
-  && pass "workflow usage_events have canonical team/secret/task attribution" \
+  && pass "workflow usage_events carry the team of their run, a secret and a canonical task" \
   || fail "workflow usage_events with missing or invalid attribution: $BAD_EVENT_COUNT"
 
 BAD_USER_EVENT_COUNT=$(pg_psql "WITH user_runs AS (
@@ -299,27 +312,27 @@ BAD_ROLLUP_COUNT=$(pg_psql "WITH bad AS (
    WHERE source_kind='workflow'
      AND recipe_name LIKE ${RECIPE_LIKE_SQL}
      AND bucket >= now() - make_interval(hours => ${LOOKBACK_HOURS})
-     AND (team_id IS NULL OR llm_secret_name IS NULL)
+     AND llm_secret_name IS NULL
   UNION ALL
   SELECT request_count FROM usage_hourly
    WHERE source_kind='workflow'
      AND recipe_name LIKE ${RECIPE_LIKE_SQL}
      AND bucket >= now() - make_interval(hours => ${LOOKBACK_HOURS})
-     AND (team_id IS NULL OR llm_secret_name IS NULL)
+     AND llm_secret_name IS NULL
   UNION ALL
   SELECT request_count FROM usage_daily
    WHERE source_kind='workflow'
      AND recipe_name LIKE ${RECIPE_LIKE_SQL}
      AND bucket >= now() - make_interval(hours => ${LOOKBACK_HOURS})
-     AND (team_id IS NULL OR llm_secret_name IS NULL)
+     AND llm_secret_name IS NULL
 )
 SELECT COALESCE(SUM(request_count), 0)::bigint FROM bad;" | tr -d ' \n')
 [[ "$BAD_ROLLUP_COUNT" == "0" ]] \
-  && pass "workflow rollups have non-null Team and LLM Secret dimensions" \
-  || fail "workflow rollup requests with null Team or LLM Secret: $BAD_ROLLUP_COUNT"
+  && pass "workflow rollups have a non-null LLM Secret dimension" \
+  || fail "workflow rollup requests with null LLM Secret: $BAD_ROLLUP_COUNT"
 
 log "Workflow usage attribution sample:"
-pg_psql "SELECT COALESCE(t.name, e.team_id) AS team, e.llm_secret_name, e.model, e.recipe_name, COUNT(*) AS requests
+pg_psql "SELECT COALESCE(t.name, e.team_id, '(none)') AS team, e.llm_secret_name, e.model, e.recipe_name, COUNT(*) AS requests
   FROM usage_events e
   LEFT JOIN teams t ON t.id::text = e.team_id
  WHERE e.source_kind='workflow'

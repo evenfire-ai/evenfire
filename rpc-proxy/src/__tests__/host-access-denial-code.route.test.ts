@@ -396,9 +396,8 @@ describe('host authorization 403 carries a machine-readable code at every site',
 })
 
 describe('R3-L8 hostAccessDenialCodeForReason', () => {
-  it('subject_mismatch is a denial; removed membership and grants are revocations', () => {
-    // Positive controls: the revoked set is live.
-    expect(hostAccessDenialCodeForReason('team_membership_missing')).toBe('host_access_revoked')
+  it('subject_mismatch is a denial; a removed grant is a revocation', () => {
+    // Positive control: the revoked set is live.
     expect(hostAccessDenialCodeForReason('directory_grant_missing')).toBe('host_access_revoked')
     expect(hostAccessDenialCodeForReason('subject_mismatch')).toBe('host_access_denied')
   })
@@ -408,8 +407,9 @@ describe('control-api 403 reason -> code mapping', () => {
   const status = DENYING_ROUTES.find(route => route.label === 'status')!
 
   it.each([
-    ['team_membership_missing', 'host_access_revoked'],
     ['directory_grant_missing', 'host_access_revoked'],
+    // Not a reason control-api sends: the user may still enter through another team.
+    ['team_membership_missing', 'host_access_denied'],
     // R3-L8: the route's userId is the token's own sub, so a mismatch is a
     // request-shape error, not a removed grant.
     ['subject_mismatch', 'host_access_denied'],
@@ -448,20 +448,21 @@ describe('control-api 403 reason -> code mapping', () => {
 
   // Only reasons that map to host_access_revoked as a header give this test
   // power: a denied-anyway reason would pass even if the body were read.
-  it.each(['directory_grant_missing', 'team_membership_missing'])(
-    'a legacy body-only reason %s (no header) is ignored -> host_access_denied',
-    async reason => {
-      // Proves the 403 body is never read: the same reason that maps to
-      // host_access_revoked when sent as the header must not count from the body.
-      controlApiAnswer = { status: 403, body: { error: 'Forbidden', reason }, headers: {} }
-
-      const res = await send(status)
-
-      expect(controlApiCalls).toHaveLength(1)
-      expect(res.status).toBe(403)
-      expect(res.body).toEqual({ error: DENIED_ERROR, code: 'host_access_denied' })
+  it('a legacy body-only revoking reason (no header) is ignored -> host_access_denied', async () => {
+    // Proves the 403 body is never read: the same reason that maps to
+    // host_access_revoked when sent as the header must not count from the body.
+    controlApiAnswer = {
+      status: 403,
+      body: { error: 'Forbidden', reason: 'directory_grant_missing' },
+      headers: {},
     }
-  )
+
+    const res = await send(status)
+
+    expect(controlApiCalls).toHaveLength(1)
+    expect(res.status).toBe(403)
+    expect(res.body).toEqual({ error: DENIED_ERROR, code: 'host_access_denied' })
+  })
 })
 
 describe('passthrough and non-authorization responses are left untouched', () => {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { config } from '../src/config.js'
@@ -7,6 +7,15 @@ import type { K8sGateway } from '../src/k8s.js'
 import { createRpcAccessUsersRouter } from '../src/routes/rpc-access/users.js'
 import { DirectRunBindingConflictError } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import {
+  EMPTY_HOST_ACCESS_STATE,
+  type HostAccessState,
+  memberState,
+} from './fixtures/hostAccessModel.js'
+import { createFakeOperationalGateway } from './helpers/fakeOperationalGateway.js'
+import { hostAccessDb } from './helpers/hostAccessDb.js'
+import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
+import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
 
 /**
  * HTTP-level tests for the authorization gate on:
@@ -16,12 +25,11 @@ import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
  * This file locks down the HANDLER contract so a future refactor cannot
  * silently re-introduce a missing-authorization 403 without us noticing.
  *
- * Scope of these tests: the HANDLER logic (control-api/src/routes/rpc-access/users.ts:95-120).
- * The handler implements THREE independent authorization checks after the
+ * The HANDLER implements THREE independent authorization checks after the
  * auth middleware has passed:
  *
- *   1. user_agents row exists  (checked via getUserAgents service)
- *   2. Host CRD exists         (checked via gateway.listResource)
+ *   1. the user enters the Host, directly or through any of their teams
+ *   2. Host CRD exists
  *   3. Host is enabled         (checked via host.spec.enabled !== false)
  *
  * Middleware-level tests (token validity, user match, host match) already
@@ -33,8 +41,6 @@ import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
 const svc = vi.hoisted(() => ({
   getUserAgents: vi.fn(),
   getUserContexts: vi.fn(),
-  getCurrentTeam: vi.fn(),
-  getTeamAgents: vi.fn(),
 }))
 
 vi.mock('../src/services/directory/index.js', () => svc)
@@ -116,7 +122,6 @@ vi.mock('../src/middleware/rpcAccessAuth.js', async importOriginal => {
         }
         next()
       },
-    requireRpcTokenTeamMatch: () => (_req: unknown, _res: unknown, next: () => void) => next(),
     requireRpcTokenHostMatch:
       (paramName = 'hostRef') =>
       (
@@ -134,7 +139,17 @@ vi.mock('../src/middleware/rpcAccessAuth.js', async importOriginal => {
   }
 })
 
+const USER_ID = '00000000-0000-4000-8000-000000000001'
+
+let access: HostAccessState = EMPTY_HOST_ACCESS_STATE
+
+/** What the database holds about `USER_ID` for the apps built afterwards. */
+function grant(grants: Parameters<typeof memberState>[1]) {
+  access = memberState(USER_ID, grants)
+}
+
 afterEach(() => {
+  access = EMPTY_HOST_ACCESS_STATE
   authState.claims = {}
   authState.omitClaims = false
   authState.realMiddleware = false
@@ -142,18 +157,9 @@ afterEach(() => {
 
 type HostCRD = { metadata: { name: string }; spec?: { enabled?: boolean } }
 
-function buildApp(
-  hosts: HostCRD[],
-  rpcAuth?: { teamId?: string; sub?: string; hostRefs?: string[] },
-  bindingBudgetMs?: number
-) {
-  const gatewayStub = {
-    listResource: vi.fn(async () => hosts),
-    getResource: vi.fn(async () => ({}) as never),
-    createResource: vi.fn(async () => ({})),
-    updateResource: vi.fn(async () => ({})),
-    deleteResource: vi.fn(async () => ({ ok: true })),
-  }
+function buildApp(hosts: HostCRD[], rpcAuth?: { teamId: string | null }, bindingBudgetMs?: number) {
+  const { gateway, calls: gatewayCalls } = createFakeOperationalGateway({ objects: { hosts } })
+  const db = { query: vi.fn(hostAccessDb(access).query) }
   const bindingService = { bind: vi.fn() }
   const app = express()
   if (rpcAuth) {
@@ -164,12 +170,13 @@ function buildApp(
     })
   }
   app.use(
-    createRpcAccessUsersRouter(gatewayStub as unknown as K8sGateway, {
+    createRpcAccessUsersRouter(gateway as unknown as K8sGateway, {
       bindingService,
       bindingBudgetMs,
+      db,
     })
   )
-  return { app, gatewayStub, bindingService }
+  return { app, db, gatewayCalls, bindingService }
 }
 
 // Pinned literally on purpose: rpc-proxy reads this exact header name, so the
@@ -183,22 +190,10 @@ const DIRECT_BINDING_BODY = {
 }
 
 describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access and binding', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getCurrentTeam.mockReset()
-    svc.getCurrentTeam.mockImplementation(async (userId: string, teamId: string) => ({
-      id: teamId,
-      name: 'Team',
-      role: 'member',
-      userId,
-    }))
-    svc.getTeamAgents.mockReset()
-  })
-
-  it('authorizes once, derives identity from verified claims, and records the binding', async () => {
-    const userId = '00000000-0000-4000-8000-000000000001'
+  it('authorizes once, derives identity from verified claims, and records the binding without a team', async () => {
+    const userId = USER_ID
     const teamId = '00000000-0000-4000-8000-000000000002'
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+    grant({ direct: ['host-a'] })
     const { app, bindingService } = buildApp(
       [{ metadata: { name: 'host-a' }, spec: { enabled: true } }],
       { teamId }
@@ -229,13 +224,13 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
       identityIssuer: expect.any(String),
       actorHumanSub: userId,
       userId,
-      teamId,
+      teamId: null,
     })
   })
 
   it('rejects body-supplied identity and never records a binding', async () => {
-    const userId = '00000000-0000-4000-8000-000000000001'
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+    const userId = USER_ID
+    grant({ direct: ['host-a'] })
     const { app, bindingService } = buildApp([
       { metadata: { name: 'host-a' }, spec: { enabled: true } },
     ])
@@ -249,9 +244,9 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
   })
 
   it('fails closed before binding when the directory grant is absent', async () => {
-    const userId = '00000000-0000-4000-8000-000000000001'
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: [] })
-    const { app, bindingService, gatewayStub } = buildApp([
+    const userId = USER_ID
+    grant({})
+    const { app, bindingService, gatewayCalls } = buildApp([
       { metadata: { name: 'host-a' }, spec: { enabled: true } },
     ])
 
@@ -261,13 +256,13 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
       .expect(403)
       .expect(DENIAL_HEADER, 'directory_grant_missing')
 
-    expect(gatewayStub.listResource).not.toHaveBeenCalled()
+    expect(gatewayCalls).toEqual([])
     expect(bindingService.bind).not.toHaveBeenCalled()
   })
 
   it('uses the route-local 2 KiB body ceiling', async () => {
-    const userId = '00000000-0000-4000-8000-000000000001'
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+    const userId = USER_ID
+    grant({ direct: ['host-a'] })
     const { app, bindingService } = buildApp([
       { metadata: { name: 'host-a' }, spec: { enabled: true } },
     ])
@@ -281,8 +276,8 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
   })
 
   it('returns an available Host connection when binding storage is transiently unavailable', async () => {
-    const userId = '00000000-0000-4000-8000-000000000001'
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+    const userId = USER_ID
+    grant({ direct: ['host-a'] })
     const { app, bindingService } = buildApp([
       { metadata: { name: 'host-a' }, spec: { enabled: true } },
     ])
@@ -302,8 +297,8 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
   })
 
   it('returns 409 when immutable attribution already exists for the run ID', async () => {
-    const userId = '00000000-0000-4000-8000-000000000001'
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+    const userId = USER_ID
+    grant({ direct: ['host-a'] })
     const { app, bindingService } = buildApp([
       { metadata: { name: 'host-a' }, spec: { enabled: true } },
     ])
@@ -317,8 +312,8 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
   })
 
   it('does not wait for the tracing statement timeout when a binding stalls', async () => {
-    const userId = '00000000-0000-4000-8000-000000000001'
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+    const userId = USER_ID
+    grant({ direct: ['host-a'] })
     const { app, bindingService } = buildApp(
       [{ metadata: { name: 'host-a' }, spec: { enabled: true } }],
       undefined,
@@ -338,8 +333,6 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
 
 describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — happy path', () => {
   beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getTeamAgents.mockReset()
     rateLimiterMock.checkAndIncrement.mockReset()
     rateLimiterMock.checkAndIncrement.mockResolvedValue({
       allowed: true,
@@ -352,15 +345,12 @@ describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — happy path', () =
   })
 
   it('returns 200 with connection URL when user has row AND host exists AND host is not disabled', async () => {
-    const userId = 'user-golden-1'
+    const userId = USER_ID
     const hostRef = 'product'
 
-    svc.getUserAgents.mockResolvedValue({
-      userId,
-      agentNames: ['product', 'chatllm'],
-    })
+    grant({ direct: ['product', 'chatllm'] })
 
-    const { app, gatewayStub } = buildApp([
+    const { app, db, gatewayCalls } = buildApp([
       { metadata: { name: 'product' }, spec: {} },
       { metadata: { name: 'chatllm' }, spec: {} },
     ])
@@ -374,46 +364,46 @@ describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — happy path', () =
       hostRef,
       url: expect.stringContaining(hostRef),
     })
-    expect(svc.getUserAgents).toHaveBeenCalledWith(userId)
-    expect(gatewayStub.listResource).toHaveBeenCalledWith('hosts', expect.any(String))
+    expect(db.query).toHaveBeenCalledExactlyOnceWith(expect.any(String), [userId, hostRef])
+    expect(gatewayCalls).toEqual([
+      expect.objectContaining({
+        method: 'getResourceExact',
+        plural: 'hosts',
+        namespace: config.hostsNamespace,
+        name: hostRef,
+      }),
+    ])
   })
 
   it('returns 200 when host has spec.enabled=true explicitly', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'user-a', agentNames: ['chatllm'] })
+    grant({ direct: ['chatllm'] })
     const { app } = buildApp([{ metadata: { name: 'chatllm' }, spec: { enabled: true } }])
-    await request(app).get(`/rpc/access/users/user-a/mcp-hosts/chatllm`).expect(200)
+    await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/chatllm`).expect(200)
   })
 
   it('returns 200 when user has MULTIPLE agents and the target is one of them', async () => {
-    svc.getUserAgents.mockResolvedValue({
-      userId: 'user-multi',
-      agentNames: ['allinone', 'chatllm', 'product', 'researcher'],
-    })
+    grant({ direct: ['allinone', 'chatllm', 'product', 'researcher'] })
     const { app } = buildApp([
       { metadata: { name: 'allinone' }, spec: {} },
       { metadata: { name: 'chatllm' }, spec: {} },
       { metadata: { name: 'product' }, spec: {} },
     ])
-    await request(app).get(`/rpc/access/users/user-multi/mcp-hosts/allinone`).expect(200)
+    await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/allinone`).expect(200)
   })
 
   it('returns 200 for hostRef with hyphens (kebab-case agent names)', async () => {
-    svc.getUserAgents.mockResolvedValue({
-      userId: 'user-a',
-      agentNames: ['multi-word-agent'],
-    })
+    grant({ direct: ['multi-word-agent'] })
     const { app } = buildApp([{ metadata: { name: 'multi-word-agent' }, spec: {} }])
-    await request(app).get(`/rpc/access/users/user-a/mcp-hosts/multi-word-agent`).expect(200)
+    await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/multi-word-agent`).expect(200)
   })
 })
 
 describe('removed Host sub-paths are not served', () => {
   it('answers 404 for message-resolution and artifact-read, and 200 for the parent path', async () => {
-    const userId = 'user-a'
+    const userId = USER_ID
     const hostRef = 'host-a'
-    svc.getUserAgents.mockReset()
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: [hostRef] })
-    const { app } = buildApp([{ metadata: { name: hostRef }, spec: { enabled: true } }])
+    grant({ direct: [hostRef] })
+    const { app, db } = buildApp([{ metadata: { name: hostRef }, spec: { enabled: true } }])
 
     await request(app)
       .post(`/rpc/access/users/${userId}/mcp-hosts/${hostRef}/message-resolution`)
@@ -422,7 +412,7 @@ describe('removed Host sub-paths are not served', () => {
     await request(app)
       .get(`/rpc/access/users/${userId}/mcp-hosts/${hostRef}/artifact-read`)
       .expect(404)
-    expect(svc.getUserAgents).not.toHaveBeenCalled()
+    expect(db.query).not.toHaveBeenCalled()
 
     const parent = await request(app)
       .get(`/rpc/access/users/${userId}/mcp-hosts/${hostRef}`)
@@ -433,23 +423,18 @@ describe('removed Host sub-paths are not served', () => {
       url: `http://${hostRef}.${config.hostsNamespace}.svc.cluster.local:8080`,
       edgeAssertion: expect.any(String),
     })
-    expect(svc.getUserAgents).toHaveBeenCalledOnce()
+    expect(db.query).toHaveBeenCalledOnce()
   })
 })
 
-describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — CHECK #1 (user_agents row, the incident bug)', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getTeamAgents.mockReset()
-  })
-
-  it("returns 403 'Forbidden' when user has ZERO rows in user_agents (the exact state of golden@kingdom.com pre-mitigation)", async () => {
-    const userId = 'f8b160d5-dcfc-43cf-a8c8-f18c37f4b39d' // real UUID from the incident
+describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — CHECK #1 (the user enters the Host, directly or through a team)', () => {
+  it("returns 403 'Forbidden' when the user has no grant of any kind", async () => {
+    const userId = USER_ID
     const hostRef = 'product'
 
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: [] })
+    grant({})
 
-    // Even though the host exists, the user_agents check fires first and blocks
+    // Even though the host exists, the access check fires first and blocks
     const { app } = buildApp([{ metadata: { name: 'product' }, spec: {} }])
 
     const res = await request(app)
@@ -472,95 +457,56 @@ describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — CHECK #1 (user_ag
   })
 
   it('returns 403 when user has OTHER agents but not the requested one', async () => {
-    svc.getUserAgents.mockResolvedValue({
-      userId: 'user-has-chatllm-only',
-      agentNames: ['chatllm'],
-    })
+    grant({ direct: ['chatllm'] })
     const { app } = buildApp([{ metadata: { name: 'product' }, spec: {} }])
-    const res = await request(app)
-      .get(`/rpc/access/users/user-has-chatllm-only/mcp-hosts/product`)
-      .expect(403)
+    const res = await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/product`).expect(403)
     expect(res.body).toEqual({ error: 'Forbidden' })
     expect(res.headers[DENIAL_HEADER]).toBe('directory_grant_missing')
   })
 
   it("is an exact-string match (no substring bypass) — user with 'allinone' cannot access 'allinone2'", async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: ['allinone'] })
+    grant({ direct: ['allinone'] })
     const { app } = buildApp([{ metadata: { name: 'allinone2' }, spec: {} }])
-    await request(app).get(`/rpc/access/users/u/mcp-hosts/allinone2`).expect(403)
+    await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/allinone2`).expect(403)
   })
 
-  it('fires the user_agents check BEFORE the host CRD check (short-circuit order)', async () => {
-    // Empty user_agents list + existing host → should fail at check #1, not #2
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: [] })
-    const gatewayListResource = vi.fn(async () => [{ metadata: { name: 'product' }, spec: {} }])
-    const gatewayStub = {
-      listResource: gatewayListResource,
-      getResource: vi.fn(),
-      createResource: vi.fn(),
-      updateResource: vi.fn(),
-      deleteResource: vi.fn(),
-    }
-    const app = express()
-    app.use(express.json())
-    app.use(
-      createRpcAccessUsersRouter(gatewayStub as unknown as K8sGateway, {
-        bindingService: { bind: vi.fn() },
-      })
-    )
+  it('fires the access check BEFORE the host CRD check (short-circuit order)', async () => {
+    // No grant + existing host → should fail at check #1, not #2
+    grant({})
+    const { app, gatewayCalls } = buildApp([{ metadata: { name: 'product' }, spec: {} }])
 
-    await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(403)
+    await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/product`).expect(403)
 
-    // Critical: the handler short-circuits on check #1, so listResource is NEVER called.
     // This is a performance guarantee (skip the K8s roundtrip when DB already rejected).
-    expect(gatewayListResource).not.toHaveBeenCalled()
+    expect(gatewayCalls).toEqual([])
   })
 })
 
 describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — CHECK #2 (Host CRD must exist)', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getTeamAgents.mockReset()
-  })
-
   it('returns 403 when the Host CRD does not exist, even if user_agents has the row (orphan protection)', async () => {
     // This is exactly the orphan 'researcher' case we found in prod — the DB
     // has a user_agents row but no corresponding Host CRD exists.
-    svc.getUserAgents.mockResolvedValue({
-      userId: 'user-orphan',
-      agentNames: ['researcher'],
-    })
+    grant({ direct: ['researcher'] })
     const { app } = buildApp([
       { metadata: { name: 'chatllm' }, spec: {} },
       { metadata: { name: 'product' }, spec: {} },
     ])
 
     const res = await request(app)
-      .get(`/rpc/access/users/user-orphan/mcp-hosts/researcher`)
+      .get(`/rpc/access/users/${USER_ID}/mcp-hosts/researcher`)
       .expect(403)
     expect(res.body).toEqual({ error: 'Forbidden' })
     expect(res.headers[DENIAL_HEADER]).toBe('host_missing')
   })
-
-  it('returns 403 when the gateway returns an empty list of hosts', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: ['product'] })
-    const { app } = buildApp([]) // no hosts at all
-    await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(403)
-  })
 })
 
 describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — CHECK #3 (host must not be disabled)', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getTeamAgents.mockReset()
-  })
-
   it('returns 403 when host.spec.enabled === false (kill switch)', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: ['product'] })
+    grant({ direct: ['product'] })
     const { app } = buildApp([
       { metadata: { name: 'product' }, spec: { enabled: false } }, // DISABLED
     ])
-    const res = await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(403)
+    const res = await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/product`).expect(403)
     expect(res.body).toEqual({ error: 'Forbidden' })
     expect(res.headers[DENIAL_HEADER]).toBe('host_disabled')
   })
@@ -568,200 +514,158 @@ describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — CHECK #3 (host mu
   it('returns 200 when spec.enabled is undefined (default permissive, the common case)', async () => {
     // This is exactly how 'product' and 'allinone' are configured in prod —
     // no explicit enabled field, which must behave as enabled=true.
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: ['product'] })
+    grant({ direct: ['product'] })
     const { app } = buildApp([{ metadata: { name: 'product' }, spec: {} }])
-    await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(200)
+    await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/product`).expect(200)
   })
 
   it('returns 200 when spec itself is undefined', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: ['product'] })
+    grant({ direct: ['product'] })
     const { app } = buildApp([
       { metadata: { name: 'product' } }, // no spec at all
     ])
-    await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(200)
+    await request(app).get(`/rpc/access/users/${USER_ID}/mcp-hosts/product`).expect(200)
   })
 })
 
-describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — error propagation', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getTeamAgents.mockReset()
+describe('/rpc/access/users/:userId/mcp-hosts/:hostRef — error propagation', () => {
+  const kube = new TemporaryKubernetesApi()
+  const path = `/rpc/access/users/${USER_ID}/mcp-hosts/product`
+
+  beforeAll(async () => {
+    await kube.start()
+    kube.put('hosts', config.hostsNamespace, { metadata: { name: 'product' }, spec: {} })
   })
 
-  it('returns 500 when getUserAgents throws (e.g. DB connection lost)', async () => {
-    svc.getUserAgents.mockRejectedValue(new Error('postgres down'))
-    const { app } = buildApp([{ metadata: { name: 'product' }, spec: {} }])
-    await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(500)
+  afterAll(() => kube.close())
+
+  afterEach(() => {
+    kube.answerReads = null
+    vi.restoreAllMocks()
   })
 
-  it('returns 500 when gateway.listResource throws', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: ['product'] })
-    const gatewayStub = {
-      listResource: vi.fn(async () => {
-        throw new Error('k8s api unreachable')
-      }),
-      getResource: vi.fn(),
-      createResource: vi.fn(),
-      updateResource: vi.fn(),
-      deleteResource: vi.fn(),
-    }
+  /** The route over the production gateway and error handler. */
+  function buildAppOnKubernetes(db = hostAccessDb(memberState(USER_ID, { direct: ['product'] }))) {
     const app = express()
-    app.use(express.json())
     app.use(
-      createRpcAccessUsersRouter(gatewayStub as unknown as K8sGateway, {
-        bindingService: { bind: vi.fn() },
-      })
-    )
-
-    await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(500)
-  })
-
-  it('forwards a Kubernetes 404 from the Host listing with its status', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: ['product'] })
-    const k8sNotFound = Object.assign(new Error('namespaces "mcp-host" not found'), {
-      code: 404,
-      body: {
-        kind: 'Status',
-        status: 'Failure',
-        reason: 'NotFound',
-        message: 'namespaces "mcp-host" not found',
-      },
-    })
-    const listResource = vi
-      .fn()
-      .mockRejectedValueOnce(k8sNotFound)
-      .mockResolvedValue([{ metadata: { name: 'product' }, spec: { enabled: true } }])
-    const gatewayStub = {
-      listResource,
-      getResource: vi.fn(),
-      createResource: vi.fn(),
-      updateResource: vi.fn(),
-      deleteResource: vi.fn(),
-    }
-    const app = express()
-    app.use(express.json())
-    app.use(
-      createRpcAccessUsersRouter(gatewayStub as unknown as K8sGateway, {
-        bindingService: { bind: vi.fn() },
+      createRpcAccessUsersRouter(gatewayTo(kube), {
+        bindingService: { bind: vi.fn(async () => ({}) as never) },
+        db,
       })
     )
     app.use(clerumErrorHandler)
+    return app
+  }
 
-    const dependencyFailure = await request(app).get(`/rpc/access/users/u/mcp-hosts/product`)
-    expect(dependencyFailure.status).toBe(404)
+  const send = (app: express.Express, method: 'GET' | 'POST') =>
+    method === 'GET' ? request(app).get(path) : request(app).post(path).send(DIRECT_BINDING_BODY)
 
-    // Positive control in the same test: once the dependency answers, the same
-    // route and handler resolve the Host normally.
-    const resolved = await request(app).get(`/rpc/access/users/u/mcp-hosts/product`).expect(200)
-    expect(resolved.body).toEqual({
-      userId: 'u',
-      hostRef: 'product',
-      url: 'http://product.mcp-host.svc.cluster.local:8080',
-      edgeAssertion: expect.any(String),
+  it('returns 500 when the access query throws (e.g. DB connection lost)', async () => {
+    const app = buildAppOnKubernetes({
+      query: async () => {
+        throw new Error('postgres down')
+      },
     })
-    expect(listResource).toHaveBeenCalledTimes(2)
+    await request(app).get(path).expect(500)
   })
+
+  it.each([
+    { method: 'GET', kubernetes: 403, status: 403 },
+    { method: 'POST', kubernetes: 403, status: 403 },
+    { method: 'GET', kubernetes: 429, status: 429 },
+    { method: 'GET', kubernetes: 500, status: 500 },
+    { method: 'POST', kubernetes: 500, status: 500 },
+  ] as const)(
+    '$method answers $status without a denial reason when Kubernetes answers $kubernetes',
+    async ({ method, kubernetes, status }) => {
+      const app = buildAppOnKubernetes()
+      kube.answerReads = response => {
+        response.writeHead(kubernetes, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ kind: 'Status', code: kubernetes }))
+      }
+      const failed = await send(app, method)
+      expect(failed.status).toBe(status)
+      expect(failed.headers[DENIAL_HEADER]).toBeUndefined()
+
+      // Positive control: the same app resolves the Host once Kubernetes answers.
+      kube.answerReads = null
+      await send(app, method).expect(200)
+    }
+  )
+
+  it.each(['GET', 'POST'] as const)(
+    '%s answers 500 when Kubernetes does not answer within 5 seconds',
+    async method => {
+      const app = buildAppOnKubernetes()
+      kube.answerReads = () => {}
+      // The production deadline, shortened: the rest of the wait is the real one.
+      const timeout = AbortSignal.timeout.bind(AbortSignal)
+      const deadlines = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => timeout(50))
+
+      const outcome = await Promise.race([
+        send(app, method).then(response => response.status),
+        new Promise(resolve => setTimeout(resolve, 10_000, 'no answer')),
+      ])
+
+      expect(outcome).toBe(500)
+      expect(deadlines.mock.calls).toEqual([[5_000]])
+    }
+  )
 })
 
-describe('GET /rpc/access/users/:userId/mcp-hosts/:hostRef — team-level access (issue #141)', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getTeamAgents.mockReset()
-  })
+describe('/rpc/access/users/:userId/mcp-hosts/:hostRef — access through teams', () => {
+  const TEAM_A = 'a1111111-1111-4111-8111-111111111111'
+  const TEAM_B = 'b2222222-2222-4222-8222-222222222222'
+  const HOST_CRS = [{ metadata: { name: 'development' }, spec: {} }]
+  const path = `/rpc/access/users/${USER_ID}/mcp-hosts/development`
 
-  it('returns 200 when user has no user_agents row but team has the agent (the core bug)', async () => {
-    const userId = 'josue-user-id'
-    const hostRef = 'development'
-    const teamId = 'a9ad4638-efe0-4f03-9bba-dd1f3f9a13ca'
+  // The token names team A, team B, a team the user does not belong to, or none.
+  const TOKEN_TEAMS = [TEAM_A, TEAM_B, 'c3333333-3333-4333-8333-333333333333', null]
 
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: [] })
-    svc.getTeamAgents.mockResolvedValue({ teamId, agentNames: ['development', 'other-agent'] })
+  it.each(TOKEN_TEAMS)(
+    'authorizes the Host of team B with a token of team %s and no direct grant',
+    async teamId => {
+      grant({ teams: { [TEAM_A]: ['other-agent'], [TEAM_B]: ['development'] } })
+      const { app } = buildApp(HOST_CRS, { teamId })
 
-    const { app } = buildApp([{ metadata: { name: 'development' }, spec: {} }], { teamId })
+      const res = await request(app).get(path).expect(200)
+      expect(res.body).toMatchObject({ userId: USER_ID, hostRef: 'development' })
+    }
+  )
 
-    const res = await request(app)
-      .get(`/rpc/access/users/${userId}/mcp-hosts/${hostRef}`)
-      .expect(200)
+  it.each(TOKEN_TEAMS)(
+    'denies a Host that none of the teams has with a token of team %s',
+    async teamId => {
+      grant({ teams: { [TEAM_A]: ['other-agent'], [TEAM_B]: ['other-agent'] } })
+      const { app } = buildApp(HOST_CRS, { teamId })
 
-    expect(res.body).toMatchObject({ userId, hostRef, url: expect.stringContaining(hostRef) })
-    expect(svc.getTeamAgents).toHaveBeenCalledWith(teamId)
-  })
-
-  it('returns 403 when user_agents is empty AND team does not have the agent', async () => {
-    const userId = 'u'
-    const hostRef = 'development'
-    const teamId = 'team-123'
-
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: [] })
-    svc.getTeamAgents.mockResolvedValue({ teamId, agentNames: ['other-agent'] })
-
-    const { app } = buildApp([{ metadata: { name: 'development' }, spec: {} }], { teamId })
-
-    const res = await request(app)
-      .get(`/rpc/access/users/${userId}/mcp-hosts/${hostRef}`)
-      .expect(403)
-    expect(res.body).toEqual({ error: 'Forbidden' })
-    expect(res.headers[DENIAL_HEADER]).toBe('directory_grant_missing')
-  })
-
-  it('returns 403 when user_agents is empty AND no teamId is in the token', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'u', agentNames: [] })
-
-    // No rpcAuth injected → teamId is undefined
-    const { app } = buildApp([{ metadata: { name: 'development' }, spec: {} }])
-
-    const res = await request(app).get(`/rpc/access/users/u/mcp-hosts/development`).expect(403)
-    expect(res.body).toEqual({ error: 'Forbidden' })
-    expect(res.headers[DENIAL_HEADER]).toBe('directory_grant_missing')
-    // getTeamAgents must NOT be called when there is no teamId to look up
-    expect(svc.getTeamAgents).not.toHaveBeenCalled()
-  })
-
-  it('skips team lookup entirely when user already has direct access (performance: no extra DB call)', async () => {
-    const userId = 'u'
-    const hostRef = 'development'
-    const teamId = 'team-123'
-
-    svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['development'] })
-
-    const { app } = buildApp([{ metadata: { name: 'development' }, spec: {} }], { teamId })
-
-    await request(app).get(`/rpc/access/users/${userId}/mcp-hosts/${hostRef}`).expect(200)
-    expect(svc.getTeamAgents).not.toHaveBeenCalled()
-  })
+      const res = await request(app).get(path).expect(403)
+      expect(res.body).toEqual({ error: 'Forbidden' })
+      expect(res.headers[DENIAL_HEADER]).toBe('directory_grant_missing')
+    }
+  )
 })
 
 describe('Sibling endpoint sanity: GET /rpc/access/users/:userId/agents', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getTeamAgents.mockReset()
-  })
-
   it('returns the full user_agents list for the user', async () => {
     svc.getUserAgents.mockResolvedValue({
-      userId: 'u',
+      userId: USER_ID,
       agentNames: ['chatllm', 'product'],
     })
     const { app } = buildApp([])
-    const res = await request(app).get(`/rpc/access/users/u/agents`).expect(200)
-    expect(res.body).toEqual({ userId: 'u', agentNames: ['chatllm', 'product'] })
+    const res = await request(app).get(`/rpc/access/users/${USER_ID}/agents`).expect(200)
+    expect(res.body).toEqual({ userId: USER_ID, agentNames: ['chatllm', 'product'] })
   })
 })
 
 describe('host access denial reason header (rpc-proxy contract)', () => {
-  beforeEach(() => {
-    svc.getUserAgents.mockReset()
-    svc.getCurrentTeam.mockReset()
-    svc.getTeamAgents.mockReset()
-  })
-
   const HOST_URL = (userId: string, hostRef: string) =>
     `/rpc/access/users/${userId}/mcp-hosts/${hostRef}`
   const KNOWN_HOSTS: HostCRD[] = [{ metadata: { name: 'host-a' }, spec: { enabled: true } }]
 
   type DenialCase = {
     reason: string
-    arrange: (userId: string) => { hosts: HostCRD[]; rpcAuth?: { teamId?: string } }
+    arrange: () => { hosts: HostCRD[] }
   }
 
   // One case per control-api denial reason that reaches the handler. `arrange`
@@ -769,46 +673,38 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
   const DENIAL_CASES: DenialCase[] = [
     {
       reason: 'directory_grant_missing',
-      arrange: userId => {
-        svc.getUserAgents.mockResolvedValue({ userId, agentNames: [] })
+      arrange: () => {
+        grant({})
         return { hosts: KNOWN_HOSTS }
       },
     },
     {
-      reason: 'team_membership_missing',
-      arrange: userId => {
-        svc.getUserAgents.mockResolvedValue({ userId, agentNames: [] })
-        svc.getCurrentTeam.mockResolvedValue(null)
-        return { hosts: KNOWN_HOSTS, rpcAuth: { teamId: 'team-gone' } }
-      },
-    },
-    {
       reason: 'subject_mismatch',
-      arrange: userId => {
-        svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+      arrange: () => {
+        grant({ direct: ['host-a'] })
         authState.claims = { sub: 'someone-else' }
         return { hosts: KNOWN_HOSTS }
       },
     },
     {
       reason: 'host_claim_missing',
-      arrange: userId => {
-        svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+      arrange: () => {
+        grant({ direct: ['host-a'] })
         authState.claims = { hostRefs: ['other-host'] }
         return { hosts: KNOWN_HOSTS }
       },
     },
     {
       reason: 'host_missing',
-      arrange: userId => {
-        svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+      arrange: () => {
+        grant({ direct: ['host-a'] })
         return { hosts: [] }
       },
     },
     {
       reason: 'host_disabled',
-      arrange: userId => {
-        svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
+      arrange: () => {
+        grant({ direct: ['host-a'] })
         return { hosts: [{ metadata: { name: 'host-a' }, spec: { enabled: false } }] }
       },
     },
@@ -817,9 +713,9 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
   it.each(DENIAL_CASES)(
     'GET 403 carries the reason $reason in the header and keeps the 21-byte body',
     async ({ reason, arrange }) => {
-      const userId = 'user-1'
-      const { hosts, rpcAuth } = arrange(userId)
-      const { app } = buildApp(hosts, rpcAuth)
+      const userId = USER_ID
+      const { hosts } = arrange()
+      const { app } = buildApp(hosts)
 
       const res = await request(app).get(HOST_URL(userId, 'host-a')).expect(403)
 
@@ -832,9 +728,9 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
   it.each(DENIAL_CASES)(
     'POST 403 carries the reason $reason in the header, keeps the 21-byte body and records no binding',
     async ({ reason, arrange }) => {
-      const userId = 'user-1'
-      const { hosts, rpcAuth } = arrange(userId)
-      const { app, bindingService } = buildApp(hosts, rpcAuth)
+      const userId = USER_ID
+      const { hosts } = arrange()
+      const { app, bindingService } = buildApp(hosts)
 
       const res = await request(app)
         .post(HOST_URL(userId, 'host-a'))
@@ -852,13 +748,13 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
 
   it('GET without verified claims is denied with claims_missing', async () => {
     authState.omitClaims = true
-    const { app } = buildApp(KNOWN_HOSTS)
+    const { app, db } = buildApp(KNOWN_HOSTS)
 
-    const res = await request(app).get(HOST_URL('user-1', 'host-a')).expect(403)
+    const res = await request(app).get(HOST_URL(USER_ID, 'host-a')).expect(403)
 
     expect(res.headers[DENIAL_HEADER]).toBe('claims_missing')
     expect(Buffer.byteLength(res.text, 'utf-8')).toBe(21)
-    expect(svc.getUserAgents).not.toHaveBeenCalled()
+    expect(db.query).not.toHaveBeenCalled()
   })
 
   it('POST without verified claims is denied with claims_missing', async () => {
@@ -866,7 +762,7 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
     const { app, bindingService } = buildApp(KNOWN_HOSTS)
 
     const res = await request(app)
-      .post(HOST_URL('user-1', 'host-a'))
+      .post(HOST_URL(USER_ID, 'host-a'))
       .send(DIRECT_BINDING_BODY)
       .expect(403)
 
@@ -876,10 +772,10 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
   })
 
   it('a successful authorization carries no denial header', async () => {
-    svc.getUserAgents.mockResolvedValue({ userId: 'user-1', agentNames: ['host-a'] })
+    grant({ direct: ['host-a'] })
     const { app } = buildApp(KNOWN_HOSTS)
 
-    const res = await request(app).get(HOST_URL('user-1', 'host-a')).expect(200)
+    const res = await request(app).get(HOST_URL(USER_ID, 'host-a')).expect(200)
 
     expect(res.body.hostRef).toBe('host-a')
     expect(res.headers[DENIAL_HEADER]).toBeUndefined()
@@ -887,11 +783,11 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
 
   it('a middleware scope denial carries no denial header (only handler denials do)', async () => {
     authState.realMiddleware = true
-    svc.getUserAgents.mockResolvedValue({ userId: 'user-1', agentNames: [] })
-    const { app } = buildApp(KNOWN_HOSTS)
+    grant({})
+    const { app, db } = buildApp(KNOWN_HOSTS)
     const tokenWith = (scopes: Array<'mcp:servers:list' | 'host:status:read'>, jti: string) =>
       signRpcAccessToken({
-        sub: 'user-1',
+        sub: USER_ID,
         typ: 'user',
         teamId: 'team-1',
         role: 'member',
@@ -902,22 +798,21 @@ describe('host access denial reason header (rpc-proxy contract)', () => {
 
     // Scope not in the route's allow-list: the REAL middleware answers 403.
     const scopeDenied = await request(app)
-      .get(HOST_URL('user-1', 'host-a'))
+      .get(HOST_URL(USER_ID, 'host-a'))
       .set('x-rpc-access-token', tokenWith(['mcp:servers:list'], 'rpc-jti-scope-denied'))
       .expect(403)
     expect(scopeDenied.body).toEqual({ error: 'Forbidden' })
     expect(scopeDenied.headers[DENIAL_HEADER]).toBeUndefined()
     // Witness: the handler never ran for the scope denial.
-    expect(svc.getUserAgents).not.toHaveBeenCalled()
+    expect(db.query).not.toHaveBeenCalled()
 
     // Same real middleware, allowed scope: the handler runs and its denial DOES
     // carry the header, proving the absence above is the middleware's doing.
     const handlerDenied = await request(app)
-      .get(HOST_URL('user-1', 'host-a'))
+      .get(HOST_URL(USER_ID, 'host-a'))
       .set('x-rpc-access-token', tokenWith(['host:status:read'], 'rpc-jti-handler-denied'))
       .expect(403)
-    // The token carries a teamId and the directory stub knows no such team.
-    expect(handlerDenied.headers[DENIAL_HEADER]).toBe('team_membership_missing')
-    expect(svc.getUserAgents).toHaveBeenCalledTimes(1)
+    expect(handlerDenied.headers[DENIAL_HEADER]).toBe('directory_grant_missing')
+    expect(db.query).toHaveBeenCalledTimes(1)
   })
 })

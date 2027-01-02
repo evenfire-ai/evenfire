@@ -168,8 +168,6 @@ export async function resolveHostConnectionForUser(
   hostRef: string,
   rpcAccessToken: string,
   edgeContext?: {
-    accessScope?: 'team' | 'user'
-    teamId?: string | null
     requestId?: string
     directRunBinding?: DirectRunBindingRequest
     authorizedActionV2?: AuthorizedActionV2
@@ -215,9 +213,9 @@ export async function resolveHostConnectionForUser(
     headers['x-clerum-edge-action-context'] = authorizedActionV2.trustedEdgeHeader
   } else {
     headers['x-clerum-edge-user-id'] = userId
-    if (edgeContext?.teamId) headers['x-clerum-edge-team-id'] = edgeContext.teamId
-    headers['x-clerum-edge-access-scope'] =
-      edgeContext?.accessScope ?? (edgeContext?.teamId ? 'team' : 'user')
+    // No team header, whatever the team of the RPC token: control-api signs the
+    // assertion without a team and the Host refuses a header that differs.
+    headers['x-clerum-edge-access-scope'] = 'user'
   }
   if (edgeContext?.requestId) headers['x-clerum-edge-request-id'] = edgeContext.requestId
 

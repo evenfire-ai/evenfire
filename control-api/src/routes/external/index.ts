@@ -23,7 +23,7 @@ import { createExternalWorkflowsRouter } from './workflows/index.js'
 
 export function createExternalRouter(gateway: K8sGateway): Router {
   const router = Router()
-  router.use(createExternalAccessRouter())
+  router.use(createExternalAccessRouter(gateway))
   router.use(createExternalAuthRouter(gateway))
   router.use(createExternalAuthMethodsRouter())
   router.use(createExternalRpcDelegationsRouter(gateway))

@@ -131,7 +131,6 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 - `POST /api/v1/external/auth/session-token`
 - `POST /api/v1/external/rpc/token`
 - `GET /api/v1/rpc/access/users/:userId/{contexts|agents}`
-- `GET /api/v1/rpc/access/teams/:teamId/{contexts|agents}`
 - `GET /api/v1/rpc/access/users/:userId/mcp-servers`
 - `GET /api/v1/rpc/access/users/:userId/mcp-hosts/:hostRef`
 - additional `/api/v1/external/...` team/member/invitation/directory operations

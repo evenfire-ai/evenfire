@@ -16,8 +16,10 @@ import type { RuntimeCallerContext } from '../types'
 /**
  * The Host edge guard verifies assertions that control-api's V1 Host access route issued.
  * The producer is not copied: a `tsx` child mounts control-api's real router, signs a real
- * RPC access token, and prints the route's response. Hand-signed assertions stay in
- * `edgeRuntimeAuth.assertion.test.ts` for the invalid cases.
+ * RPC access token, and prints it with the route's response. For a team token, a second child
+ * runs rpc-proxy's real token verifier and Host resolver over both and prints the headers the
+ * Host receives.
+ * Hand-signed assertions stay in `edgeRuntimeAuth.assertion.test.ts` for the invalid cases.
  */
 
 const HOST_NAME = 'chatllm'
@@ -26,7 +28,6 @@ const NAMESPACE = 'mcp-host'
 const USER = '11111111-1111-4111-8111-111111111111'
 const OTHER_USER = '99999999-9999-4999-8999-999999999999'
 const TEAM = '22222222-2222-4222-8222-222222222222'
-const OTHER_TEAM = '33333333-3333-4333-8333-333333333333'
 const MESSAGE_SCOPE = HOST_EDGE_RPC_PROXY_ROUTE_SCOPES['POST /v1/runtime/messages']
 const STATUS_SCOPE = HOST_EDGE_RPC_PROXY_ROUTE_SCOPES['GET /v1/runtime/status']
 // The issued token lists the messages scope and not the status scope, so a status route refuses it.
@@ -51,6 +52,11 @@ type IssuedHostAccess = {
   url: string
   edgeAssertion: string
 }
+type ProducerOutput = { rpcAccessToken: string; hostAccess: IssuedHostAccess }
+type RpcProxyRequest = {
+  auth: { accessScope: string; teamId: string | null }
+  headers: Record<string, string>
+}
 type SetupOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
 // Setup, not behaviour under test: the control-api producer runs in a `tsx` child process.
@@ -60,9 +66,11 @@ const PRODUCER_CHILD_TIMEOUT_MS = 240_000
 const userTokenInput: ProducerInput = { accessScope: 'user', teamId: null }
 const teamTokenInput: ProducerInput = { accessScope: 'team', teamId: TEAM }
 const producerInputs: readonly ProducerInput[] = [userTokenInput, teamTokenInput]
-// One child limit per input, plus 120 s for the Host modules the hook imports.
-const PRODUCER_SETUP_TIMEOUT_MS = producerInputs.length * PRODUCER_CHILD_TIMEOUT_MS + 120_000
-const producerOutput = new Map<ProducerInput, SetupOutcome<IssuedHostAccess>>()
+// One child limit per input and one for rpc-proxy, plus 120 s for the Host modules the hook
+// imports.
+const PRODUCER_SETUP_TIMEOUT_MS = (producerInputs.length + 1) * PRODUCER_CHILD_TIMEOUT_MS + 120_000
+const producerOutput = new Map<ProducerInput, SetupOutcome<ProducerOutput>>()
+let rpcProxyTeamRequest: SetupOutcome<RpcProxyRequest>
 let host: LoadedHost
 
 async function recordSetup<T>(run: () => T | Promise<T>): Promise<SetupOutcome<T>> {
@@ -73,14 +81,18 @@ async function recordSetup<T>(run: () => T | Promise<T>): Promise<SetupOutcome<T
   }
 }
 
-function issued(input: ProducerInput): IssuedHostAccess {
+function produced(input: ProducerInput): ProducerOutput {
   const outcome = producerOutput.get(input)
   if (!outcome) throw new Error('producer input was not set up in beforeAll')
   if (!outcome.ok) throw outcome.error
   return outcome.value
 }
 
-function produceHostAccess(input: ProducerInput): IssuedHostAccess {
+function issued(input: ProducerInput): IssuedHostAccess {
+  return produced(input).hostAccess
+}
+
+function produceHostAccess(input: ProducerInput): ProducerOutput {
   const repositoryRoot = resolve(process.cwd(), '..')
   const stdout = execFileSync(
     resolve(repositoryRoot, 'rpc-proxy/node_modules/.bin/tsx'),
@@ -101,7 +113,21 @@ function produceHostAccess(input: ProducerInput): IssuedHostAccess {
       env: { ...process.env, CONTROL_API_HOSTS_NAMESPACE: NAMESPACE },
     }
   )
-  return JSON.parse(stdout) as IssuedHostAccess
+  return JSON.parse(stdout) as ProducerOutput
+}
+
+/** What rpc-proxy verifies in the token and sends to the Host, given control-api's output. */
+function rpcProxyRequestFor(output: ProducerOutput): RpcProxyRequest {
+  const repositoryRoot = resolve(process.cwd(), '..')
+  const stdout = execFileSync(
+    resolve(repositoryRoot, 'rpc-proxy/node_modules/.bin/tsx'),
+    [
+      resolve(repositoryRoot, 'rpc-proxy/test/support/emitHostRequestHeadersFixture.ts'),
+      JSON.stringify({ ...output, hostRef: HOST_NAME }),
+    ],
+    { cwd: repositoryRoot, encoding: 'utf8', timeout: PRODUCER_CHILD_TIMEOUT_MS }
+  )
+  return JSON.parse(stdout) as RpcProxyRequest
 }
 
 /** Loads the guard, config and logger of a Host named `hostName`, in a fresh module graph. */
@@ -130,6 +156,7 @@ beforeAll(async () => {
   for (const input of producerInputs) {
     producerOutput.set(input, await recordSetup(() => produceHostAccess(input)))
   }
+  rpcProxyTeamRequest = await recordSetup(() => rpcProxyRequestFor(produced(teamTokenInput)))
   host = await loadHost(HOST_NAME)
 }, PRODUCER_SETUP_TIMEOUT_MS)
 
@@ -201,16 +228,17 @@ describe('Host edge guard and control-api issued assertions', () => {
     expect(refusalReasons(warn)).toEqual([])
   })
 
-  it('accepts the assertion issued for a team token with the team header', async () => {
+  it('accepts the request rpc-proxy sends for a team token, and sees no team in it', async () => {
     const warn = spyOnWarn(host)
-    const { edgeAssertion } = issued(teamTokenInput)
+    if (!rpcProxyTeamRequest.ok) throw rpcProxyTeamRequest.error
+    const { auth, headers } = rpcProxyTeamRequest.value
+    // Witness: the token rpc-proxy verified names a team.
+    expect(auth).toMatchObject({ accessScope: 'team', teamId: TEAM })
+    expect(headers[HOST_EDGE_ASSERTION_HEADER]).toBe(issued(teamTokenInput).edgeAssertion)
 
-    const accepted = await probe(
-      host,
-      clearHeaders(edgeAssertion, { 'x-clerum-edge-team-id': TEAM })
-    )
+    const accepted = await probe(host, headers)
 
-    expect(accepted).toEqual({ status: 200, body: { userId: USER, teamId: TEAM }, handlerCalls: 1 })
+    expect(accepted).toEqual({ status: 200, body: { userId: USER, teamId: null }, handlerCalls: 1 })
     expect(refusalReasons(warn)).toEqual([])
   })
 
@@ -227,16 +255,14 @@ describe('Host edge guard and control-api issued assertions', () => {
     expect(payload).toMatchObject({ v: 1, sub: USER, teamId: null, scopes: TOKEN_SCOPES })
   })
 
-  it('refuses the issued assertion for another user, a mismatching team or a scope it does not list', async () => {
+  it('refuses the issued assertion for another user, any team or a scope it does not list', async () => {
     const warn = spyOnWarn(host)
     const userAssertion = issued(userTokenInput).edgeAssertion
     const teamAssertion = issued(teamTokenInput).edgeAssertion
 
     // Witnesses: the same assertions reach the handler when the request matches them.
     expect((await probe(host, clearHeaders(userAssertion))).status).toBe(200)
-    expect(
-      (await probe(host, clearHeaders(teamAssertion, { 'x-clerum-edge-team-id': TEAM }))).status
-    ).toBe(200)
+    expect((await probe(host, clearHeaders(teamAssertion))).status).toBe(200)
     expect(refusalReasons(warn)).toEqual([])
 
     const refusals: Record<string, Awaited<ReturnType<typeof probe>>> = {
@@ -248,9 +274,9 @@ describe('Host edge guard and control-api issued assertions', () => {
         host,
         clearHeaders(userAssertion, { 'x-clerum-edge-team-id': TEAM })
       ),
-      'another team header on a team token': await probe(
+      'the team header of a team token': await probe(
         host,
-        clearHeaders(teamAssertion, { 'x-clerum-edge-team-id': OTHER_TEAM })
+        clearHeaders(teamAssertion, { 'x-clerum-edge-team-id': TEAM })
       ),
       'a route scope the token does not list': await probe(
         host,

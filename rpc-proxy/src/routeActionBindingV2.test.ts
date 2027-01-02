@@ -95,7 +95,7 @@ describe('route action v2 binding', () => {
       'x-clerum-edge-action-context': 'forged',
       'x-clerum-edge-access-path-id': `ap1_${'a'.repeat(43)}`,
     }
-    expect(runtimeHostEdgeContext(legacy)).toEqual({ teamId: legacy.auth.teamId })
+    expect(runtimeHostEdgeContext(legacy)).toEqual({})
 
     const selectedByCapability = request({
       path: '/rpc/hosts/:hostRef/messages',

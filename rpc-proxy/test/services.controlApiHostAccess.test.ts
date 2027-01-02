@@ -123,12 +123,13 @@ describe('control-api canonical host access client', () => {
   const FORBIDDEN_BODY = { error: 'Forbidden' }
 
   // R1-M6: the denial reason (read from the response header, never the body)
-  // decides whether Desktop may treat the loss as a revocation. Only the two
-  // reasons that prove removed access map to `host_access_revoked`;
+  // decides whether Desktop may treat the loss as a revocation. Only the
+  // reason that proves removed access maps to `host_access_revoked`;
   // `subject_mismatch` is a request-shape error (R3-L8).
   it.each([
-    ['team_membership_missing', 'host_access_revoked'],
     ['directory_grant_missing', 'host_access_revoked'],
+    // Not a reason control-api sends: the user may still enter through another team.
+    ['team_membership_missing', 'host_access_denied'],
     ['subject_mismatch', 'host_access_denied'],
     ['host_disabled', 'host_access_denied'],
     ['host_missing', 'host_access_denied'],
@@ -169,7 +170,7 @@ describe('control-api canonical host access client', () => {
     expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
-  // Hardening: control-api's `users.ts:74` always writes a JSON body.
+  // Hardening: control-api's `denyHostAccess` always writes a JSON body.
   it('a non-direct-run 403 with a non-JSON body still honours the header', async () => {
     // A revoking reason: a denied-anyway reason would pass even if the header
     // were ignored.
@@ -177,7 +178,7 @@ describe('control-api canonical host access client', () => {
       async () =>
         new Response('not json', {
           status: 403,
-          headers: { [REASON_HEADER]: 'team_membership_missing' },
+          headers: { [REASON_HEADER]: 'directory_grant_missing' },
         })
     )
 
@@ -193,7 +194,7 @@ describe('control-api canonical host access client', () => {
   it('a reason present only in the body (legacy shape) is ignored', async () => {
     // Proves the body is never read: the same reason maps to host_access_revoked
     // when it arrives as the header (see the table above) but not from the body.
-    const fetchImpl = jsonResponse(403, { error: 'Forbidden', reason: 'team_membership_missing' })
+    const fetchImpl = jsonResponse(403, { error: 'Forbidden', reason: 'directory_grant_missing' })
 
     await expect(
       fetchHostConnectionFromControlApi('user-1', 'host-a', 'signed-rpc-token', {
@@ -203,8 +204,8 @@ describe('control-api canonical host access client', () => {
     expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
-  // Not route-written: the `app.ts:304` fallthrough under version skew, or a
-  // Kubernetes 404 that control-api's error handler forwards.
+  // Not route-written: control-api's `app.ts` 404 fallthrough under version
+  // skew. A Kubernetes 404 is the route's 403 `host_missing`.
   it('a non-direct-run 404 resolves to host_access_denied on the parent path', async () => {
     const fetchImpl = jsonResponse(404, { error: 'not found' })
 
@@ -219,8 +220,8 @@ describe('control-api canonical host access client', () => {
     expect(init).toMatchObject({ method: 'GET' })
   })
 
-  // Not route-written: the `app.ts:304` fallthrough under version skew, or a
-  // Kubernetes 404 that control-api's error handler forwards.
+  // Not route-written: control-api's `app.ts` 404 fallthrough under version
+  // skew. A Kubernetes 404 is the route's 403 `host_missing`.
   it('a direct-run-bound 404 is an unavailable authority and posts the binding to the parent path', async () => {
     const fetchImpl = vi.fn(
       async (_url: string | URL | Request, _init?: RequestInit) =>
@@ -243,8 +244,8 @@ describe('control-api canonical host access client', () => {
   // A status that is not an answer about access: the authority is unavailable,
   // on both methods, and the status is kept for the log line.
   // GET 400: hardening, the route never writes it. POST 400: route-written
-  // (`users.ts:272`). 429 and 500: through control-api's error handler (a
-  // forwarded Kubernetes 429; `next(error)` at `users.ts:252,329`). 503: an
+  // (`users.ts`). 429 and 500: through control-api's error handler (a
+  // forwarded Kubernetes 429; `next(error)` in `users.ts`). 503: an
   // intermediary only.
   it.each([
     [400, 'GET'],
@@ -281,7 +282,7 @@ describe('control-api canonical host access client', () => {
   })
 
   // Hardening, every row: the authorizer returns the request's own userId and
-  // hostRef and always builds the url (`rpcHostAccessAuthorizer.ts:43-44,77-84`),
+  // hostRef and always builds the url (`rpcHostAccessAuthorizer.ts`),
   // and the route never writes a JSON array.
   it.each([
     ['userId mismatch', { userId: 'someone-else', hostRef: 'host-a', url: 'http://h:8080' }],
@@ -301,7 +302,7 @@ describe('control-api canonical host access client', () => {
   })
 
   it.each([
-    ['team_membership_missing', 'host_access_revoked'],
+    ['directory_grant_missing', 'host_access_revoked'],
     ['host_disabled', 'host_access_denied'],
     [undefined, 'host_access_denied'],
   ])('a direct-run 403 (reason %s) resolves to the denial %s', async (reason, code) => {
@@ -317,12 +318,12 @@ describe('control-api canonical host access client', () => {
   })
 
   // Hardening: control-api sets the reason header only in `denyHostAccess`
-  // (`users.ts:73`).
+  // (`users.ts`).
   it.each([401, 409] as const)('a %s carries no denial code', async status => {
     const fetchImpl = jsonResponse(
       status,
-      { error: 'x', reason: 'team_membership_missing' },
-      { [REASON_HEADER]: 'team_membership_missing' }
+      { error: 'x', reason: 'directory_grant_missing' },
+      { [REASON_HEADER]: 'directory_grant_missing' }
     )
 
     await expect(
@@ -363,7 +364,7 @@ describe('control-api canonical host access client', () => {
   // The binding status is read only on POST: on GET an invalid value is ignored
   // and the connection is returned.
   // Hardening: the route writes only `recorded` and `unavailable`
-  // (`users.ts:306,325`).
+  // (`users.ts`).
   it.each([
     ['POST', { unavailable: true, cause: 'invalid_binding_status' }],
     [
@@ -462,7 +463,7 @@ describe('control-api canonical host access client', () => {
     })
 
   // 'absent' is control-api's own unmarked 401: the caller's RPC token
-  // (`rpcAccessAuth.ts`, `users.ts:98`), or an upstream 401 control-api forwards
+  // (`rpcAccessAuth.ts`, `issueV1HostEdgeAssertion` in `users.ts`), or an upstream 401 control-api forwards
   // through its error handler.
   const UNMARKED_401_HEADERS: Array<{ label: string; headers: Array<[string, string]> }> = [
     { label: 'absent', headers: [] },

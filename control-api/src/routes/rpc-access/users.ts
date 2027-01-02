@@ -1,6 +1,7 @@
 import express, { Router } from 'express'
 import type { Request, Response } from 'express'
 import { config } from '../../config.js'
+import type { DbClient } from '../../db.js'
 import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import {
@@ -16,7 +17,6 @@ import {
 import {
   type AuthorizedRpcHostAccess,
   type RpcHostAccessDenialReason,
-  type RpcHostAccessDirectory,
   authorizeRpcHostAccess,
 } from '../../services/access/rpcHostAccessAuthorizer.js'
 import { getUserAgents, getUserContexts } from '../../services/directory/index.js'
@@ -32,7 +32,7 @@ import {
 
 type RpcAccessUsersRouterOptions = {
   bindingService: Pick<DirectRunAttributionBindingService, 'bind'>
-  directory?: RpcHostAccessDirectory
+  db?: Pick<DbClient, 'query'>
   bindingBudgetMs?: number
 }
 
@@ -75,10 +75,14 @@ function denyHostAccess(
 }
 
 /**
- * Signs the Host edge assertion for an authorized V1 Host access. Every claim comes from the
- * verified RPC token or from the authorized connection; the lifetime ends no later than the
- * token. Returns null, after answering 401 as for an expired token, when the token ends in the
- * second of issue.
+ * Signs the Host edge assertion for an authorized V1 Host access. Every claim but the team comes
+ * from the verified RPC token or from the authorized connection; the lifetime ends no later than
+ * the token. Returns null, after answering 401 as for an expired token, when the token ends in
+ * the second of issue.
+ *
+ * The team is always null, even for a team token: the Host attributes usage to this claim, and
+ * the session's team only says which team the user signed in with, not on whose behalf they act.
+ * rpc-proxy must send no team header either, because the Host refuses a pair that differs.
  */
 function issueV1HostEdgeAssertion(
   res: Response,
@@ -91,7 +95,7 @@ function issueV1HostEdgeAssertion(
       sub: claims.sub,
       host: `${config.hostsNamespace}/${connection.hostRef}`,
       expBound: claims.exp,
-      fields: { teamId: claims.teamId, scopes: claims.scopes },
+      fields: { teamId: null, scopes: claims.scopes },
     })
   } catch (error) {
     if (!(error instanceof HostEdgeAssertionBindingError)) throw error
@@ -128,7 +132,7 @@ export function createRpcAccessUsersRouter(
   options: RpcAccessUsersRouterOptions
 ): Router {
   const router = Router()
-  const { bindingService, directory } = options
+  const { bindingService, db = pool } = options
   const bindingBudgetMs = options.bindingBudgetMs ?? DEFAULT_DIRECT_RUN_BINDING_BUDGET_MS
 
   router.get(
@@ -219,7 +223,8 @@ export function createRpcAccessUsersRouter(
 
   // One control-plane authority serves both read-only Host resolution and the
   // message-path resolve+bind operation. Access requires the signed subject and
-  // host claim, a live user/team directory grant, and an enabled Host CR.
+  // host claim, a live grant (direct or through any of the user's teams), and an
+  // enabled Host CR.
   const hostAccessPath = '/rpc/access/users/:userId/mcp-hosts/:hostRef'
 
   router.get(
@@ -234,13 +239,7 @@ export function createRpcAccessUsersRouter(
           denyHostAccess(req, res, 'claims_missing')
           return
         }
-        const authorization = await authorizeRpcHostAccess(
-          gateway,
-          claims,
-          userId,
-          hostRef,
-          directory
-        )
+        const authorization = await authorizeRpcHostAccess(gateway, claims, userId, hostRef, db)
         if (!authorization.authorized) {
           denyHostAccess(req, res, authorization.reason)
           return
@@ -273,13 +272,7 @@ export function createRpcAccessUsersRouter(
           return
         }
 
-        const authorization = await authorizeRpcHostAccess(
-          gateway,
-          claims,
-          userId,
-          hostRef,
-          directory
-        )
+        const authorization = await authorizeRpcHostAccess(gateway, claims, userId, hostRef, db)
         if (!authorization.authorized) {
           denyHostAccess(req, res, authorization.reason)
           return
@@ -296,7 +289,7 @@ export function createRpcAccessUsersRouter(
             identityIssuer: config.rpcJwtIssuer,
             actorHumanSub: claims.sub,
             userId: claims.sub,
-            teamId: claims.teamId,
+            teamId: null,
           },
           bindingBudgetMs
         )

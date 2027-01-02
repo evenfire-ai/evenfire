@@ -54,6 +54,8 @@ import { initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { signOAuthState } from '../src/oauth/state.js'
 import { createAdminRouter } from '../src/routes/admin/index.js'
+import { CONTEXT_ACCESS_OF_USER_SQL } from '../src/services/access/contextAccess.js'
+import { HOST_ACCESS_OF_USER_SQL } from '../src/services/access/hostAccess.js'
 import { setUserAgents } from '../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../src/services/directory/contextAccess.js'
 import { runSharedGrantSweep } from '../src/services/oauthSharedGrantSweepCron.js'
@@ -310,10 +312,22 @@ function classify(text: string): StatementClass {
   }
   if (/UPDATE oauth_grants/.test(sql)) return 'otherGrantWrite'
   if (/SELECT now\(\)::text AS tick_start/.test(sql)) return 'clock'
+  if (text === CONTEXT_ACCESS_OF_USER_SQL) return 'readUserContexts'
+  if (text === HOST_ACCESS_OF_USER_SQL) return 'readUserAgents'
   if (/FROM user_contexts/.test(sql)) return 'readUserContexts'
   if (/FROM user_agents/.test(sql) && !/team_agents/.test(sql)) return 'readUserAgents'
   if (/FROM oauth_grants/.test(sql)) return 'readGrants'
   return 'other'
+}
+
+/**
+ * What a membership read says is granted to the user directly: rows of the
+ * access queries, or of the reads of direct grants alone, which name it `column`.
+ */
+function directGrants(rows: unknown[], column: 'context_id' | 'agent_name'): string[] {
+  return (rows as Array<Record<string, unknown>>)
+    .filter(row => row.direct !== false)
+    .map(row => String(row.resource ?? row[column]))
 }
 
 function sqlLabel(text: string): string {
@@ -364,6 +378,8 @@ describeRealPostgres(
       usedStates: [] as MintRecord[],
       /** Called when a consent callback reaches the provider (its access re-check is behind it). */
       onCodeExchange: null as null | (() => void),
+      /** Holds the next broker that goes on to lock the grant it has just read. */
+      holdBrokerBeforeLock: null as null | (() => Promise<void>),
       /** A panel at rest showed an agent without its Context's grant while another Context held one. */
       panelMixed: false,
       /** Incarnation mismatches the checks had to judge in this run. */
@@ -428,6 +444,11 @@ describeRealPostgres(
     /** Transaction clients: ungated, observed; BEGIN takes its place in the statement order. */
     const txPool = {
       connect: async () => {
+        const hold = H.holdBrokerBeforeLock
+        if (hold && als.getStore()?.kind === 'broker') {
+          H.holdBrokerBeforeLock = null
+          await hold()
+        }
         const client = (await dbPool.connect()) as PoolClient
         let beginSeq = 0
         const query = (text: unknown, values?: unknown) => {
@@ -632,12 +653,10 @@ describeRealPostgres(
       const rows = result?.rows ?? []
       switch (cls) {
         case 'readUserContexts':
-          req?.userContextsReads.push(
-            rows.map(r => String((r as { context_id: string }).context_id))
-          )
+          req?.userContextsReads.push(directGrants(rows, 'context_id'))
           return
         case 'readUserAgents':
-          req?.userAgentsReads.push(rows.map(r => String((r as { agent_name: string }).agent_name)))
+          req?.userAgentsReads.push(directGrants(rows, 'agent_name'))
           return
         case 'readGrants':
           observeGrantRead(req, rows as Array<Record<string, unknown>>)
@@ -1470,14 +1489,42 @@ describeRealPostgres(
      */
     class RefreshRace implements Step {
       readonly parallel = true
-      constructor(readonly mode: 'revoke' | 'purge') {}
+      constructor(
+        readonly mode: 'revoke' | 'purge',
+        readonly held: boolean
+      ) {}
+      private remove() {
+        return this.mode === 'revoke' ? new Disconnect(0, 'c1').run() : adminPut('c1', [SU], true)
+      }
       async run() {
-        const removal =
-          this.mode === 'revoke' ? new Disconnect(0, 'c1').run() : adminPut('c1', [SU], true)
-        await Promise.all([broker('h1', this.toString()), removal])
+        if (!this.held) {
+          await Promise.all([broker('h1', this.toString()), this.remove()])
+          return
+        }
+        // Left to the scheduler, the removal almost never fits between the broker's
+        // read and its lock: it needs many more steps than the broker has left.
+        let reached!: () => void
+        let resume!: () => void
+        const beforeLock = new Promise<void>(resolve => (reached = resolve))
+        const removed = new Promise<void>(resolve => (resume = resolve))
+        const hold = () => {
+          reached()
+          return removed
+        }
+        H.holdBrokerBeforeLock = hold
+        const served = broker('h1', this.toString())
+        try {
+          // A broker without a grant to refresh ends without locking anything.
+          await Promise.race([beforeLock, served])
+          if (H.holdBrokerBeforeLock === hold) H.holdBrokerBeforeLock = null
+          await this.remove()
+        } finally {
+          resume()
+        }
+        await served
       }
       toString() {
-        return `RefreshRace(${this.mode})`
+        return `RefreshRace(${this.mode}${this.held ? ', held' : ''})`
       }
     }
 
@@ -1917,8 +1964,8 @@ describeRealPostgres(
       {
         weight: 3,
         arbitrary: fc
-          .constantFrom<'revoke' | 'purge'>('revoke', 'purge')
-          .map(m => new RefreshRace(m)),
+          .tuple(fc.constantFrom<'revoke' | 'purge'>('revoke', 'purge'), fc.boolean())
+          .map(([m, held]) => new RefreshRace(m, held)),
       },
       { weight: 2, arbitrary: favouredHost.map(h => new Broker(h, true)) },
       { weight: 3, arbitrary: favouredHost.map(h => new Broker(h, false)) },
@@ -2000,6 +2047,7 @@ describeRealPostgres(
       H.incarnationJudged = 0
       H.panelMixed = false
       H.onCodeExchange = null
+      H.holdBrokerBeforeLock = null
       H.background = []
       await dbPool.query('TRUNCATE oauth_grants, user_contexts, user_agents')
 

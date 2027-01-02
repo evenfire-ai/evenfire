@@ -22,7 +22,7 @@ import {
 // real gate and RPC access users router (the fixture below), and go through the
 // real rpc-proxy client, resolver and re-resolve.
 
-const USER_ID = 'user-uuid-123'
+const USER_ID = '00000000-0000-4000-8000-000000000123'
 const HOST_REF = 'chatllm'
 const RPC_TOKEN = 'rpc-token-fixture'
 const BINDING = {
@@ -75,7 +75,9 @@ function fetchAnswering(answer: GateAnswer) {
 function expectOneCall(fetchImpl: ReturnType<typeof fetchAnswering>, method: 'GET' | 'POST') {
   expect(fetchImpl).toHaveBeenCalledOnce()
   const [url, init] = fetchImpl.mock.calls[0]!
-  expect(String(url)).toMatch(/\/rpc\/access\/users\/user-uuid-123\/mcp-hosts\/chatllm$/)
+  expect(String(url)).toMatch(
+    /\/rpc\/access\/users\/00000000-0000-4000-8000-000000000123\/mcp-hosts\/chatllm$/
+  )
   expect(init).toMatchObject({ method })
 }
 

@@ -6,8 +6,6 @@ import {
   type CallbackDeps,
   type CallbackResult,
   type CallbackTarget,
-  type McpServerOAuthReader,
-  type McpServerOAuthSubject,
   REMOTE_CALLBACK_CLIENT_SEGMENT,
   RecipeNotFoundError,
   type RecipeReader,
@@ -18,15 +16,12 @@ import {
 } from '../../oauth/callback.js'
 import { deriveOAuthEncryptionKey } from '../../oauth/encryption.js'
 import { integrationNotConfigured, isSecretNotFound } from '../../oauth/integrationNotConfigured.js'
-import {
-  type McpServerOAuthSpecInput,
-  resolveServerOAuthSubject,
-} from '../../oauth/mcpServerOAuthSpec.js'
+import { mcpServerOAuthReader, mcpServerSecretReader } from '../../oauth/mcpServerReads.js'
 import { isValidInstallNonce, isValidRemoteServerNameSegment } from '../../oauth/remoteCallback.js'
 import {
   userHasContextEnablingMcpServer,
   userReachesContext,
-} from '../../services/access/mcpInvocable.js'
+} from '../../services/access/mcpConsentAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 
 /**
@@ -56,9 +51,9 @@ export function buildOAuthCallbackDeps(gateway: K8sGateway): CallbackDeps {
   }
 
   const secretReader: SecretReader = {
-    async read(name, namespace): Promise<Record<string, string>> {
+    async read(name, namespace, signal): Promise<Record<string, string>> {
       try {
-        const raw = (await gateway.getSecret(name, namespace)) as {
+        const raw = (await gateway.getSecret(name, namespace, signal)) as {
           data?: Record<string, string>
         }
         const decoded: Record<string, string> = {}
@@ -75,43 +70,19 @@ export function buildOAuthCallbackDeps(gateway: K8sGateway): CallbackDeps {
     },
   }
 
-  // U5: resolve an OAuth McpServer subject when the signed state carries
-  // `subjectKind:'mcp'`. Reads the CR from the mcp-servers namespace (the
-  // authoritative source of oauthClientId / grantScope — never the state) and
-  // surfaces the namespace so grant persistence + Secret reads stay pinned to it.
-  const mcpServerReader: McpServerOAuthReader = {
-    async read(mcpServerName): Promise<McpServerOAuthSubject | null> {
-      let server: McpServerOAuthSpecInput
-      try {
-        server = (await gateway.getResource(
-          'mcpservers',
-          mcpServerName,
-          config.mcpServersNamespace
-        )) as McpServerOAuthSpecInput
-      } catch (err) {
-        if (err instanceof K8sNotFoundError) return null
-        throw err
-      }
-      const resolved = resolveServerOAuthSubject(server, 'consent')
-      if (!resolved) return null
-      // `resolved.crUid` seals grants written by this consent to the CR's identity:
-      // the uid is the apiserver's, unique per object, so a same-name reinstall's
-      // teardown never purges this installation's grant and its readers never see it.
-      return { namespace: config.mcpServersNamespace, ...resolved }
-    },
-  }
-
   return {
     db: { query: (text, values) => pool.query(text, values) },
     runInTransaction: work => withTransaction(work),
     recipeReader,
     secretReader,
-    mcpServerReader,
+    mcpSecretReader: mcpServerSecretReader(secretReader),
+    mcpServerReader: mcpServerOAuthReader(gateway),
     // Shared-identity mcp bootstrap: the signed Context must still be live,
     // allowlist the server and be reached by the user — the same rule the
     // authorize-URL mint applies.
     contextAccessReader: (userId, contextName, mcpServerName) =>
       userReachesContext({
+        db: pool,
         gateway,
         contextsNamespace: config.contextsNamespace,
         hostsNamespace: config.hostsNamespace,
@@ -121,10 +92,11 @@ export function buildOAuthCallbackDeps(gateway: K8sGateway): CallbackDeps {
         requireAllowlist: true,
       }),
     // Per-user mcp consent requires some Context the user reaches (directly or
-    // through an assigned agent) to still allowlist the server — the same rule
-    // the authorize-URL mint applies.
+    // through an agent of theirs or of one of their teams) to still allowlist the
+    // server — the same rule the authorize-URL mint applies.
     userServerAccessReader: (userId, mcpServerName) =>
       userHasContextEnablingMcpServer({
+        db: pool,
         gateway,
         contextsNamespace: config.contextsNamespace,
         hostsNamespace: config.hostsNamespace,

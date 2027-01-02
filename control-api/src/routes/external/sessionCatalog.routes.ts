@@ -23,7 +23,6 @@ import {
   listSessionCatalogPage,
 } from '../../services/sessionCatalog/readService.js'
 
-const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const LIMIT_PATTERN = /^[1-9][0-9]{0,2}$/
 
 type QueryValue = { ok: true; value: string | null } | { ok: false }
@@ -84,14 +83,9 @@ export function createExternalSessionCatalogRouter(deps: SessionCatalogReadDeps 
       const cursor = singleQueryValue(req, 'cursor')
       if (!cursor.ok) return invalidQuery(res, 'cursor')
 
-      const claims = (req as ExternalAuthedRequest).externalAuth!
-      // A team id that is not a UUID cannot name a team row: it grants nothing.
-      const teamId =
-        typeof claims.teamId === 'string' && CANONICAL_UUID.test(claims.teamId)
-          ? claims.teamId
-          : null
+      const userId = (req as ExternalAuthedRequest).externalAuth!.userId
       const outcome = await listSessionCatalogPage(
-        { userId: claims.userId, teamId, agent: agent.value, limit, cursor: cursor.value },
+        { userId, agent: agent.value, limit, cursor: cursor.value },
         { ...deps, log: req.log?.child({ module: 'session-catalog' }) ?? deps.log }
       )
       if (outcome.kind === 'invalid_cursor') {

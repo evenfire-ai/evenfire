@@ -67,6 +67,8 @@ const MCP_NS = config.mcpServersNamespace
 const CONTEXT = 'ctx-9'
 const RUNTIME_HOST = 'agent-host'
 // users.id is a UUID: the broker refuses any other end-user id.
+const USER = '10000000-0000-4000-8000-000000000001'
+const OTHER_USER = '10000000-0000-4000-8000-000000000002'
 const RUNTIME_USER = '3f9a1c2e-6b4d-4e8f-a1c3-5d7e9f0b2a46'
 const PRE_REGISTERED_CLIENT_ID = 'client-abc'
 const CIMD_SELF = 'https://control.example.com/api/v1/.well-known/evenfire-mcp-client'
@@ -566,7 +568,7 @@ describe('routes refuse an incoherent remote server with 409 remote_oauth_spec_i
     gateway = new MockGateway(MCP_NS)
     app = createApp(gateway as never)
     mockPoolQuery.mockReset()
-    membership(mockPoolQuery, { contexts: { 'user-1': [CONTEXT] } }, sql =>
+    membership(mockPoolQuery, { contexts: { [USER]: [CONTEXT] } }, sql =>
       Promise.resolve({
         rows: [],
         rowCount: typeof sql === 'string' && sql.includes('DELETE FROM oauth_grants') ? 1 : 0,
@@ -611,19 +613,19 @@ describe('routes refuse an incoherent remote server with 409 remote_oauth_spec_i
         .post('/api/v1/internal/mcp-oauth/authorize-url')
         .set('Authorization', `Bearer ${RPC_PROXY_TOKEN}`)
         .set('x-service-token', 'rpc-proxy')
-        .send({ mcpServerName: 'srv', userId: 'user-1' })
+        .send({ mcpServerName: 'srv', userId: USER })
       expect(res.status).toBe(409)
       expect(res.body).toEqual({ error: 'remote_oauth_spec_incoherent', reason: c.reason })
     })
 
     it(`${c.label}: authorize-url for a non-member → 403, configuration not disclosed`, async () => {
       await seed('srv', c.oauth(), c.remote?.())
-      membership(mockPoolQuery, { contexts: { 'user-2': ['ctx-other'] } })
+      membership(mockPoolQuery, { contexts: { [OTHER_USER]: ['ctx-other'] } })
       const res = await request(app)
         .post('/api/v1/internal/mcp-oauth/authorize-url')
         .set('Authorization', `Bearer ${RPC_PROXY_TOKEN}`)
         .set('x-service-token', 'rpc-proxy')
-        .send({ mcpServerName: 'srv', userId: 'user-2' })
+        .send({ mcpServerName: 'srv', userId: OTHER_USER })
       expect(res.status).toBe(403)
       expect(res.body).toEqual({ error: 'context_membership_denied' })
     })
@@ -683,7 +685,7 @@ describe('routes refuse an incoherent remote server with 409 remote_oauth_spec_i
       const state = signOAuthState(config.oauthStateHmacSecret, {
         subjectKind: 'mcp',
         mcpServerName: 'srv',
-        userId: 'user-1',
+        userId: USER,
         oauthClientId: oauth.id,
         grantKind: 'user',
         background: false,
@@ -708,7 +710,7 @@ describe('routes refuse an incoherent remote server with 409 remote_oauth_spec_i
       const state = signOAuthState(config.oauthStateHmacSecret, {
         subjectKind: 'mcp',
         mcpServerName: 'srv',
-        userId: 'user-1',
+        userId: USER,
         oauthClientId: oauth.id,
         grantKind: 'user',
         background: false,
@@ -731,7 +733,7 @@ describe('routes refuse an incoherent remote server with 409 remote_oauth_spec_i
         .delete('/api/v1/internal/mcp-oauth/grant')
         .set('Authorization', `Bearer ${RPC_PROXY_TOKEN}`)
         .set('x-service-token', 'rpc-proxy')
-        .send({ mcpServerName: 'srv', userId: 'user-1' })
+        .send({ mcpServerName: 'srv', userId: USER })
       expect(res.status).toBe(204)
       const deletes = mockPoolQuery.mock.calls.filter(
         ([sql]) => typeof sql === 'string' && sql.includes('DELETE FROM oauth_grants')
