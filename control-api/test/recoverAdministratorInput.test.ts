@@ -87,6 +87,8 @@ describe('the new password', () => {
     // A letter can come in two parts.
     const bytes = Buffer.from('pässwörter')
     expect(await read(bytes.subarray(0, 2), bytes.subarray(2))).toBe('pässwörter')
+    // A pipe is not a terminal: DEL stays in the line.
+    expect(await read(`${PASSWORD}\u007f\n`)).toBe(`${PASSWORD}\u007f`)
   })
 
   it.each([
@@ -119,15 +121,80 @@ describe('the new password', () => {
     return { input, messages, shown: () => String(messages.read() ?? '') }
   }
 
+  async function typed(
+    keys: string,
+    term: string
+  ): Promise<{ password: string; shown: string; raw: unknown[] }> {
+    const previous = process.env.TERM
+    process.env.TERM = term
+    const { input, messages, shown } = terminal()
+    try {
+      const reading = readNewPassword(input, messages)
+      input.write(keys)
+      const password = await reading
+      return {
+        password,
+        shown: shown(),
+        raw: input.setRawMode.mock.calls,
+      }
+    } finally {
+      if (previous === undefined) delete process.env.TERM
+      else process.env.TERM = previous
+    }
+  }
+
   it('is asked for at a terminal, which does not show it', async () => {
     const { input, messages, shown } = terminal()
-    const reading = readNewPassword(input, messages)
-    for (const key of `${PASSWORD}x\u007f`) input.write(key)
-    input.write('\r')
-    expect(await reading).toBe(PASSWORD)
-    // Raw, so that the terminal itself does not show the keys, and as before afterwards.
-    expect(input.setRawMode.mock.calls).toEqual([[true], [false]])
-    expect(shown()).toBe('New password (8 to 256 characters, not shown while you type): \n')
+    const previous = process.env.TERM
+    process.env.TERM = 'dumb'
+    try {
+      const reading = readNewPassword(input, messages)
+      for (const key of `${PASSWORD}x\u007f`) input.write(key)
+      input.write('\r')
+      expect(await reading).toBe(PASSWORD)
+      // Raw, so that the terminal itself does not show the keys, and as before afterwards.
+      expect(input.setRawMode.mock.calls).toEqual([[true], [false]])
+      expect(shown()).toBe('New password (8 to 256 characters, not shown while you type): \n')
+      expect(shown()).not.toContain(PASSWORD)
+    } finally {
+      if (previous === undefined) delete process.env.TERM
+      else process.env.TERM = previous
+    }
+  })
+
+  it.each([
+    ['DEL while TERM is dumb', `${PASSWORD}x\u007f\r`, 'dumb'],
+    ['Backspace', `${PASSWORD}x\b\r`, 'xterm-256color'],
+    ['DEL on an empty buffer', `\u007f${PASSWORD}\r`, 'dumb'],
+    ['Backspace on an empty buffer', `\b${PASSWORD}\r`, 'dumb'],
+    ['Ctrl+U', `wrong-password\u0015${PASSWORD}\r`, 'dumb'],
+    ['LF', `${PASSWORD}\n`, 'dumb'],
+    ['CR LF', `${PASSWORD}\r\n`, 'dumb'],
+    ['paste', `${PASSWORD}\r`, 'dumb'],
+  ] as const)('takes %s at a terminal', async (_name, keys, term) => {
+    const result = await typed(keys, term)
+    expect(result.password).toBe(PASSWORD)
+    expect(result.shown).toBe('New password (8 to 256 characters, not shown while you type): \n')
+    expect(result.shown).not.toContain(PASSWORD)
+    expect(result.raw).toEqual([[true], [false]])
+  })
+
+  it('keeps a UTF-8 password after erase of one character', async () => {
+    const previous = process.env.TERM
+    process.env.TERM = 'dumb'
+    const { input, messages, shown } = terminal()
+    try {
+      const reading = readNewPassword(input, messages)
+      const bytes = Buffer.from('pässwörterx')
+      input.write(bytes.subarray(0, 2))
+      input.write(bytes.subarray(2))
+      input.write('\u007f\r')
+      expect(await reading).toBe('pässwörter')
+      expect(shown()).toBe('New password (8 to 256 characters, not shown while you type): \n')
+    } finally {
+      if (previous === undefined) delete process.env.TERM
+      else process.env.TERM = previous
+    }
   })
 
   it('is not there when somebody stops at the terminal', async () => {

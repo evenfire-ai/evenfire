@@ -1,5 +1,3 @@
-import { createInterface } from 'node:readline'
-import { Writable } from 'node:stream'
 import { parseArgs } from 'node:util'
 import { isPlausibleEmail } from './oidc/memberEligibility.js'
 
@@ -65,23 +63,123 @@ export function parseRecoveryCall(args: string[]): RecoveryCall {
   return { deploymentId, email, reason, resetPassword: given['reset-password'] !== undefined }
 }
 
-type PasswordInput = NodeJS.ReadableStream & { isTTY?: boolean }
+type PasswordInput = NodeJS.ReadableStream & {
+  isTTY?: boolean
+  setRawMode?: (mode: boolean) => unknown
+}
 
-/** What is typed at a terminal, until Enter. Readline reads the keys, and shows them nowhere. */
+const KEY_CTRL_C = 0x03
+const KEY_CTRL_D = 0x04
+const KEY_BACKSPACE = 0x08
+const KEY_LF = 0x0a
+const KEY_CR = 0x0d
+const KEY_CTRL_U = 0x15
+const KEY_ESC = 0x1b
+const KEY_DEL = 0x7f
+
+type EscapeState = 'none' | 'esc' | 'csi' | 'ss3'
+
+function eraseLastCodePoint(text: string): string {
+  const points = [...text]
+  points.pop()
+  return points.join('')
+}
+
+function decodeUtf8(bytes: number[]): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes))
+  } catch {
+    // Read in another way it would be a password that nobody can type.
+    throw new RecoveryUsageError('the password must be UTF-8 text')
+  }
+}
+
+function utf8SequenceLength(lead: number): number {
+  if (lead < 0x80) return 1
+  if (lead >= 0xc2 && lead <= 0xdf) return 2
+  if (lead >= 0xe0 && lead <= 0xef) return 3
+  if (lead >= 0xf0 && lead <= 0xf4) return 4
+  return 0
+}
+
+/**
+ * What is typed at a terminal, until Enter. The keys stay in this process: DEL and
+ * Backspace erase, and nothing of the password is written back.
+ */
 async function readTypedLine(input: PasswordInput, messages: NodeJS.WritableStream) {
   messages.write('New password (8 to 256 characters, not shown while you type): ')
-  const nowhere = new Writable({ write: (_chunk, _encoding, done) => done() })
-  const lines = createInterface({ input, output: nowhere, terminal: true })
+  const canSetRawMode = typeof input.setRawMode === 'function'
+  if (canSetRawMode) input.setRawMode!(true)
   try {
-    return await new Promise<string>((resolve, reject) => {
-      lines.once('line', resolve)
-      // Ctrl+C or Ctrl+D.
-      lines.once('close', () => reject(new RecoveryUsageError('no password was given')))
-    })
+    return await readMaskedLine(input)
   } finally {
-    lines.close()
+    if (canSetRawMode) input.setRawMode!(false)
     messages.write('\n')
   }
+}
+
+async function readMaskedLine(input: PasswordInput): Promise<string> {
+  let password = ''
+  let pending: number[] = []
+  let escape: EscapeState = 'none'
+
+  const appendBytes = (bytes: number[]) => {
+    password += decodeUtf8(bytes)
+    if (Buffer.byteLength(password) > MAX_INPUT_BYTES) {
+      throw new RecoveryUsageError('the input is too long for a password')
+    }
+  }
+
+  for await (const chunk of input) {
+    const bytes = Buffer.from(chunk as Buffer | string)
+    for (const byte of bytes) {
+      if (escape === 'esc') {
+        if (byte === 0x5b) escape = 'csi'
+        else if (byte === 0x4f) escape = 'ss3'
+        else escape = 'none'
+        continue
+      }
+      if (escape === 'ss3') {
+        escape = 'none'
+        continue
+      }
+      if (escape === 'csi') {
+        if (byte >= 0x40 && byte <= 0x7e) escape = 'none'
+        continue
+      }
+      if (byte === KEY_ESC) {
+        if (pending.length > 0) throw new RecoveryUsageError('the password must be UTF-8 text')
+        escape = 'esc'
+        continue
+      }
+      if (byte === KEY_CTRL_C || byte === KEY_CTRL_D) {
+        throw new RecoveryUsageError('no password was given')
+      }
+      if (byte === KEY_CR || byte === KEY_LF) {
+        if (pending.length > 0) throw new RecoveryUsageError('the password must be UTF-8 text')
+        return password
+      }
+      if (byte === KEY_DEL || byte === KEY_BACKSPACE) {
+        if (pending.length > 0) throw new RecoveryUsageError('the password must be UTF-8 text')
+        password = eraseLastCodePoint(password)
+        continue
+      }
+      if (byte === KEY_CTRL_U) {
+        pending = []
+        password = ''
+        continue
+      }
+      if (byte < 0x20) continue
+      pending.push(byte)
+      const needed = utf8SequenceLength(pending[0]!)
+      if (needed === 0) throw new RecoveryUsageError('the password must be UTF-8 text')
+      if (pending.length < needed) continue
+      if (pending.length > needed) throw new RecoveryUsageError('the password must be UTF-8 text')
+      appendBytes(pending)
+      pending = []
+    }
+  }
+  throw new RecoveryUsageError('no password was given')
 }
 
 async function readOneLine(input: PasswordInput): Promise<string> {
