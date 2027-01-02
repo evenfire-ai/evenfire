@@ -195,7 +195,9 @@ fault() { # <kind> <number of the call, or its text> [signal]
 }
 
 # In a process group of its own, because Ctrl-C reaches every process of the terminal.
-OWN_GROUP='trap("INT", "DEFAULT"); trap("QUIT", "DEFAULT"); Process.setpgid(0, 0); File.write("#{ENV.fetch("STATE")}/group", $$); exec(*ARGV)'
+# SIGPIPE is restored too: bash cannot trap it when the caller ignored it, and a closed
+# reader must still end the owner command with 141.
+OWN_GROUP='trap("INT", "DEFAULT"); trap("QUIT", "DEFAULT"); trap("PIPE", "DEFAULT"); Process.setpgid(0, 0); File.write("#{ENV.fetch("STATE")}/group", $$); exec(*ARGV)'
 INPUT=''
 # begin <shell code> <arguments>: the code gets the call of the script as its arguments. It
 # closes descriptors, because Ruby and the env of Ubuntu 26.04 open closed ones again.
