@@ -13,6 +13,9 @@
 #   ./scripts/check-prereqs.sh
 #   make prereqs      # or: make doctor
 #
+# IMAGE_SOURCE=local|ghcr says where setup takes its images from (default ghcr,
+# as in the Makefile); only ghcr needs crane.
+#
 # Exit codes:
 #   0  all required prerequisites satisfied
 #   1  one or more required prerequisites missing or too old
@@ -142,6 +145,23 @@ if command -v ruby >/dev/null 2>&1; then
 else
   err "ruby     not found (renders the control-api DB migration overlay)"
   hint "ships with macOS — reinstall via 'brew install ruby'" "sudo apt-get install -y ruby"
+  MISSING=$((MISSING + 1))
+fi
+
+# ── crane (published images only) ──────────────────────────────────────
+# The release floor check reads the labels of published images with it. Images
+# built here are read with docker.
+if command -v crane >/dev/null 2>&1; then
+  ok "crane    $(crane version 2>/dev/null)"
+elif [ "${IMAGE_SOURCE:-ghcr}" = local ]; then
+  ok "crane    not needed for locally built images"
+else
+  err "crane    not found (reads the labels of the published images)"
+  hint "brew install crane" "use the curl installer below"
+  case "$K8S_ARCH" in amd64) CRANE_ARCH="x86_64" ;; *) CRANE_ARCH="$K8S_ARCH" ;; esac
+  case "$K8S_OS" in darwin) CRANE_OS="Darwin" ;; *) CRANE_OS="Linux" ;; esac
+  echo    "        one-shot, no sudo (into ~/.local/bin):"
+  echo -e "          ${BOLD}curl -fsSL https://github.com/google/go-containerregistry/releases/latest/download/go-containerregistry_${CRANE_OS}_${CRANE_ARCH}.tar.gz | tar -xz -C ~/.local/bin crane${NC}"
   MISSING=$((MISSING + 1))
 fi
 

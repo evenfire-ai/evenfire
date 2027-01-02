@@ -503,16 +503,20 @@ export async function reservePasswordPace(): Promise<void> {
   if (retryMs) denied(retryMs, 'global_pace')
 }
 
-function supportedCredential(user: PasswordUser | null): boolean {
-  if (!user || user.lifecycle_state !== 'active' || !user.password_hash) return false
+/** Whether member sign-in can verify a password against this stored hash. */
+export function isSupportedMemberPasswordHash(hash: string | null): boolean {
+  if (!hash) return false
   try {
     return (
-      /^\$2[aby]\$12\$[./A-Za-z0-9]{53}$/.test(user.password_hash) &&
-      bcrypt.getRounds(user.password_hash) === policy.bcryptCost
+      /^\$2[aby]\$12\$[./A-Za-z0-9]{53}$/.test(hash) && bcrypt.getRounds(hash) === policy.bcryptCost
     )
   } catch {
     return false
   }
+}
+
+function supportedCredential(user: PasswordUser | null): boolean {
+  return user?.lifecycle_state === 'active' && isSupportedMemberPasswordHash(user.password_hash)
 }
 
 /** Finalize exactly one settled comparison after the durable bcrypt owner was released. */

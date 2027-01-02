@@ -94,7 +94,8 @@ case "$args" in
     ;;
   exec\ *)
     sql="$(cat)"
-    if [[ "$sql" == *identity_migration* ]]; then
+    # The guard's two queries. The access lists name the same tables.
+    if [[ "$sql" == *public.identity_migration_* || "$sql" == *_identity_migration_foundation* ]]; then
       [ ! -e "$S/query-error" ] || { echo 'psql: error: connection refused' >&2; exit 2; }
       tables="$(cat "$S/tables")"
       if [[ "$sql" == *to_regclass* ]]; then
@@ -130,6 +131,7 @@ case "$args" in
   'create -f -'*)
     body="$(cat)"
     if [[ "$body" == *'"kind":"ConfigMap"'* ]]; then
+      [ ! -e "$S/floor-write-error" ] || { echo 'Error from server (Forbidden): cannot create configmaps' >&2; exit 1; }
       printf '%s' "$body" >"$S/floor.json"
       printf 'floor-written create\n' >>"$S/calls.log"
     else
@@ -139,6 +141,7 @@ case "$args" in
     fi
     ;;
   'replace -f -'*)
+    [ ! -e "$S/floor-write-error" ] || { echo 'Error from server (Conflict): the object has been modified' >&2; exit 1; }
     cat >"$S/floor.json"
     printf 'floor-written replace\n' >>"$S/calls.log"
     ;;
@@ -186,12 +189,17 @@ echo 'export DOCKER_HOST="minikube-daemon"'
 STUB
 chmod +x "$BIN"/*
 
+# The tooling of two releases: this repository's scripts, each copy with its own
+# capabilities. The file of the repository names what the current release can do,
+# so it cannot stand for either of them.
 CAPABLE_TOOLING="$TMP/capable-scripts"
 cp -R "$ROOT/deploy/scripts" "$CAPABLE_TOOLING"
 printf '{"capabilities": ["identity-foundation"]}\n' \
   >"$CAPABLE_TOOLING/control-api-release-capabilities.json"
-# The tooling of this repository today: it lacks identity-foundation.
-OLD_TOOLING="$ROOT/deploy/scripts"
+OLD_TOOLING="$TMP/old-scripts"
+cp -R "$ROOT/deploy/scripts" "$OLD_TOOLING"
+printf '{"capabilities": ["runtime-role-login"]}\n' \
+  >"$OLD_TOOLING/control-api-release-capabilities.json"
 
 image_config() {
   if [ -n "$1" ]; then
@@ -216,7 +224,7 @@ reset_state() {
 }
 
 # database <not_deployed|empty|absent|present|partial|unreadable>
-# absent is every current deployment: schema_migrations without the new schema.
+# absent is a deployment from before the new schema: schema_migrations without it.
 database() {
   rm -f "$STATE/deployed" "$STATE/query-error"
   : >"$STATE/deployed"
@@ -501,6 +509,24 @@ ruby -rjson -e '
 grep -q '^floor-written replace' "$STATE/calls.log" || fail "an existing ConfigMap was not replaced"
 pass "recording_keeps_unrelated_keys"
 
+# Nothing was unreadable here, and the schema is complete: only the write failed.
+# So it has a code of its own, next to target_unreadable and floor_not_recorded.
+for existing in none unrelated; do
+  reset_state; database present; : >"$STATE/floor-write-error"
+  [ "$existing" = none ] \
+    || printf '{"kind":"ConfigMap","data":{"deploymentId":"d-1"}}\n' >"$STATE/floor.json"
+  guard_new --record-floor
+  expect floor_write_failed 3 "a floor that cannot be written ($existing ConfigMap)"
+  no_write "a floor that cannot be written ($existing ConfigMap)"
+  grep -q 'could not write ConfigMap control-plane/control-api-release-floor' "$TMP/stderr" \
+    || fail "the failed write does not name the ConfigMap"
+  grep -q 'Error from server' "$TMP/stderr" || fail "the error of the API server is hidden"
+done
+# Without a write to do, the answers stay as they are.
+guard_new
+expect floor_missing 0 "a plain check when the floor cannot be written"
+pass "a_floor_that_cannot_be_written_has_its_own_code"
+
 # A floor that names other services only says nothing about control-api yet: the
 # database decides, as before the first record. The other entries count as ever.
 for others in gfs-controller:identity-canonical \
@@ -694,15 +720,36 @@ grep -q '^job-created' "$STATE/calls.log" || fail "the Job did not run"
 no_write "floor_is_recorded_only_after_the_verified_job: failed verification"
 pass "floor_is_recorded_only_after_the_verified_job"
 
+# unrecorded <code>: runs a migration whose Job succeeds and whose floor is then
+# not recorded for that reason. The release is not what failed.
+unrecorded() {
+  migrate "$CAPABLE_TOOLING"
+  grep -q '^job-created' "$STATE/calls.log" || fail "$1: the Job did not run"
+  grep -q 'Release floor: floor_not_crossed' "$TMP/stderr" || fail "$1: the first check did not pass"
+  [ "$RC" = 1 ] || fail "$1: a verified migration without its floor ended with $RC"
+  grep -q "the migration is applied and verified, but its release floor is not recorded ($1)" "$TMP/stderr" \
+    || fail "$1: the message does not say what is done and what is missing"
+  grep -q 'run this script again' "$TMP/stderr" || fail "$1: the message does not say what to do"
+  ! grep -q 'refused this release' "$TMP/stderr" || fail "$1: a missing floor is reported as a refused release"
+  no_write "$1 after a verified migration"
+}
 # The database stops answering between the verification and the record.
 reset_state; database absent; : >"$STATE/schema-on-job"; : >"$STATE/query-error-after-job"
 render example/control-api:new
+unrecorded target_unreadable
+# The first check reads no label, so a registry that fails shows only here.
+reset_state; database absent; : >"$STATE/schema-on-job"
+render example/control-api:unpublished
+unrecorded pin_unreadable
+grep -q 'MANIFEST_UNKNOWN: example/control-api:unpublished' "$TMP/stderr" \
+  || fail "the registry's own error is not shown"
+reset_state; database absent; : >"$STATE/schema-on-job"; : >"$STATE/floor-write-error"
+render example/control-api:new
+unrecorded floor_write_failed
+rm "$STATE/floor-write-error"
 migrate "$CAPABLE_TOOLING"
-grep -q '^job-created' "$STATE/calls.log" || fail "the Job did not run"
-grep -q 'Release floor: floor_not_crossed' "$TMP/stderr" || fail "the first check did not pass"
-[ "$RC" != 0 ] || fail "a verified migration ended as a success without its floor"
-grep -q 'refused this release: target_unreadable' "$TMP/stderr" || fail "the missing floor is not explained"
-no_write "a verified migration over a database that stopped answering"
+[ "$RC" = 0 ] && grep -q '^floor-written create' "$STATE/calls.log" \
+  || fail "the next run did not record the floor"
 
 # The Job leaves only a part of the schema.
 reset_state; database partial
@@ -713,6 +760,8 @@ grep -q '^job-created' "$STATE/calls.log" || fail "the Job did not run"
 grep -q 'the migration Job completed, but the schema is incomplete' "$TMP/stderr" \
   || fail "the incomplete schema is not explained"
 ! grep -q 'refused this release' "$TMP/stderr" || fail "the release is blamed for an incomplete schema"
+! grep -q 'the migration is applied and verified' "$TMP/stderr" \
+  || fail "an incomplete schema is reported as an applied migration"
 no_write "a migration that left the schema incomplete"
 pass "a_verified_migration_never_ends_quietly_without_its_floor"
 
@@ -740,7 +789,7 @@ reset_state; database present; write_floor control-api:identity-foundation
 render example/control-api:old
 migrate "$OLD_TOOLING"
 [ "$RC" != 0 ] || fail "a refused release ran the migration"
-grep -q 'release_below_floor' "$TMP/stderr" || fail "the refusal does not name its reason"
+grep -q 'refused this release: release_below_floor' "$TMP/stderr" || fail "the refusal does not name its reason"
 grep -q '^kubectl get configmap control-api-release-floor' "$STATE/calls.log" || fail "guard not run"
 ! grep -Eq '^(job-created|kubectl (apply|create|delete))' "$STATE/calls.log" \
   || fail "refused_run_applies_no_prerequisite_and_creates_no_job"
@@ -844,6 +893,7 @@ pass "an_unready_database_says_what_to_do"
 REPO="$TMP/repo"
 mkdir -p "$REPO"
 cp -R "$ROOT/deploy" "$ROOT/scripts" "$ROOT/Makefile" "$REPO/"
+cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
 for stubbed in require-t2-mutation-lock.sh render-profile-ui-origin-patch.sh \
   sync-external-rest-api-cors-origin.sh sync-auth-key.sh assert-rpc-proxy-edge-apply-safe.rb; do
   : >"$REPO/scripts/minikube/$stubbed"

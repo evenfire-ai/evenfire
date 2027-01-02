@@ -634,14 +634,22 @@ run_release_floor_guard() {
     "${RELEASE_IMAGE_ARGS[@]}" "$@"
 }
 
-# Refuses a release that lacks a capability the target already requires.
+# Before the migration: refuses a release that lacks a capability the target
+# already requires. With --record-floor, after the verified migration: writes the
+# floor. What goes wrong then is no refusal of the release, so the message must not
+# read as one: only the floor is missing, or the schema is incomplete
+# (floor_not_recorded), and then the release must not be rolled out.
 check_release_floor() {
   local reason
   if ! reason="$(run_release_floor_guard "$@")"; then
+    reason="${reason:-no reason reported}"
     if [ "$reason" = floor_not_recorded ]; then
       die "the migration Job completed, but the schema is incomplete, so no release floor was recorded (floor_not_recorded). Look at the Job log above, and do not roll out this release before a run of this script ends without an error"
     fi
-    die "release floor check refused this release: ${reason:-no reason reported}"
+    if [ "${1:-}" = --record-floor ]; then
+      die "the migration is applied and verified, but its release floor is not recorded ($reason). Fix the error above, then run this script again"
+    fi
+    die "release floor check refused this release: $reason"
   fi
   log "Release floor: $reason"
 }

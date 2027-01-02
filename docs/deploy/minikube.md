@@ -51,6 +51,10 @@ Ready before E2E results are interpreted.
 - **python3** (for JWT key sync)
 - **Node.js** 24.22.3 or later (Node 24 is required for Desktop and the validation harness)
 - **git**, **make**, and **ruby** (ruby renders the control-api DB migration overlay)
+- **crane** (`brew install crane`; on Linux, `make prereqs` prints the command) on a
+  cluster that runs published images, the default. The
+  [release floor check](#going-back-to-an-older-branch) reads their labels with it.
+  `make minikube-setup-local` does not need it.
 - `.env` file at project root with LLM API keys (optional — uses placeholders if missing)
 
 > Tip: run `make prereqs` (alias `make doctor`) to verify all of the above at
@@ -90,6 +94,7 @@ to it.)
 | `make minikube-setup-e2e`                                               | —             | `minikube-setup SEED_PROFILE=e2e`, then, on a ghcr cluster, builds the two unpublished E2E coordinator fixtures (`make minikube-build-e2e-fixtures`). Use this rather than `--seed-profile=e2e` alone on a ghcr cluster.                                                                                    |
 | `IMAGE_SOURCE=ghcr\|local` or `make minikube-setup-local`               | `ghcr`        | `ghcr` pulls published images and renders the `minikube-ghcr` overlay. `local` builds every image from source and renders `minikube`.                                                                                                                                                                       |
 | `MINIKUBE_IMAGE_TAG=<tag>`                                              | committed pin | Render-time override of the ghcr tag in `deploy/components/ghcr-images/kustomization.yaml`; never committed.                                                                                                                                                                                                |
+| `MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true`                              | `false`       | For installing an older release: runs that release's own database migration script. Needs `BRANCH_PROFILE_DEPLOY_DIR=<its deploy/ directory>`, `IMAGE_SOURCE=ghcr`, `MINIKUBE_IMAGE_TAG=vX.Y.Z` and `REUSE_DB=true`. Scripts up to v0.14.0 do not check the release floor; setup does, before it runs them. |
 | `SKIP_UIS=true` or `ARGS="--skip-uis"`                                  | `false`       | Skips the Control UI, Profile UI, and Desktop App image builds and the Control UI / Profile UI Deployments, by rendering `minikube-no-uis` (or `minikube-no-uis-ghcr`). Run the frontends locally with `npm run ui`.                                                                                        |
 | `ARGS="--skip-build"`                                                   | off           | Re-deploys without acquiring images (~1 min). The overlay follows the mode recorded in `deploy/minikube/.image-manifest.json`, not `IMAGE_SOURCE`. It does not change the DB default: on an existing cluster pair it with `REUSE_DB=true` unless you want the DB rebuilt too.                               |
 | `REUSE_DB=true` or `ARGS="--keep-db"`                                   | off           | Keeps the existing `control-postgres-data` volume instead of rebuilding the DB.                                                                                                                                                                                                                             |
@@ -778,12 +783,15 @@ Without `CONTROL_DB_RESET_PVC_UID` the target stops with an error.
 floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
 branch with a newer database schema, an older branch is refused with
 `release_below_floor` (or `pin_missing`): `make minikube-setup` and
-`make minikube-pre-gate-sync` refuse before they change the cluster,
+`make minikube-pre-gate-sync` refuse before they change the cluster, the setup also
+before it pulls published images,
 `make minikube-db-reset` refuses before anything is wiped,
 `make minikube-deploy-all` refuses before the overlay is applied, and
 `make minikube-deploy-service SVC=control-api` refuses before the build. A setup or
 a service deploy that builds the images itself checks them once more, before the
-wipe, the overlay or the restart.
+wipe, the overlay or the restart. A setup that is refused only then is not without
+effect: like every setup, it has already applied the CRDs of this checkout and the
+Secrets, with the keys from `.env`.
 
 `make minikube-pre-gate-sync` checks a second time, when its images are built. Until
 that check accepts them, `control-api` and `workflow-recipes` stay at 0 replicas,

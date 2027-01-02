@@ -471,6 +471,8 @@ if verb == "get" and what == "pv":
         done(code=1, error="Error from server (NotFound): " + line)
     output(volumes[names[0]] if len(names) == 1 else {"items": [volumes[n] for n in names]})
 if verb == "patch" and what == "pv":
+    if os.environ.get("MODEL_IGNORES_PATCH"):
+        done()
     spec = json.loads(args[args.index("-p") + 1])["spec"]
     volume = volumes[args[2]]
     if "claimRef" in spec:
@@ -651,6 +653,13 @@ delete_refused() { # <what the block says> <case>
 paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
 set_model 's["volumes"]["pv-new-2"]["metadata"]["labels"] = { "clerum.io/seen-empty" => "yes" }'
 delete_refused 'Own place: no' 'a volume in the place of the one in use'
+# The database stays on that storage, so its volume must outlive the claim.
+KEEP_NEW_BLOCK="$(guide_block "STOP: volume '\$PV'")"
+MODEL_IGNORES_PATCH=yes paste "$KEEP_NEW_BLOCK" || true # the line below judges it
+shows "^STOP: volume 'pv-new-2', reclaim policy: 'Delete'" 'a volume that is still deleted with its claim is not reported'
+paste "$KEEP_NEW_BLOCK" && shows '^OK: volume pv-new-2 will be kept' 'the volume with the old database is not kept'
+[ "$(model 's["volumes"].values.map { |v| v["spec"]["persistentVolumeReclaimPolicy"] }.uniq')" = Retain ] ||
+  fail 'a volume of the old directory can go with its claim'
 
 new_volume delete
 paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
@@ -691,7 +700,17 @@ paste "$START_API_BLOCK" "'<count>'=1" && shows 'successfully rolled out' 'step 
 provision-control-api-runtime-roles fixture-context fixture-context 
 provision-control-api-runtime-roles fixture-context fixture-context ' ] ||
   fail "steps 4 and 5 call the scripts with another target: $(cat "$WORK_DIR/scripts.log")"
-pass 'steps 4 and 5 of the restore guide run the scripts for the target of step 1'
+# Step 7 starts the host-context-controller last, because it can start the others.
+START_REST_BLOCK="$(guide_block "scale --replicas='<count>' deployment/workflow-recipes")"
+set_model '%w[workflow-recipes trace-maintenance-worker host-context-controller].each { |n| s["replicas"][n] = 0 }
+  s["calls"] = []'
+paste "$START_REST_BLOCK" "'<count>'=2" || fail 'step 7 does not start the services'
+[ "$(model 's["calls"].grep(/^scale --replicas=2 /).map { |c| c.split("/").last }.join(" ")')" = \
+  'workflow-recipes trace-maintenance-worker host-context-controller' ] ||
+  fail 'step 7 starts the services in another order'
+[ "$(model 's["replicas"].values_at("workflow-recipes", "trace-maintenance-worker", "host-context-controller").join(" ")')" = '2 2 2' ] ||
+  fail 'step 7 does not give the services their replica counts'
+pass 'steps 4, 5 and 7 of the restore guide run for the target of step 1, and the host-context-controller starts last'
 
 # ── the restore guide gives the GFS roles their login back ─────────────────
 # Step 6 with the real provision-gfs-db.sh over a model of the two Secrets, the
@@ -1202,6 +1221,7 @@ for line in 'CREATE ROLE fixture_role IN ROLE fixture_missing;' '\q'; do
 done
 cp -p "$GOOD/roles.sql" "$TMP/unrestorable/roles.sql"
 paste "$ROLES_BLOCK" && shows '^OK: roles restored' 'the roles were not restored'
+paste "$ROLES_BLOCK" && shows '^OK: already restored' 'a second paste of the roles does not say that they are there'
 [ "$(model 's["volumes"]["pv-new-2"]["metadata"]["labels"]["clerum.io/seen-empty"]')" = yes ] ||
   fail 'the empty volume was not labeled'
 [ "$(target_sql "SELECT count(*) FROM pg_roles WHERE rolname LIKE '%runtime' OR rolname LIKE 'gfs_controller%'")" = 5 ] ||
@@ -1228,13 +1248,26 @@ use_backup "$GOOD"
 paste "$COMPARE_BLOCK" && shows '^OK: the database matches' 'the restored database is not accepted'
 paste "$LOOK_BLOCK" && shows '0002_workflow_runs_audit_recipe_triggered_at_index *| *3' 'the restored data is not shown'
 
-paste "$DATABASE_BLOCK" || true # the lines below judge it
-shows '^STOP: the database is NOT restored' 'a database that was compared can be dropped again'
+# From here on a second paste only says that it is done, and a new terminal, which
+# does not know that, stops. Neither changes the database or the label.
+restored_database="$(target_sql 'SELECT oid FROM pg_database WHERE datname = current_database()')"
 set_model 's["volumes"]["pv-new-2"]["metadata"].delete("labels")'
+untouched() { # <what>
+  [ "$(target_sql 'SELECT oid FROM pg_database WHERE datname = current_database()')" = "$restored_database" ] &&
+    [ "$(target_sql 'SELECT count(*) FROM users')" = 3 ] || fail "$1 changed the restored database"
+  [ -z "$(model 's["volumes"]["pv-new-2"]["metadata"]["labels"]')" ] || fail "$1 labels a volume with tables as seen empty"
+}
+paste "$DATABASE_BLOCK" && shows '^OK: already restored and compared' 'a second paste does not say that the database is there'
+untouched 'a second paste of the database block'
+paste "$ROLES_BLOCK" && shows '^OK: already restored' 'a second paste does not say that the roles are there'
+untouched 'a second paste of the roles block'
+sed -i.bak -E '/^(ROLES|DB)_RESTORED=/d' "$WORK_DIR/shell"
 paste "$ROLES_BLOCK" || true # the lines below judge it
 shows '^STOP: roles NOT restored. Volume pv-new-2, tables: 3' 'a volume with tables is taken for an empty one'
-[ -z "$(model 's["volumes"]["pv-new-2"]["metadata"]["labels"]')" ] || fail 'a volume with tables is labeled as seen empty'
-[ "$(target_sql 'SELECT count(*) FROM users')" = 3 ] || fail 'the restored database was changed by a second paste'
+untouched 'the roles block in a new terminal'
+paste "$DATABASE_BLOCK" || true # the lines below judge it
+shows '^STOP: the database is NOT restored.*roles restored: no$' 'a new terminal can drop a restored database'
+untouched 'the database block in a new terminal'
 pass 'step 3 of the restore guide restores a backup, shows no account and never drops a finished restore'
 
 # ── step 6 of the restore guide, on the restored database ──────────────────

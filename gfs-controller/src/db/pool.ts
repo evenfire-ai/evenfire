@@ -21,7 +21,8 @@ function describePgError(err: unknown): string {
 }
 
 /**
- * Creates the service's pg Pool with an `error` listener attached.
+ * Creates a pg Pool with an `error` listener attached. The service has one for
+ * its requests, and the identity schema diagnostic one of its own.
  *
  * pg-pool listens for `error` on every idle client. When the backend ends an
  * idle connection (a Postgres restart sends 57P01 `terminating connection due
@@ -36,9 +37,10 @@ function describePgError(err: unknown): string {
 export function createGfsPool(
   connectionString: string,
   log: PoolErrorLog,
-  PoolClass: new (config: PoolConfig) => Pool = Pool
+  PoolClass: new (config: PoolConfig) => Pool = Pool,
+  limits: PoolConfig = {}
 ): Pool {
-  const pool = new PoolClass({ connectionString });
+  const pool = new PoolClass({ connectionString, ...limits });
   pool.on("error", (err) => {
     log(`[gfsc] pg pool discarded an idle client after a connection error: ${describePgError(err)}`);
   });

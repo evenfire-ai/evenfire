@@ -19,6 +19,10 @@ named `chatllm` you can message immediately.
 - **Node.js 24.22.3 or later** (use the Node 24 version pinned in `.nvmrc` for Desktop and the validation harness)
 - **git**, **make**, and **ruby** (ruby renders the control-api DB migration
   overlay; ships with macOS, `apt-get install ruby` on Debian/Ubuntu)
+- **crane** (`brew install crane`; on Linux, `make prereqs` prints the command).
+  The [release floor check](../deploy/minikube.md#going-back-to-an-older-branch)
+  reads the labels of the published images with it. You do not need it when you
+  build every image yourself with `make minikube-setup-local`.
 - One LLM API key. Setup picks the agent's provider automatically from
   `OPENAI_API_KEY`, `CLAUDE_API_KEY`, `ZAI_API_KEY` or `BAILIAN_API_KEY`
   (first one set wins). For any other supported provider (Gemini, Groq,

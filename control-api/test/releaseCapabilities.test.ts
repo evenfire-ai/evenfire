@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
+import { CONTROL_API_MIGRATIONS } from '../src/db.js'
+import { IDENTITY_MIGRATION_FOUNDATION_MIGRATION } from '../src/migrations/identityMigrationFoundation.js'
 
 // The image label and the tooling file state what a release can do. The release
 // floor guard reads both, and a release passes only when both have a name.
@@ -30,5 +32,16 @@ describe('control-api release capabilities', () => {
 
   it('include the runtime role logins', () => {
     expect(toolingCapabilities()).toContain('runtime-role-login')
+  })
+
+  // The guard refuses every release without the name once a database holds the
+  // schema, so a release that creates the schema has to carry it, and one that
+  // does not must not claim it.
+  it('the label and tooling file list identity-foundation exactly when the migration list contains it', () => {
+    const migrates = CONTROL_API_MIGRATIONS.some(
+      migration => migration.version === IDENTITY_MIGRATION_FOUNDATION_MIGRATION
+    )
+    expect(imageCapabilities().includes('identity-foundation')).toBe(migrates)
+    expect(toolingCapabilities().includes('identity-foundation')).toBe(migrates)
   })
 })

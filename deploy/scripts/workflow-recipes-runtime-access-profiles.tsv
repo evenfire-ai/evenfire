@@ -41,6 +41,8 @@ governed_run_attribution_bindings	none
 governed_approval_prompt_history	none
 host_heartbeats	none
 host_wake_generations	none
+identity_migration_journal	none
+identity_migration_plans	none
 infrastructure_cost_daily	none
 infrastructure_cost_daily_components	none
 infrastructure_price_snapshots	none

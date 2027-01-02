@@ -30,7 +30,8 @@
 # Install path (plan A7.43): `git archive v0.11.0 deploy` into a scratch
 # directory, then this head's `make minikube-setup IMAGE_SOURCE=ghcr
 # MINIKUBE_IMAGE_TAG=v0.11.0` with BRANCH_PROFILE_DEPLOY_DIR pointing at it, so
-# the manifests and images are the release's. v0.11.0's own full-setup.sh cannot
+# the manifests and images are the release's. So is the migration script
+# (MINIKUBE_MIGRATION_FROM_DEPLOY_TREE). v0.11.0's own full-setup.sh cannot
 # run here: it requires a branch checkout with origin/dev as an ancestor. The
 # setup applies this tree's CRDs, so the lane refuses unless they equal
 # v0.11.0's apart from descriptions.
@@ -238,7 +239,7 @@ install_release() {
   extract_release_deploy "$REPO_ROOT" "$RELEASE" "$RELEASE_TREE" || return 1
   run_logged "install-${RELEASE}" env BRANCH_PROFILE_DEPLOY_DIR="$RELEASE_TREE/deploy" \
     make minikube-setup MINIKUBE_PROFILE="$E2E_KUBECONTEXT" \
-    IMAGE_SOURCE=ghcr MINIKUBE_IMAGE_TAG="$RELEASE" || return 1
+    IMAGE_SOURCE=ghcr MINIKUBE_IMAGE_TAG="$RELEASE" MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true REUSE_DB=true || return 1
   case "$(hcc_image)" in
     *":${RELEASE}") ok "HCC runs $(hcc_image)" ;;
     *) fail "HCC runs '$(hcc_image)', expected the ${RELEASE} image"; return 1 ;;

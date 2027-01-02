@@ -69,7 +69,8 @@ DEFAULT_ALLOWED_CONTEXTS=(
   "gke_your-gcp-project_us-central1-a_example-dev"  # GKE dev
 )
 IFS=',' read -r -a EXTRA_ALLOWED <<<"${ALLOWED_CONTEXTS:-}"
-for allowed in "${DEFAULT_ALLOWED_CONTEXTS[@]}" "${EXTRA_ALLOWED[@]}"; do
+# Bash 3.2 with set -u treats an empty array as unbound.
+for allowed in "${DEFAULT_ALLOWED_CONTEXTS[@]}" ${EXTRA_ALLOWED[@]+"${EXTRA_ALLOWED[@]}"}; do
   [ -z "$allowed" ] && continue
   if [ "$CONTEXT" = "$allowed" ]; then CONTEXT_OK=1; break; fi
 done
@@ -128,32 +129,26 @@ fi
 ok "Host '${STATELESS_HOST}' present with spec.lifecycle.stateless=true (contextRef=$(echo "$NEW_JSON" | jq -r '.spec.contextRef') secretRef=$(echo "$NEW_JSON" | jq -r '.spec.secretRef'))"
 
 # ─── Step 2: control-api admin session ────────────────────────────────
-CAPI_PF_PID=""
+# shellcheck source=scripts/e2e/seed-port-forward.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/seed-port-forward.sh"
 HEADER_FILE="$(mktemp "${TMPDIR:-/tmp}/seed-stateless-headers.XXXXXX")"
 cleanup() {
-  [ -n "$CAPI_PF_PID" ] && kill "$CAPI_PF_PID" >/dev/null 2>&1 || true
+  seed_port_forward_close
   rm -f "$HEADER_FILE" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM
-
-wait_for_port() {
-  local port="$1" attempts=0
-  while [ "$attempts" -lt 30 ]; do
-    if (echo > "/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1; then return 0; fi
-    sleep 0.5; attempts=$((attempts + 1))
-  done
-  return 1
-}
+trap cleanup EXIT
+# Without `exit` the seed would go on after a signal, with its port-forward closed.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log "Starting control-api port-forward (${CONTEXT})"
-$KC -n "$CONTROL_API_NS" port-forward "svc/$CONTROL_API_SVC" \
-  "$CONTROL_API_LOCAL_PORT:8090" >/dev/null 2>&1 &
-CAPI_PF_PID=$!
-wait_for_port "$CONTROL_API_LOCAL_PORT" \
-  || die "port-forward to ${CONTROL_API_NS}/${CONTROL_API_SVC}:8090 did not come up"
+seed_port_forward_open "$CONTEXT" "$CONTROL_API_NS" "$CONTROL_API_SVC" "$CONTROL_API_LOCAL_PORT" \
+  || die "no port-forward of this seed to ${CONTROL_API_NS}/${CONTROL_API_SVC}:8090 on local port ${CONTROL_API_LOCAL_PORT}. No request was sent: whatever listens there can belong to another cluster. Free the port or set STATELESS_SEED_CAPI_LOCAL_PORT."
 CAPI_BASE="http://127.0.0.1:${CONTROL_API_LOCAL_PORT}/api/v1"
 
 : > "$HEADER_FILE"
+seed_port_forward_is_alive \
+  || die "the port-forward of this seed to ${CONTROL_API_NS}/${CONTROL_API_SVC} has ended. The administrator's password was not sent: whatever listens on local port ${CONTROL_API_LOCAL_PORT} now can belong to another cluster."
 LOGIN_RESP="$(curl -sS -w '\n%{http_code}' -D "$HEADER_FILE" \
   -X POST "$CAPI_BASE/admin/auth/login" \
   -H 'Content-Type: application/json' \

@@ -37,6 +37,15 @@ No GFS database credential ever lives in code or in a committed manifest:
 
 ## Deployment and rotation order
 
+This is the order of an upgrade. On a first install the overlay comes before the
+migrations: see the [install order](production.md#install-order).
+
+An upgrade needs the two scripts for database logins,
+`provision-control-api-runtime-roles.sh` and, with the Global File System,
+`provision-gfs-db.sh`, only if a login is missing or a release note asks for them.
+They run after the migration and before the overlay. The entrypoint in the
+next paragraph runs `provision-gfs-db.sh`.
+
 Normal dev/prod order is: migrations, runtime-role reconciliation, apply the
 central `reconcile-gfs-deploy-credentials.sh` entrypoint, then apply
 the environment overlay. This sequence does not rotate an already-valid role.

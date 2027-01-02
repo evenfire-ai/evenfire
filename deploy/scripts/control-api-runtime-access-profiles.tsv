@@ -41,6 +41,8 @@ governed_run_attribution_bindings	append
 governed_approval_prompt_history	append
 host_heartbeats	legacy_dml
 host_wake_generations	legacy_dml
+identity_migration_journal	append
+identity_migration_plans	upsert
 infrastructure_cost_daily	read
 infrastructure_cost_daily_components	read
 infrastructure_price_snapshots	read

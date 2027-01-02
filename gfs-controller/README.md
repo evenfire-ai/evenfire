@@ -101,11 +101,30 @@ reports ready when it could not verify the store — it can never serve requests
 it cannot authorize. A fresh checkout ships empty key/DSN placeholders, so gfsc
 stays not-ready until deploy provisioning populates them.
 
+## Identity schema metric
+
+Writer and reader each export `gfs_identity_schema_prepared` on `/metrics`. It
+is `1` only when `users.is_administrator` and `users.admin_authority_generation`
+exist with their type, `NOT NULL` and default, the replica's database role can
+`SELECT` both, and the check that the generation is positive is in place. Nothing
+reads these columns yet, and `/readyz` does not depend on the metric.
+
+The service reads this at start and every 30 seconds, and logs
+`[gfsc] identity_schema shape=ABSENT|PARTIAL|COMPLETE missing=...` when the
+result changes, and again on the first good read after a logged failure. While the read fails or times out, the metric is `0` and
+`[gfsc] identity_schema_read_failed code=...` is logged at most once every five
+minutes.
+
+The read has a pool of one connection of its own, with a connect timeout,
+`lock_timeout`, `statement_timeout` and a client read timeout, so it ends also
+while `users` is locked or the database does not answer. The connection is
+closed when idle, so a replica holds it only around a read.
+
 ## Testing
 
 ```bash
 npm install
-npm test   # vitest — 18 test files (authz, audit, api, db, storage, quota, auth, metrics, server, single-writer)
+npm test   # vitest (authz, audit, api, db, storage, quota, auth, metrics, server, single-writer)
 ```
 
 ## Deployment

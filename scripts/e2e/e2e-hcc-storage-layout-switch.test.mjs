@@ -409,6 +409,8 @@ test('the upgrade lane installs the release deploy tree and checks the CRDs', ()
   const install = helper('install_release')
   assert.match(install, /BRANCH_PROFILE_DEPLOY_DIR="\$RELEASE_TREE\/deploy"/)
   assert.match(install, /IMAGE_SOURCE=ghcr MINIKUBE_IMAGE_TAG="\$RELEASE"/)
+  // The release's own migration script: this tree's names tables that the release does not create.
+  assert.match(install, /MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true REUSE_DB=true/)
   assert.match(install, /STDIO_BRIDGE_IMAGE/)
   assert.match(SOURCE, /release_crds_match "\$REPO_ROOT" "\$RELEASE" \|\|/)
   // The manifest-diff refusal is gone (A7.43).

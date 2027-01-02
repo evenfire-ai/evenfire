@@ -30,6 +30,8 @@ sentinels=(
   $'workflow_authority_bindings\tappend'
   $'pr2_readiness_activations\tupsert'
   $'pr2_readiness_evidence\tupsert'
+  $'identity_migration_journal\tappend'
+  $'identity_migration_plans\tupsert'
 )
 missing_sentinels=()
 for sentinel in "${sentinels[@]}"; do

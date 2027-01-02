@@ -99,7 +99,7 @@ TEST_SERVICES := \
 # ── Prerequisites ────────────────────────────────────────────────────
 .PHONY: prereqs
 prereqs: ## Check every dependency for minikube-setup up front (Docker/minikube/kubectl/node/…) with per-platform install commands
-	@bash scripts/check-prereqs.sh
+	@IMAGE_SOURCE="$(IMAGE_SOURCE)" bash scripts/check-prereqs.sh
 
 .PHONY: doctor
 doctor: prereqs ## Alias for 'prereqs'

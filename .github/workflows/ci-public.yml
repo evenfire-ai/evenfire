@@ -74,6 +74,18 @@ jobs:
         if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         with:
           node-version-file: .nvmrc
+      # The step above is for the version steps below, and test-validate-release-version-bumps.sh
+      # pins its condition. The census needs this Node on every other event too.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !((github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')) }}
+        with:
+          node-version-file: .nvmrc
+      # Here because the ruleset requires this job, and it runs on every pull request with no path
+      # filter: a new reader of administrator identity can appear in any service.
+      - name: Test the identity authority census check
+        run: node scripts/tests/run-node-test-files.mjs scripts/tests/identity-authority-census.test.mjs
+      - name: Every reader of administrator identity must be in the census
+        run: node scripts/ci/check-identity-authority-census.mjs
       # In this job because dev's ruleset requires it, and it runs on every pull request and
       # merge group with no path filter. HEAD is a merge result. On a pull request, it merges
       # the branch into dev's tip at the time of the run. In dev's merge queue, it merges the
@@ -115,8 +127,7 @@ jobs:
       - name: Test the package install retry
         run: bash scripts/tests/test-retry-package-install.sh
       # The next three are also here because the ruleset requires this job. Their own tests pin
-      # them. They run on the runner's own Node when the pull request is not into dev. The root
-      # postinstall only sets up git hooks.
+      # them. The root postinstall only sets up git hooks.
       - name: Install the root dependencies
         run: npm ci --ignore-scripts
       - name: Test the style rules
@@ -1566,11 +1577,13 @@ jobs:
   #
   # The steps run in three jobs, split by measured step time: part 3 holds the
   # Minikube T0/T1/T2 contract alone (about 6 minutes), parts 1 and 2 the other
-  # steps in their original order (about 4 minutes each). Each part repeats the
-  # full-history checkout and setup-node. `shell-syntax-gate` alone carries the
-  # check name `Shell script syntax (bash -n)`. It runs with `if: always()`,
-  # because GitHub counts a skipped required check as passing, and fails unless
-  # every part succeeded. A new part must be added to the gate's `needs`.
+  # steps in their original order (about 4 minutes each). The rehearsal of the
+  # identity migration takes several minutes and is at the end of part 2, the
+  # shorter one of the two. Each part repeats the full-history checkout and
+  # setup-node. `shell-syntax-gate` alone carries the check name `Shell script
+  # syntax (bash -n)`. It runs with `if: always()`, because GitHub counts a
+  # skipped required check as passing, and fails unless every part succeeded. A
+  # new part must be added to the gate's `needs`.
   shell-syntax-part-1:
     name: Shell script syntax (part 1/3)
     runs-on: ubuntu-latest
@@ -1743,6 +1756,9 @@ jobs:
       - name: Test the control-api release-floor guard
         run: bash scripts/tests/test-control-api-release-floor.sh
 
+      - name: Test the identity migration client
+        run: bash scripts/tests/test-identity-migration-client.sh
+
       - name: Test the control database backup and restore drill
         run: |
           # The test uses the plain image name; without this Docker would pull it
@@ -1911,6 +1927,9 @@ jobs:
       - name: Test the seed's LLM model ensure through the admin API
         run: bash scripts/tests/test-e2e-llm-model-ensure.sh
 
+      - name: Test that the E2E seeds talk to their own port-forward only
+        run: bash scripts/tests/test-e2e-seed-port-forward.sh
+
       - name: Test the workflow-trigger E2E team helper adds the member
         run: bash scripts/tests/test-e2e-workflow-triggers-team-helper.sh
 
@@ -1922,6 +1941,9 @@ jobs:
 
       - name: Test release image promotion
         run: bash scripts/tests/test-promote-release-images.sh
+
+      - name: Test the identity migration rehearsal
+        run: bash scripts/tests/test-identity-migration-rehearsal.sh
 
   shell-syntax-part-3:
     name: Shell script syntax (part 3/3)

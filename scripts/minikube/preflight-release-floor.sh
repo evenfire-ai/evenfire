@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The release-floor check that runs before a minikube profile is changed: before
-# the CRDs and a full overlay apply, so that an older release never reaches the
-# cluster, and before a database reset, so that a refused release leaves the data
+# the CRDs, the pull of published images and a full overlay apply, so that an
+# older release never reaches the cluster or replaces the images that the profile
+# has; and before a database reset, so that a refused release leaves the data
 # intact.
 # Used by full-setup.sh, pre-gate-sync.sh, make minikube-deploy-all, make
 # minikube-db-reset and, for control-api, make minikube-deploy-service.
@@ -11,8 +12,9 @@
 # the cluster does not show the floor, or when none is recorded and the database
 # cannot be read.
 # --before database-reset: without a recorded floor nothing is checked, because the
-# reset removes the schema the guard would look at. With one it never continues
-# unchecked: a floor that cannot be read or used stops it before the wipe.
+# reset removes the schema the guard would look at. A setup that will reset the
+# database uses it before its first change as well. With a recorded floor it never
+# continues unchecked: one that cannot be read or used stops it before the wipe.
 # --before migration: like apply, but it never continues unchecked. The caller has
 # stopped the services already and starts them again only when this passes.
 # --before restart: the same, for control-api alone. Its restart repairs nothing.
