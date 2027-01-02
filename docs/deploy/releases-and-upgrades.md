@@ -2242,6 +2242,11 @@ the resource. The routes that connect or disconnect an MCP account take a token
 for any Host, and check the session but not the access to that Host. The RPC
 access token of `POST /api/v1/rpc/token` keeps working.
 
+An open recipe app sends its cookie, not the token, and its pages do not check the
+session or the access again. See the
+[security model of rpc-proxy](../../rpc-proxy/README.md#security-model) for how long
+an open app goes on after a logout or a lost access.
+
 - `POST /api/v1/rpc/resource-token` issues it, for V2 sessions only. A V1 session
   gets 403 `session_v2_required`. No Desktop App asks for it yet.
 - `CONTROL_API_RESOURCE_TOKEN_TTL_SECONDS` sets its lifetime: 120 by default,
