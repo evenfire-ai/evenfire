@@ -356,7 +356,7 @@ REALPG_GATE_ID = "control-api-migration-gate".freeze
 REALPG_SHARDS_ID = "control-api-migration".freeze
 REALPG_GATE_NAME = "Real Postgres integration (Postgres 16)".freeze
 REALPG_LABEL = "realpg-control-api".freeze
-REALPG_COUNT = 5
+REALPG_COUNT = 7
 REALPG_TEST = "Run control-api real Postgres suites (migration + GFS)".freeze
 REALPG_TEST_RUN = <<~'RUN'.freeze
   set -euo pipefail
@@ -1114,7 +1114,7 @@ mutation 'real Postgres gate without if: always()' "if is nil, want '\${{ always
 mutation 'real Postgres gate needs another job' 'want ["control-api-migration"]' control-api-migration-gate $'    needs: control-api-migration\n' $'    needs: [control-api-migration, control-api-shards]\n'
 mutation 'the real Postgres gate name on the shard job' "want exactly one job named 'Real Postgres integration (Postgres 16)'" control-api-migration 'name: Real Postgres shard (${{ matrix.shard }}/${{ strategy.job-total }})' 'name: Real Postgres integration (Postgres 16)'
 mutation 'real Postgres shards fail fast' 'strategy.fail-fast is true' control-api-migration 'fail-fast: false' 'fail-fast: true'
-mutation 'real Postgres with four shards' 'matrix.shard is [1, 2, 3, 4]' control-api-migration 'shard: [1, 2, 3, 4, 5]' 'shard: [1, 2, 3, 4]'
+mutation 'real Postgres with four shards' 'matrix.shard is [1, 2, 3, 4]' control-api-migration 'shard: [1, 2, 3, 4, 5, 6, 7]' 'shard: [1, 2, 3, 4]'
 mutation 'continue-on-error on the real Postgres shards' 'the job has continue-on-error' control-api-migration $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
 mutation 'real Postgres shards without the required flag' 'Test env.CONTROL_API_REAL_PG_REQUIRED is nil' control-api-migration $'          CONTROL_API_REAL_PG_REQUIRED: \'1\'\n          TASK106_R61_B1_DEV_SOURCE_DIR' '          TASK106_R61_B1_DEV_SOURCE_DIR'
 # shellcheck disable=SC2016 # the workflow text holds a literal $SHARD.
