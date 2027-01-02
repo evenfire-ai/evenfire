@@ -90,7 +90,7 @@ vi.mock('../../lib/workflowApprovalMediums', async importOriginal => {
 
 afterEach(cleanup)
 
-describe('linked accounts tab URL', () => {
+describe('social channels tab URL', () => {
   const openTab = (tab: string) => UserTabPage({ params: Promise.resolve({ tab }) })
 
   it('sends the old tab URL to the tab that the member page serves', async () => {
@@ -111,7 +111,7 @@ describe('linked accounts tab URL', () => {
   })
 })
 
-describe('UserDetailsPage linked accounts refresh action', () => {
+describe('UserDetailsPage social channels refresh action', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -133,7 +133,7 @@ describe('UserDetailsPage linked accounts refresh action', () => {
 
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
+    const refresh = screen.getByRole('button', { name: 'Reload social channels' })
     expect(refresh).toBeDisabled()
     finishFirstLoad({ items: [], identities: [], endedIdentities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
@@ -152,14 +152,14 @@ describe('UserDetailsPage linked accounts refresh action', () => {
     mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [], endedIdentities: [] })
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
+    const refresh = screen.getByRole('button', { name: 'Reload social channels' })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     fireEvent.click(screen.getByRole('button', { name: 'Contact' }))
-    expect(screen.queryByRole('button', { name: 'Reload linked accounts' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reload social channels' })).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Linked accounts' }))
-    const reloadedRefresh = screen.getByRole('button', { name: 'Reload linked accounts' })
+    fireEvent.click(screen.getByRole('button', { name: 'Social channels' }))
+    const reloadedRefresh = screen.getByRole('button', { name: 'Reload social channels' })
     await waitFor(() => expect(reloadedRefresh).toBeEnabled())
     fireEvent.click(reloadedRefresh)
 

@@ -76,24 +76,24 @@ export const CUI_USERS_TEAMS = {
 
 // ── Control UI — Workflow Recipes ─────────────────────────────────────────────
 export const CUI_RECIPES = {
-  INSTALL_BUTTON: 'button:has-text("Install Recipe")',
-  REFRESH_BUTTON: 'button[aria-label="Reload workflow recipes"]',
-  EMPTY_STATE: 'p:has-text("No WorkflowRecipes installed")',
+  INSTALL_BUTTON: 'button:has-text("Install Plugin")',
+  REFRESH_BUTTON: 'button[aria-label="Reload plugins"]',
+  EMPTY_STATE: '.cu-empty__explainer',
   TABLE: 'table',
   TABLE_HEADER_NAME: 'th:text-is("Name")',
   TABLE_HEADER_PHASE: 'th:text-is("Phase")',
 
   // Editor
-  EDITOR_TITLE_CREATE: 'h3:has-text("Install WorkflowRecipe")',
-  EDITOR_TITLE_EDIT: (name: string) => `h3:has-text("Edit Recipe: ${name}")`,
+  EDITOR_TITLE_CREATE: 'h3:has-text("Install Plugin")',
+  EDITOR_TITLE_EDIT: (_name: string) => 'h2:has-text("Edit Plugin")',
   EDITOR_TEXTAREA: 'textarea',
   EDITOR_CANCEL_BUTTON: "button:has-text('✕')",
   VALIDATE_BUTTON: 'button:has-text("Validate")',
   VALIDATION_PASSED: ':text("Validation passed")',
   VALIDATION_FAILED: ':text-matches("Validation failed")',
   APPLY_DEFAULTS_BUTTON: 'button:has-text("Apply Operator Defaults")',
-  DEPLOY_BUTTON: 'button:has-text("Deploy Recipe")',
-  UPDATE_BUTTON: 'button:has-text("Update Recipe")',
+  DEPLOY_BUTTON: 'button:has-text("Deploy plugin")',
+  UPDATE_BUTTON: 'button:has-text("Update plugin")',
 
   // Per-row actions
   STATUS_BUTTON: (name: string) => `tr:has-text("${name}") button:has-text("Status")`,
@@ -104,12 +104,12 @@ export const CUI_RECIPES = {
   STATUS_MODAL_HEADING: 'h3:has-text("Recipe Status")',
   STATUS_MODAL_CLOSE: 'button:has-text("Close")',
   STATUS_MODAL_LIVE_BADGE: ':text("● Live")',
-  STATUS_MODAL_WF_EXECUTION: ':text("Workflow Execution")',
+  STATUS_MODAL_WF_EXECUTION: ':text("Run Details")',
   STATUS_MODAL_STEPS_HEADING: (n: number) => `:text("Steps (${n})")`,
   STATUS_MODAL_WORKLOAD_PHASE: ':text("Workload Phase:")',
   STATUS_MODAL_RAW_JSON: 'summary:has-text("Raw JSON")',
   STATUS_MODAL_COPY_JSON: 'button:has-text("Copy JSON")',
-  STATUS_MODAL_FAILURE_TITLE: ':text("Workflow Execution Failed")',
+  STATUS_MODAL_FAILURE_TITLE: ':text("Run Failed")',
   STATUS_MODAL_DEBUG_COMMANDS: ':text("Debug commands:")',
 } as const
 

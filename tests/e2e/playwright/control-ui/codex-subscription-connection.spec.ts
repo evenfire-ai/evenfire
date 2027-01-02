@@ -74,7 +74,7 @@ test.describe('Codex subscription connection', () => {
     await hub.expectTable()
     await expect(page.getByRole('tab', { name: 'LLM' })).toBeVisible()
     await expect(page.getByRole('tab', { name: 'Connector' })).toBeVisible()
-    await expect(page.getByRole('tab', { name: 'Recipe' })).toBeVisible()
+    await expect(page.getByRole('tab', { name: 'Plugin', exact: true })).toBeVisible()
   })
 
   test('J2 authenticated deep link and legacy redirect; unauth is AuthGate', async ({ page }) => {

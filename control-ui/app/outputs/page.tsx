@@ -192,7 +192,7 @@ function OutputsPageContent() {
               {isRefreshing ? 'Agent Outputs' : `Agent Outputs (${visibleOutputsCount})`}
             </>
           }
-          subtitle="Browse generated artifacts from workflows and chat sessions."
+          subtitle="Browse generated artifacts from plugins and chat sessions."
           refreshAction={
             <button
               type="button"
@@ -236,8 +236,8 @@ function OutputsPageContent() {
                 href: CONTROL_ROUTES.agentOutputs.recipeArtifacts,
                 label:
                   activeTab === 'workflow'
-                    ? `Recipe Artifacts (${filteredWorkflowOutputs.length})`
-                    : 'Recipe Artifacts',
+                    ? `Plugin Artifacts (${filteredWorkflowOutputs.length})`
+                    : 'Plugin Artifacts',
               },
               {
                 value: 'desktop',
@@ -261,7 +261,7 @@ function OutputsPageContent() {
                       [
                         ['file', 'File'],
                         ['format', 'Format'],
-                        ['recipe', 'Recipe'],
+                        ['recipe', 'Plugin'],
                         ['run', 'Run'],
                         ['completed', 'Completed'],
                       ] as const
@@ -278,7 +278,7 @@ function OutputsPageContent() {
                 </thead>
                 <tbody>
                   {showInitialLoading ? (
-                    <TableStateRow colSpan={6} kind="loading" message="Loading recipe artifacts…" />
+                    <TableStateRow colSpan={6} kind="loading" message="Loading plugin artifacts…" />
                   ) : error && filteredWorkflowOutputs.length === 0 ? (
                     <TableStateRow colSpan={6} kind="error" message={error} />
                   ) : filteredWorkflowOutputs.length === 0 ? (
@@ -286,8 +286,8 @@ function OutputsPageContent() {
                       colSpan={6}
                       message={
                         normalizedSearch
-                          ? 'No workflow artifacts match this search.'
-                          : 'No workflow artifacts found. Run a plugin with document generation tools to see outputs here.'
+                          ? 'No plugin artifacts match this search.'
+                          : 'No plugin artifacts found. Run a plugin with document generation tools to see outputs here.'
                       }
                     />
                   ) : (
@@ -321,7 +321,7 @@ function OutputsPageContent() {
                         </td>
                         <td className="cu-table__cell-actions">
                           <RowActionsMenu
-                            ariaLabel={`Actions for workflow artifact ${output.fileName}`}
+                            ariaLabel={`Actions for plugin artifact ${output.fileName}`}
                             horizontalTrigger
                             actions={[
                               {
@@ -348,7 +348,7 @@ function OutputsPageContent() {
                         ['file', 'File'],
                         ['format', 'Format'],
                         ['size', 'Size'],
-                        ['host', 'Host'],
+                        ['host', 'Agent'],
                         ['created', 'Created'],
                       ] as const
                     ).map(([key, label]) => (

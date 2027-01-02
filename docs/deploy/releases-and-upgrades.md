@@ -1202,7 +1202,8 @@ Roll the images in this order:
 4. control-ui. Before control-api has rolled, the channel edit page cannot read
    the Slack permission and shows that it cannot verify it, and the user page
    tab **Approval DMs** (named **Linked accounts** from the release that checks
-   email links again) shows an error instead of the approval list.
+   email links again, and **Social channels** in later ones) shows an error
+   instead of the approval list.
 5. External REST API, then Profile UI. Before control-api and the External REST
    API have rolled, the Profile UI page **Social channels** shows an error
    instead of the approval list.
@@ -1667,9 +1668,9 @@ Roll the images in this order:
    rollback does not reverse the migration: there is no down migration.
 
 2. control-ui. The user page tab **Linked accounts**, named **Approval DMs**
-   before this release, needs a list that only the new control-api returns, and
-   shows an error with an older one. Roll control-ui after control-api, and roll
-   both back together.
+   before this release and **Social channels** in later ones, needs a list that
+   only the new control-api returns, and shows an error with an older one. Roll
+   control-ui after control-api, and roll both back together.
 
 For this check workflow-approval-request-reader can roll before or after them; if
 your upgrade also crosses

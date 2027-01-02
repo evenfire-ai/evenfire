@@ -1,6 +1,6 @@
 /**
  * Wire types for the remote MCP-OAuth admin endpoints consumed by the
- * "Add remote server" wizard (spec 19 §C5). These mirror EXACTLY the request
+ * "Add remote connector" wizard (spec 19 §C5). These mirror EXACTLY the request
  * and response shapes control-api's `/admin/mcp-servers/remote` routes emit
  * (control-api/src/routes/admin/remoteMcp.ts). They are the contract boundary,
  * so they live here rather than inline in the wizard component.

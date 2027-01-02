@@ -217,6 +217,33 @@ describe('SessionReplay', () => {
     expect(screen.queryByText('sensitive prompt sentinel')).not.toBeInTheDocument()
   })
 
+  it('calls the agent of the session and the verified subject by different names', async () => {
+    navigation.searchParams = new URLSearchParams({ hostRef: 'chatllm', agentSub: 'mcp-host:x' })
+    mockGetSessions.mockResolvedValue({
+      sessions: [SESSION],
+      nextCursor: null,
+      capturedHighWatermark: '10',
+    })
+    render(<SessionReplay />)
+
+    const cell = (await screen.findByText('Chat agent')).closest('td')
+    expect(cell).toHaveAttribute('data-label', 'Acting agent')
+    expect(screen.getByLabelText('Active trace filters')).toHaveTextContent(
+      'Agent: chatllmAgent subject: mcp-host:x'
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Filter Acting agent' }))
+    const actingAgent = screen.getByRole('dialog', { name: 'Acting agent filters' })
+    expect(within(actingAgent).getByRole('textbox', { name: 'Agent subject' })).toHaveValue(
+      'mcp-host:x'
+    )
+    expect(within(actingAgent).queryByRole('textbox', { name: 'Agent' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Filter Session' }))
+    const session = screen.getByRole('dialog', { name: 'Session filters' })
+    expect(within(session).getByRole('textbox', { name: 'Agent' })).toHaveValue('chatllm')
+  })
+
   it('sends restored URL filters to the server instead of filtering loaded rows', async () => {
     navigation.searchParams = new URLSearchParams({
       window: '7d',

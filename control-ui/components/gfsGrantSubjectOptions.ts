@@ -6,6 +6,7 @@ import type {
   WorkflowRecipeResource,
 } from '@lib/api'
 import type {
+  GfsAccessSubjectKind,
   GfsBulkSubjectInput,
   GfsGrantSubjectOption,
   GfsGrantSubjectType,
@@ -23,15 +24,19 @@ function hostLifecycleLabel(host: HostResource): 'Stateful' | 'Stateless' {
   return host.spec?.lifecycle?.stateless === true ? 'Stateless' : 'Stateful'
 }
 
+export function gfsSubjectKind(subject: GfsSubjectInput): GfsAccessSubjectKind {
+  if (subject.type !== 'host') return subject.type
+  return subject.id?.startsWith('3rd:') ? 'workflow' : 'agent'
+}
+
 export function gfsGrantSubjectFieldLabel(subjectType: GfsGrantSubjectType): string {
   if (subjectType === 'team') return 'Team'
   if (subjectType === 'firstPartyAgent') return 'First-party agent'
-  if (subjectType === 'workflowPlugin') return 'Workflow / plugin'
+  if (subjectType === 'workflowPlugin') return 'Plugin'
   return 'User'
 }
 
 export function gfsGrantSubjectSearchPlaceholder(subjectType: GfsGrantSubjectType): string {
-  if (subjectType === 'workflowPlugin') return 'Search workflows or plugins...'
   return `Search ${gfsGrantSubjectFieldLabel(subjectType).toLowerCase()}s...`
 }
 
@@ -57,6 +62,7 @@ export function buildGfsGrantSubjectOptions(input: {
       label: userLabel(user),
       description: user.email,
       badge: 'User',
+      kind: 'user',
       subject: { type: 'user', id: user.id },
     }))
   }
@@ -67,6 +73,7 @@ export function buildGfsGrantSubjectOptions(input: {
       label: teamLabel(team),
       description: `${team.memberCount} ${team.memberCount === 1 ? 'member' : 'members'}`,
       badge: 'Team',
+      kind: 'team',
       subject: { type: 'team', id: team.id },
     }))
   }
@@ -82,8 +89,9 @@ export function buildGfsGrantSubjectOptions(input: {
           value: `host:${id}`,
           id,
           label: `${name} (${lifecycle})`,
-          description: `${namespace} · ${lifecycle.toLowerCase()} first-party MCP host`,
+          description: `${namespace} · ${lifecycle.toLowerCase()} first-party agent`,
           badge: 'Agent',
+          kind: 'agent',
           subject: { type: 'host', id },
         },
       ]
@@ -101,7 +109,8 @@ export function buildGfsGrantSubjectOptions(input: {
           id,
           label: name,
           description: namespace,
-          badge: 'Workflow',
+          badge: 'Plugin',
+          kind: 'workflow',
           subject: { type: 'host', id },
         },
       ]

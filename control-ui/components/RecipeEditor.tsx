@@ -89,13 +89,13 @@ function checkPolicyL1(parsed: { spec?: unknown } | null): ServerValidationError
       field: 'spec.security.allowContextRef',
       rule: 'agenticWorkflowContextRefBlocked',
       message:
-        `This agentic recipe references the shared connector scope "${ctxRef}". ` +
+        `This agentic plugin references the shared connector scope "${ctxRef}". ` +
         `Choose one of two paths:\n` +
         `  • Option A — opt in to sharing: add \`"security": { "allowContextRef": true }\` to spec, ` +
         `and ensure a WorkflowRecipePolicy with \`allowContextRef: true\` exists in the target namespace.\n` +
         `  • Option B — keep it private: remove \`spec.contextRef\` entirely. ` +
-        `WRC will auto-create a private connector scope for this recipe, ` +
-        `with no first-party server sharing and no policy required.`,
+        `The plugin controller will auto-create a private connector scope for this plugin, ` +
+        `with no first-party connector sharing and no policy required.`,
     }
   }
   return null
@@ -183,7 +183,7 @@ function readRecipeGrantAnnotations(
     if (alias) {
       return {
         key: '',
-        conflict: `Stored grant annotations disagree for Grok: ${CODEX_CONNECTION_REF_ANNOTATION} must be empty on a Grok recipe. Choose a Grok grant to replace them.`,
+        conflict: `Stored grant annotations disagree for Grok: ${CODEX_CONNECTION_REF_ANNOTATION} must be empty on a Grok plugin. Choose a Grok grant to replace them.`,
       }
     }
     return { key: normalizedGrantKey(canonical), conflict: '' }
@@ -196,14 +196,14 @@ function readRecipeGrantAnnotations(
 // only surface on stale or concurrent state; each maps to an actionable message.
 const RECIPE_GRANT_RULE_MESSAGES: Record<string, string> = {
   subscriptionAnnotationsDisagree: `Subscription grant annotations disagree (${CODEX_CONNECTION_REF_ANNOTATION} and ${SUBSCRIPTION_CONNECTION_REF_ANNOTATION}). Choose the grant again to replace them.`,
-  codexRecipeGrantRequired: 'Codex subscription recipes must choose an existing ChatGPT grant.',
-  grokRecipeGrantRequired: 'Grok subscription recipes must choose an existing Grok grant.',
+  codexRecipeGrantRequired: 'Codex subscription plugins must choose an existing ChatGPT grant.',
+  grokRecipeGrantRequired: 'Grok subscription plugins must choose an existing Grok grant.',
   codexRecipeGrantInvalid:
     'The selected key is not a valid ChatGPT grant. Choose an existing ChatGPT grant.',
   grokRecipeGrantInvalid:
     'The selected key is not a valid Grok grant. Choose an existing Grok grant.',
   providerChangeRequiresGrant:
-    'This change switches the recipe to a different subscription provider. Choose a grant for the new provider before saving.',
+    'This change switches the plugin to a different subscription provider. Choose a grant for the new provider before saving.',
 }
 
 function withRecipeGrantRuleMessages(errors: ServerValidationError[]): ServerValidationError[] {
@@ -327,11 +327,11 @@ function applyWorkflowWorkloadEgress(
   }
   const spec = parsed.spec ?? parsed
   if (!Array.isArray(spec.workloads)) {
-    throw new Error('Recipe manifest has no spec.workloads array')
+    throw new Error('Plugin manifest has no spec.workloads array')
   }
   const workload = spec.workloads[workloadIndex]
   if (!workload || typeof workload !== 'object') {
-    throw new Error(`Recipe workload at index ${workloadIndex} is not editable`)
+    throw new Error(`Plugin workload at index ${workloadIndex} is not editable`)
   }
   const nextWorkload = { ...(workload as Record<string, unknown>) }
   if (bindings && bindings.length > 0) {
@@ -424,7 +424,7 @@ const TEMPLATES: RecipeTemplate[] = [
     ),
   },
   {
-    label: 'Agentic Workflow (PDF Report)',
+    label: 'Agentic Plugin (PDF Report)',
     json: JSON.stringify(
       {
         apiVersion: 'clerum.io/v1alpha1',
@@ -503,7 +503,7 @@ const TEMPLATES: RecipeTemplate[] = [
     ),
   },
   {
-    label: 'Agentic Workflow (Codex Subscription)',
+    label: 'Agentic Plugin (Codex Subscription)',
     json: JSON.stringify(
       {
         apiVersion: 'clerum.io/v1alpha1',
@@ -1363,7 +1363,7 @@ const EDITOR_STEP_DETAILS = [
   {
     description: 'Paste or edit the manifest',
     title: 'Plugin manifest',
-    subtitle: 'Paste or edit the WorkflowRecipe JSON and approval settings.',
+    subtitle: 'Paste or edit the plugin JSON and approval settings.',
   },
   {
     description: 'Policy, secrets, and egress',
@@ -2154,7 +2154,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
           // panel switches to live-save semantics and keeps selections visible.
           setCurrentInitial(created)
           setAccessInlineError(
-            `Recipe created but workflow access could not be saved: ${
+            `Plugin created, but its access could not be saved: ${
               e instanceof Error ? e.message : String(e)
             }`
           )
@@ -2365,7 +2365,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
                       fontWeight: 600,
                     }}
                   >
-                    Recipe JSON (WorkflowRecipe manifest)
+                    Plugin JSON (WorkflowRecipe manifest)
                   </label>
                   <CopyButton text={jsonInput} label="Copy" />
                 </div>
@@ -2374,7 +2374,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
                     Templates:
                   </span>
                   <select
-                    aria-label="Load recipe template"
+                    aria-label="Load plugin template"
                     defaultValue=""
                     onChange={e => {
                       const tpl = visibleTemplates.find(t => t.label === e.target.value)
@@ -2410,7 +2410,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
               </div>
               <textarea
                 className="cu-recipe-manifest-editor__textarea"
-                aria-label="Recipe JSON (WorkflowRecipe manifest)"
+                aria-label="Plugin JSON (WorkflowRecipe manifest)"
                 value={jsonInput}
                 onChange={e => {
                   setJsonInput(e.target.value)
@@ -2608,7 +2608,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
             </div>
             {enrichment.diffs.length === 0 ? (
               <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
-                No changes — recipe already satisfies all operator defaults.
+                No changes — plugin already satisfies all operator defaults.
               </p>
             ) : (
               <ul style={{ margin: 0, paddingLeft: 18 }}>
@@ -2680,7 +2680,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
                     lineHeight: 1.45,
                   }}
                 >
-                  These credential values are not stored from the recipe editor. Deploy the recipe
+                  These credential values are not stored from the plugin editor. Deploy the plugin
                   with pending secrets, then add or rotate the real values from Secrets.
                 </div>
                 {detectedSecrets.map(secret => (
@@ -2828,7 +2828,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
             ) : null}
             <div style={{ fontWeight: 700, marginBottom: 8 }}>ChatGPT grant</div>
             <p style={{ margin: '0 0 10px', color: 'var(--cu-text-muted)' }}>
-              Choose an existing ChatGPT grant. The recipe stores it as{' '}
+              Choose an existing ChatGPT grant. The plugin stores it as{' '}
               <code>clerum.io/codex-connection-ref</code> and{' '}
               <code>clerum.io/subscription-connection-ref</code>.
             </p>
@@ -2880,7 +2880,7 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
             ) : null}
             <div style={{ fontWeight: 700, marginBottom: 8 }}>Grok grant</div>
             <p style={{ margin: '0 0 10px', color: 'var(--cu-text-muted)' }}>
-              Choose an existing Grok grant. The recipe stores it as{' '}
+              Choose an existing Grok grant. The plugin stores it as{' '}
               <code>clerum.io/subscription-connection-ref</code> only.
             </p>
             <LlmSecretSelect
@@ -2964,12 +2964,12 @@ export function RecipeEditor({ initial, onSaved, onCancel, pageHeader }: Props) 
                 className="cu-recipe-access-warning"
               >
                 <div style={{ fontWeight: 700, marginBottom: 2 }}>
-                  No trigger access — recipe will not appear in any Desktop App
+                  No trigger access — plugin will not appear in any Desktop App
                 </div>
                 <div className="cu-recipe-access-warning__copy">
-                  Deploy will succeed, but end users can&apos;t trigger this workflow until you add
-                  a trigger user or trigger team in the access panel above. You can add access later
-                  from the recipes list.
+                  Deploy will succeed, but end users can&apos;t trigger this plugin until you add a
+                  trigger user or trigger team in the access panel above. You can add access later
+                  from the plugins list.
                 </div>
               </div>
             )}

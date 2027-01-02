@@ -210,7 +210,7 @@ function RegistryEntryDetailContent() {
         <button
           type="button"
           className="cu-btn cu-btn--primary cu-btn--sm"
-          aria-label={`Install ${row.label.toLowerCase()}`}
+          aria-label={`Install (${row.label.toLowerCase()})`}
           onClick={() => slotActions.install(entry, row.scope)}
         >
           Install
@@ -527,7 +527,7 @@ function RegistryEntryDetailContent() {
                 <section className="cu-marketplace-detail__section">
                   <h3 className="cu-marketplace-detail__section-title">Container images</h3>
                   <p className="cu-marketplace-detail__hint">
-                    Images this recipe pulls at install time. Verify each is publicly pullable
+                    Images this plugin pulls at install time. Verify each is publicly pullable
                     before installing.
                   </p>
                   <ul className="cu-marketplace-detail__image-list">
@@ -557,7 +557,7 @@ function RegistryEntryDetailContent() {
                 <section className="cu-marketplace-detail__section">
                   <details className="cu-marketplace-detail__details">
                     <summary className="cu-marketplace-detail__summary-trigger">
-                      <strong>Recipe YAML</strong>{' '}
+                      <strong>Plugin YAML</strong>{' '}
                       <span className="cu-muted">(click to expand)</span>
                     </summary>
                     <pre className="cu-marketplace-detail__code">{recipeYaml}</pre>
@@ -576,7 +576,7 @@ function RegistryEntryDetailContent() {
 
 function labelForType(t: string): string {
   if (t === 'mcp-server') return 'Connector'
-  if (t === 'recipe') return 'Recipe'
+  if (t === 'recipe') return 'Plugin'
   if (t === 'llm-hook') return 'Guardrail hook'
   return t
 }

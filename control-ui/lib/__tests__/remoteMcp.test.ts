@@ -434,6 +434,9 @@ describe('mapRemoteDiscoverError', () => {
     const copy = mapRemoteDiscoverError(apiErrorFrom(DROPBOX_DISCOVER_FAILURE))
     expect(copy).toMatch(/token endpoint is not on the issuer's domain/i)
     expect(copy).toMatch(/RFC 9207/)
+    // "connector" is only what the admin installs, never the platform doing the checking.
+    expect(copy.match(/connector/g)).toHaveLength(1)
+    expect(copy).toMatch(/this connector cannot be installed/)
   })
 
   it('maps an issuer without a registrable domain to its own copy', () => {
@@ -551,7 +554,7 @@ describe('mapRemoteInstallError', () => {
 
   it('maps a per-server client_id conflict to "register a separate client"', () => {
     const copy = mapRemoteInstallError(apiErrorFrom(CLIENT_ID_IN_USE_FAILURE))
-    expect(copy).toMatch(/another remote server/i)
+    expect(copy).toMatch(/another remote connector/i)
     expect(copy).toMatch(/separate OAuth client/i)
   })
 

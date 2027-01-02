@@ -190,15 +190,15 @@ const REMOTE_OAUTH_NOT_INSTALLABLE_HINTS: Readonly<Record<string, string>> = {
     'control-api did not say whether this entry can be installed. Update control-api to a version that supports Marketplace remote OAuth connectors, then try again.',
   malformed_response:
     'control-api returned this entry in a shape this console cannot read. Check that control-api and Control UI are on matching versions.',
-  not_mcp_server: `${REPORT_TO_CURATOR} The entry is not an MCP server.`,
-  not_remote_server: `${REPORT_TO_CURATOR} The entry is not a remote MCP server.`,
+  not_mcp_server: `${REPORT_TO_CURATOR} The entry is not a connector.`,
+  not_remote_server: `${REPORT_TO_CURATOR} The entry is not a remote connector.`,
   oauth_block_missing: `${REPORT_TO_CURATOR} The entry has no OAuth configuration.`,
-  oauth_source_not_remote: `${REPORT_TO_CURATOR} The entry's OAuth configuration is not for a remote server.`,
+  oauth_source_not_remote: `${REPORT_TO_CURATOR} The entry's OAuth configuration is not for a remote connector.`,
   oauth_provider_not_allowed: `${REPORT_TO_CURATOR} The entry names a built-in OAuth provider, which a remote connector cannot use.`,
   remote_endpoint_missing: `${REPORT_TO_CURATOR} The entry lists no server URL.`,
   remote_endpoint_not_https: `${REPORT_TO_CURATOR} The entry's server URL does not use HTTPS.`,
   remote_endpoint_invalid: `${REPORT_TO_CURATOR} The entry's server URL is not valid.`,
-  allowed_grant_scopes_invalid: `${REPORT_TO_CURATOR} The entry's install slots (per user, per context) are missing or invalid.`,
+  allowed_grant_scopes_invalid: `${REPORT_TO_CURATOR} The entry's install slots (per user, shared account) are missing or invalid.`,
   scopes_invalid: `${REPORT_TO_CURATOR} The entry's OAuth scopes are invalid.`,
   authorization_server_hint_invalid: `${REPORT_TO_CURATOR} The entry's authorization server hint is invalid.`,
   expected_registration_invalid: `${REPORT_TO_CURATOR} The entry does not say how its OAuth client is registered.`,
@@ -484,7 +484,8 @@ export function referenceSecretIssue(
   if (!clientIdKey || !clientSecretKey) return 'Name the Client ID key and the Client Secret key.'
 
   const match = secrets.find(secret => secret.name === secretName)
-  if (!match) return `Secret "${secretName}" was not found in the MCP servers namespace.`
+  if (!match)
+    return `Secret "${secretName}" was not found in the connectors namespace (mcp-server by default).`
 
   const keySet = new Set(match.keys)
   const missing = [clientIdKey, clientSecretKey].filter(key => !keySet.has(key))

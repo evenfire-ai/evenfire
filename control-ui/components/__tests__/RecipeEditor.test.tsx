@@ -357,7 +357,7 @@ describe('RecipeEditor — render', () => {
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
 
     for (const label of [
-      'Agentic Workflow (PDF Report)',
+      'Agentic Plugin (PDF Report)',
       'Layer 3A Snippet Hybrid Agentic',
       'Competitive Intel Report (PDF)',
       'Market Data Dashboard (Excel)',
@@ -397,7 +397,7 @@ describe('RecipeEditor — render', () => {
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
 
     for (const label of [
-      'Agentic Workflow (PDF Report)',
+      'Agentic Plugin (PDF Report)',
       'Agentic Workload Template Resolution',
       'Layer 3A Snippet Direct DB',
       'Layer 3A Snippet Hybrid Agentic',
@@ -447,7 +447,7 @@ describe('RecipeEditor — render', () => {
 
     for (const label of [
       'MongoDB MCP Stack (Workload)',
-      'Agentic Workflow (PDF Report)',
+      'Agentic Plugin (PDF Report)',
       'Agentic Workload Template Resolution',
       'Layer 3A Snippet Direct DB',
       'Layer 3A Snippet Hybrid Agentic',
@@ -638,7 +638,9 @@ describe('RecipeEditor — validation flow', () => {
     expect(screen.getByText('Blocking errors')).toBeInTheDocument()
     expect(screen.getByText('Informational notes')).toBeInTheDocument()
     expect(screen.getByText(/env name looks sensitive/)).toBeInTheDocument()
-    expect(screen.getByText(/WRC will auto-create a private connector scope/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/the plugin controller will auto-create a private connector scope/)
+    ).toBeInTheDocument()
   })
 
   it('blocks reserved WorkflowRecipe secret names and invalid secret keys during validation', () => {
@@ -936,7 +938,7 @@ describe('RecipeEditor — deploy flow', () => {
     expect(await screen.findByText(/Configuration & Secrets/)).toBeInTheDocument()
     expect(screen.getByText('coingecko-api')).toBeInTheDocument()
     expect(screen.getByText('coingecko_api_key')).toBeInTheDocument()
-    expect(screen.getByText(/Deploy the recipe with pending secrets/)).toBeInTheDocument()
+    expect(screen.getByText(/Deploy the plugin with pending secrets/)).toBeInTheDocument()
     expect(screen.getAllByText('Pending secret value')).toHaveLength(1)
     expect(
       screen.queryByPlaceholderText('Enter value for coingecko_api_key')
@@ -1793,7 +1795,7 @@ describe('RecipeEditor — grants in editor', () => {
     )
     render(<RecipeEditor onSaved={vi.fn()} onCancel={vi.fn()} />)
     fireEvent.change(screen.getByRole('combobox'), {
-      target: { value: 'Agentic Workflow (Codex Subscription)' },
+      target: { value: 'Agentic Plugin (Codex Subscription)' },
     })
     reviewAndProceedToDeploy()
     expect(await screen.findByText('Could not load ChatGPT subscriptions')).toBeInTheDocument()
@@ -1805,7 +1807,7 @@ describe('RecipeEditor — grants in editor', () => {
     )
     render(<RecipeEditor onSaved={vi.fn()} onCancel={vi.fn()} />)
     fireEvent.change(screen.getByRole('combobox'), {
-      target: { value: 'Agentic Workflow (Codex Subscription)' },
+      target: { value: 'Agentic Plugin (Codex Subscription)' },
     })
     reviewAndProceedToDeploy()
     await screen.findByTestId('codex-recipe-grant')
@@ -1817,7 +1819,7 @@ describe('RecipeEditor — grants in editor', () => {
     const onSaved = vi.fn()
     render(<RecipeEditor onSaved={onSaved} onCancel={vi.fn()} />)
     fireEvent.change(screen.getByRole('combobox'), {
-      target: { value: 'Agentic Workflow (Codex Subscription)' },
+      target: { value: 'Agentic Plugin (Codex Subscription)' },
     })
     reviewAndProceedToDeploy()
     fireEvent.click(await screen.findByRole('button', { name: 'ChatGPT grant' }))
@@ -1899,7 +1901,7 @@ describe('RecipeEditor — grants in editor', () => {
   it('blocks a Codex recipe that has not chosen a ChatGPT grant', async () => {
     render(<RecipeEditor onSaved={vi.fn()} onCancel={vi.fn()} />)
     fireEvent.change(screen.getByRole('combobox'), {
-      target: { value: 'Agentic Workflow (Codex Subscription)' },
+      target: { value: 'Agentic Plugin (Codex Subscription)' },
     })
     reviewAndProceedToDeploy()
     fireEvent.click(await screen.findByText('Deploy plugin'))

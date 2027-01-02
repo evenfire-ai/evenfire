@@ -46,7 +46,7 @@ function EditConnectorSecretContent() {
     (serverQueryValues.length !== 1 ||
       !requestedServer ||
       requestedServer !== requestedServer.trim())
-      ? 'Choose exactly one connector from this Secret. The server link is invalid.'
+      ? 'Choose exactly one connector from this Secret. The connector link is invalid.'
       : ''
 
   const [servers, setServers] = useState<McpServerResource[] | null>(null)

@@ -1646,7 +1646,7 @@ This is the canonical operator path. Open `/registry`, find the recipe, click **
 1. **INPUT** — pre-filled JSON in the editor (Install flow auto-loads the registry entry's YAML).
 2. **VALIDATE** — client-side JSON parse → schema check → security compliance (`runAsUser ≥ 1`, capability allowlist).
 3. **DEFAULTS** — optional **Apply Operator Defaults** (resource limits, namespace assignment by `transport`, pull secrets).
-4. **CONFIRM** — **Deploy Recipe**.
+4. **CONFIRM** — **Deploy plugin**.
 
 Same UI handles in-place edits (`/workflow-recipes/[ns]/[name]?edit=1`), uninstalls (recipe detail → kebab → **Uninstall**), Secrets management (recipe detail → **Secrets** tab, or `/secrets/recipe`), and access grants (recipe detail → **Members** tab).
 
@@ -1888,7 +1888,7 @@ For each Secret in the inventory, your description MUST answer these five questi
 2. **WHY** — Which workload / endpoint breaks if it's missing?
 3. **WHERE** — How does the operator obtain each value? (Provider settings page URL, or "operator invents this", or "use `openssl rand -hex 32`".)
 4. **REGISTER** — Is there a URL or value the operator must register at the provider's end? Spell it out, with `<control-api-host>` as the only placeholder.
-5. **HOW** — The exact Secret name + key names the operator should enter in the Control UI's **Secrets → Create (recipe scope)** form (or, equivalently, an explicit `kubectl create secret generic …` for CI / scripted installs).
+5. **HOW** — The exact Secret name + key names the operator should enter in the Control UI's **Secrets → Plugin → Add plugin secret** form (or, equivalently, an explicit `kubectl create secret generic …` for CI / scripted installs).
 
 A description that skips any of (1)–(5) for any Secret is incomplete and will leave the operator stuck.
 

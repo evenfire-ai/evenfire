@@ -88,11 +88,11 @@ For the full state machine and every failure branch, see
 **Marketplace → Connectors** lists the MCP servers in the catalog. Pick one and
 press **Install**.
 
-| Field           | Notes                                                                                             |
-| --------------- | ------------------------------------------------------------------------------------------------- |
-| **Server name** | Under **Configuration**. Optional. Left blank, it is generated from the entry name and version.   |
-| **Credentials** | Only if the entry declares them. Fill in **all** fields or **none** (empty installs it pending).  |
-| **Egress**      | Review the external hosts the connector needs. Default-deny networking means unlisted hosts fail. |
+| Field              | Notes                                                                                             |
+| ------------------ | ------------------------------------------------------------------------------------------------- |
+| **Connector name** | Under **Configuration**. Optional. Left blank, it is generated from the entry name and version.   |
+| **Credentials**    | Only if the entry declares them. Fill in **all** fields or **none** (empty installs it pending).  |
+| **Egress**         | Review the external hosts the connector needs. Default-deny networking means unlisted hosts fail. |
 
 The install runs as a server-side saga: it creates the `McpServer` with its own
 private access scope and rolls back the Secrets and `McpServer` it created if a

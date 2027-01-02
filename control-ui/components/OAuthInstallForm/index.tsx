@@ -589,7 +589,7 @@ export function OAuthInstallForm({
                       <Field
                         htmlFor="oauth-ref-secret"
                         label="Existing Secret"
-                        description="An existing Secret in the MCP servers namespace."
+                        description="An existing Secret in the connectors namespace (mcp-server by default)."
                         required
                       >
                         <SelectInput
@@ -650,7 +650,7 @@ export function OAuthInstallForm({
               <Field
                 htmlFor="oauth-grant-scope"
                 label="Grant type"
-                description="user: a token per end user. context: one shared identity."
+                description="Per user: each user authorizes their own account. Shared account: everyone who uses an agent shares one, authorized once per agent, or once for all agents that share one connector set."
               >
                 <SelectInput
                   id="oauth-grant-scope"
@@ -658,7 +658,7 @@ export function OAuthInstallForm({
                   onChange={event => setGrantScope(event.target.value as OAuthGrantScope)}
                 >
                   <option value="user">Per user</option>
-                  <option value="context">Shared (context)</option>
+                  <option value="context">Shared account</option>
                 </SelectInput>
               </Field>
 

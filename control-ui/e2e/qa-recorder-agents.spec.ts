@@ -33,9 +33,9 @@ test.describe('optional QA recorder: Control UI agents', () => {
 
     // List shell: HostTable's TablePanelHeader subtitle is a stable marker that
     // renders regardless of row count (initial load, populated, or empty).
-    await expect(
-      page.getByText('Manage available agents and their host mappings.', { exact: true })
-    ).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByText('Manage available agents.', { exact: true })).toBeVisible({
+      timeout: 20_000,
+    })
 
     // Wait for either a clickable host row or the empty state. HostTable renders
     // exactly one of these branches (never both), so .or() is safe here. During
@@ -48,21 +48,12 @@ test.describe('optional QA recorder: Control UI agents', () => {
     const rowCount = await page.locator('tr.cu-table__row--clickable').count()
     if (rowCount > 0) {
       const firstRow = page.locator('tr.cu-table__row--clickable').first()
-      const ariaLabel = (await firstRow.getAttribute('aria-label')) || ''
-      const hostName = ariaLabel.replace(/^Open agent\s+/i, '').trim()
 
-      // Open the detail page via the row's name link button.
-      if (hostName) {
-        await firstRow.getByRole('button', { name: hostName, exact: true }).click()
-        await expect(
-          page.getByRole('heading', { name: `Agent: ${hostName}`, exact: true })
-        ).toBeVisible({ timeout: 20_000 })
-      } else {
-        await firstRow.click()
-        await expect(page.getByRole('heading', { name: /^Agent:/ })).toBeVisible({
-          timeout: 20_000,
-        })
-      }
+      // The whole row opens the detail page; the heading shows the display name.
+      await firstRow.click()
+      await expect(page.getByRole('heading', { name: /^Agent:/ })).toBeVisible({
+        timeout: 20_000,
+      })
 
       // Detail shell: the tablist and at least one tab heading render.
       await expect(page.getByRole('tablist', { name: 'Agent sections' })).toBeVisible({

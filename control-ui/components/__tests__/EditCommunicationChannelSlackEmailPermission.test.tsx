@@ -53,9 +53,9 @@ const RUNBOOK_URL =
 const BASE_SUBTITLE = 'Conversations are connected from Profile UI and can be removed here.'
 const SLACK_SUBTITLE =
   'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
-const BASE_DELETE_MESSAGE = 'Delete this confirmed conversation from the communication channel?'
+const BASE_DELETE_MESSAGE = 'Delete this confirmed conversation from the external channel?'
 const SLACK_DELETE_MESSAGE =
-  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
+  'Delete this confirmed conversation from the external channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
 
 type ChannelSpec = Record<string, unknown>
 
@@ -168,7 +168,7 @@ async function renderLoadedPage() {
 }
 
 function selectProvider(name: string) {
-  fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+  fireEvent.click(screen.getByRole('button', { name: 'External channel provider' }))
   fireEvent.click(screen.getByRole('option', { name }))
 }
 

@@ -122,7 +122,7 @@ function catalogQuery(entry: RegistryEntry, scope: 'user' | 'context', extra = '
 }
 
 const urlField = () => screen.getByLabelText(/Remote server URL/) as HTMLInputElement
-const nameField = () => screen.getByLabelText(/Server name/) as HTMLInputElement
+const nameField = () => screen.getByLabelText(/Connector name/) as HTMLInputElement
 
 function entryUrl(entry: RegistryEntry): string {
   return (entry.mcp_server_meta as { remoteEndpoints: Array<{ url: string }> }).remoteEndpoints[0]
@@ -171,7 +171,7 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
     expect(grantScope).toHaveAttribute('readonly')
 
     await continueTo()
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
     await waitFor(() => expect(mockPush).toHaveBeenCalledWith(MARKETPLACE))
 
     const [installBody] = bodiesSentTo(REMOTE_MCP_BASE)
@@ -184,6 +184,32 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
     })
     expect(installBody).not.toHaveProperty('serverName')
   })
+
+  it.each([
+    {
+      scope: 'context' as const,
+      description:
+        'Fixed by the Marketplace slot you are installing. A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it.',
+    },
+    {
+      scope: 'user' as const,
+      description: 'Fixed by the Marketplace slot you are installing.',
+    },
+  ])(
+    'says who shares the account only on the shared slot ($scope)',
+    async ({ scope, description }) => {
+      serveApi({ discover: [{ resolve: CATALOG_CIMD_DISCOVER }] })
+      openPage(CURATOR_CIMD_ENTRY, catalogQuery(CURATOR_CIMD_ENTRY, scope))
+
+      await waitFor(() => expect(nameField().value).toBe(CATALOG_CIMD_DISCOVER.serverName))
+      await continueTo()
+
+      await screen.findByLabelText('Scopes')
+      expect(screen.getByText(/^Fixed by the Marketplace slot/)).toHaveTextContent(
+        new RegExp(`^${description.replaceAll('.', '\\.')}$`)
+      )
+    }
+  )
 
   it('names the publisher of an org entry instead of any badge it claimed', async () => {
     serveApi({ discover: [{ pending: true }] })
@@ -236,7 +262,7 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
 
     openPage(CURATOR_CIMD_USER_ONLY_ENTRY, catalogQuery(CURATOR_CIMD_USER_ONLY_ENTRY, 'context'))
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      '@evenfire/linear-user does not offer a per-context slot'
+      '@evenfire/linear-user does not offer a shared-account slot'
     )
     expect(apiSendMock).not.toHaveBeenCalled()
   })
@@ -347,9 +373,9 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
   it('a reused OAuth app is explained as one app per slot', async () => {
     await reachPreRegisteredInstall()
     apiSendMock.mockRejectedValueOnce(apiErrorFrom(CATALOG_CLIENT_ID_IN_USE_FAILURE))
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Each slot needs its own OAuth app. This client ID is already used by another remote server.'
+      'Each slot needs its own OAuth app. This client ID is already used by another remote connector.'
     )
     expect(bodiesSentTo(REMOTE_MCP_BASE)[0]).toEqual({
       catalogEntry: { name: '@acme/linear-pre', version: '1.0.0' },
@@ -365,7 +391,7 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
   it('a leftover client Secret names the Secret and says the repair is manual', async () => {
     await reachPreRegisteredInstall()
     apiSendMock.mockRejectedValueOnce(apiErrorFrom(CATALOG_SLOT_RESIDUE_FAILURE))
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('mcp-acme-linear-pre-u-64164363-oauth-client')
     expect(alert).toHaveTextContent('Freeing it is a manual repair')
@@ -380,7 +406,7 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
     await waitFor(() => expect(nameField().value).not.toBe(''))
     await continueTo()
     await continueTo()
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     await waitFor(() => expect(mockPush).toHaveBeenCalledWith(MARKETPLACE))
     expect(await screen.findByText(/This slot is already installed/)).toBeInTheDocument()
@@ -391,7 +417,7 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
       await import('../../test/fixtures/catalogRemoteOAuthWire')
     await reachPreRegisteredInstall()
     apiSendMock.mockResolvedValueOnce(CATALOG_PRE_REGISTERED_INSTALLED as InstallRemoteResponse)
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     expect(
       await screen.findByText(/give agents access from its Marketplace card/)
@@ -482,7 +508,7 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
     await waitFor(() => expect(nameField().value).not.toBe(''))
     await continueTo()
     await continueTo()
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
   }
 
   it('an install already in flight for the slot returns to the Marketplace like a taken slot', async () => {
@@ -556,13 +582,13 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
     })
     fireEvent.change(screen.getByLabelText(/Client secret/), { target: { value: 's3cret' } })
     await continueTo()
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     const confirm = await screen.findByRole('checkbox', {
       name: 'I confirm these scopes belong to this server’s own API.',
     })
     fireEvent.click(confirm)
-    fireEvent.click(screen.getByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Install remote connector' }))
 
     await waitFor(() => expect(bodiesSentTo(REMOTE_MCP_BASE)).toHaveLength(2))
     const retry = bodiesSentTo(REMOTE_MCP_BASE)[1]

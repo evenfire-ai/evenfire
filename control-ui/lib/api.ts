@@ -1455,7 +1455,6 @@ export type ProfileAdminOverview = {
   users: AdminUser[]
   pendingInvitations: AdminPendingInvitationListItem[]
   teamAgentCounts: Record<string, number>
-  teamContextCounts: Record<string, number>
 }
 export type AdminUserChannels = {
   emails: string[]

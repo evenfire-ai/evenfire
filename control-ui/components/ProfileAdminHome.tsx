@@ -46,7 +46,7 @@ import { useToast } from './Toast'
 import { IconAlertTriangle, IconRefresh, IconX } from './icons'
 import { CheckboxField } from './ui'
 
-type TeamSortKey = 'name' | 'members' | 'agents' | 'contexts'
+type TeamSortKey = 'name' | 'members' | 'agents'
 type MemberSortKey = 'name' | 'email' | 'teams'
 
 export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: ProfileAdminHomeProps) {
@@ -76,7 +76,6 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
   const [deleteDialogError, setDeleteDialogError] = useState('')
 
   const [teamAgentCounts, setTeamAgentCounts] = useState<Record<string, number>>({})
-  const [teamContextCounts, setTeamContextCounts] = useState<Record<string, number>>({})
   const [pendingInvitations, setPendingInvitations] = useState<AdminPendingInvitationListItem[]>([])
   const [resendingInvitationId, setResendingInvitationId] = useState<string | null>(null)
   const [resendingPasswordSetupUserId, setResendingPasswordSetupUserId] = useState<string | null>(
@@ -136,7 +135,6 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
         Array.isArray(overview.pendingInvitations) ? overview.pendingInvitations : []
       )
       setTeamAgentCounts(overview.teamAgentCounts || {})
-      setTeamContextCounts(overview.teamContextCounts || {})
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load data')
     } finally {
@@ -196,13 +194,12 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
   const teamSort = useTableSort<TeamListItem, TeamSortKey>({
     rows: filteredTeams,
     defaultKey: 'name',
-    defaultDirections: { agents: 'desc', contexts: 'desc', members: 'desc' },
+    defaultDirections: { agents: 'desc', members: 'desc' },
     identity: team => team.id,
     accessors: {
       name: team => team.name,
       members: team => team.memberCount,
       agents: team => teamAgentCounts[team.id] ?? 0,
-      contexts: team => teamContextCounts[team.id] ?? 0,
     },
   })
   const memberSort = useTableSort<AdminUser, MemberSortKey>({
@@ -227,7 +224,6 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
       { key: 'name', label: 'Name' },
       { key: 'members', label: 'Members', width: '5rem', align: 'right' },
       { key: 'agents', label: 'Agents', width: '5rem', align: 'right' },
-      { key: 'contexts', label: 'Contexts', width: '5rem', align: 'right' },
       { key: 'actions', width: '4.5rem', align: 'right', ariaLabel: 'Actions' },
     ] satisfies TableHeaderColumn[]
   ).map(column =>
@@ -646,15 +642,6 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                         >
                           {teamAgentCounts[team.id] ?? 0}
                         </td>
-                        <td
-                          style={{
-                            fontVariantNumeric: 'tabular-nums',
-                            color: 'var(--cu-text-muted)',
-                            textAlign: 'right',
-                          }}
-                        >
-                          {teamContextCounts[team.id] ?? 0}
-                        </td>
                         <td className="cu-table__cell-actions">
                           <RowActionsMenu
                             ariaLabel={`Actions for team ${team.name}`}
@@ -1027,8 +1014,8 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
             </div>
             <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
               Permanently delete <strong>{teamToDelete.name}</strong> with its pending invitations
-              and team context/agent mappings. This cannot be undone. Only a team with no active
-              members can be deleted, and a team referenced by workflow audit history is kept.
+              and its access to agents. This cannot be undone. Only a team with no active members
+              can be deleted, and a team referenced by plugin audit history is kept.
             </p>
             {deleteDialogError ? (
               <div className="cu-banner cu-banner--error" style={{ marginBottom: '0.75rem' }}>

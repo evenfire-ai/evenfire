@@ -130,7 +130,7 @@ function Timeline({ events }: { events: readonly GovernedTraceEvent[] }) {
               ) : null}
               {event.hostRef ? (
                 <div>
-                  <dt>MCP host</dt>
+                  <dt>Agent</dt>
                   <dd>{event.hostRef}</dd>
                 </div>
               ) : null}

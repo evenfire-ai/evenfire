@@ -863,7 +863,7 @@ describe('TaskExecutor', () => {
     expect(deps.onComplete).toHaveBeenCalledWith(task)
     expect(task.responseCallback).toHaveBeenCalledWith({
       response:
-        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Clerum account, then list workflows again.',
+        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Evenfire account, then list workflows again.',
     })
   })
 
@@ -880,7 +880,7 @@ describe('TaskExecutor', () => {
     expect(runToolUseLoop).not.toHaveBeenCalled()
     expect(task.responseCallback).toHaveBeenCalledWith({
       response:
-        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Clerum account, then list workflows again.',
+        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Evenfire account, then list workflows again.',
     })
   })
 
@@ -916,7 +916,7 @@ describe('TaskExecutor', () => {
     expect(runToolUseLoop).not.toHaveBeenCalled()
     expect(task.responseCallback).toHaveBeenCalledWith({
       response:
-        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Clerum account, then list workflows again.',
+        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Evenfire account, then list workflows again.',
     })
   })
 
@@ -933,7 +933,7 @@ describe('TaskExecutor', () => {
     expect(runToolUseLoop).not.toHaveBeenCalled()
     expect(task.responseCallback).toHaveBeenCalledWith({
       response:
-        'Could not verify this Slack workspace conversation for workflow access. Use the verified Slack workspace conversation connected to your Clerum account, then list workflows again.',
+        'Could not verify this Slack workspace conversation for workflow access. Use the verified Slack workspace conversation connected to your Evenfire account, then list workflows again.',
     })
   })
 
@@ -951,7 +951,7 @@ describe('TaskExecutor', () => {
     expect(runToolUseLoop).not.toHaveBeenCalled()
     expect(task.responseCallback).toHaveBeenCalledWith({
       response:
-        'Could not verify this Microsoft Teams conversation for workflow access. Use the verified Teams conversation connected to your Clerum account, then list workflows again.',
+        'Could not verify this Microsoft Teams conversation for workflow access. Use the verified Teams conversation connected to your Evenfire account, then list workflows again.',
     })
   })
 
@@ -1016,7 +1016,7 @@ describe('TaskExecutor', () => {
     expect(runToolUseLoop).not.toHaveBeenCalled()
     expect(task.responseCallback).toHaveBeenCalledWith({
       response:
-        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Clerum account, then list workflows again.',
+        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Evenfire account, then list workflows again.',
     })
   })
 
@@ -1037,7 +1037,7 @@ describe('TaskExecutor', () => {
     expect(runToolUseLoop).toHaveBeenCalledTimes(1)
     expect(task.responseCallback).toHaveBeenCalledWith({
       response:
-        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Clerum account, then list workflows again.',
+        'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Evenfire account, then list workflows again.',
       attachments: undefined,
     })
   })

@@ -185,9 +185,19 @@ describe('profile-admin agent compatibility access', () => {
     )
   })
 
+  it('says what deleting a member account removes', async () => {
+    navigationState.params = { userId: 'user-1', tab: 'contact' }
+    render(<UserDetailsPage />)
+
+    const dangerZone = (await screen.findByText('Danger zone')).parentElement
+    expect(dangerZone).toHaveTextContent(
+      "Permanently delete this account. This ends its team memberships, social channels, personal connectors, sessions, open approval requests, member invitations and password resets sent to the member's email, and access to agents, plugins and EvenDrive files."
+    )
+  })
+
   it('says what the deletion of a member ends, and why it could not happen right now', async () => {
     const ends =
-      /team memberships, agent and Context access, workflow and file grants, personal connectors and sessions\./
+      /team memberships, social channels, personal connectors, sessions, open approval requests, member invitations and password resets sent to the member's email, and access to agents, plugins and EvenDrive files\./
     const busy = 'Nothing was changed. Someone else is changing this member. Try again in a moment.'
     vi.mocked(api.deleteAdminUser).mockRejectedValueOnce(
       api.formatApiError(

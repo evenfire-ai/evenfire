@@ -3319,7 +3319,7 @@ export function GfsBrowser(): React.JSX.Element {
             <div className="cu-gfs-manage-dialog__body">
               <section className="cu-gfs-manage-section cu-gfs-manage-section--access">
                 <div className="cu-gfs-manage-section__header">
-                  <h4>Add people, teams, agents, or workflows</h4>
+                  <h4>Add people, teams, agents, or plugins</h4>
                 </div>
                 <GfsGrantPanel
                   resource={{

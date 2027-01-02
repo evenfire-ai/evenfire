@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { getGovernedTraceEvents } from '@lib/governedTrace'
 import { GovernedEventExplorer } from '../GovernedTraceSurface/GovernedEventExplorer'
+import { ADMINISTRATIVE_FILTERS } from '../GovernedTraceSurface/TraceFilters/constants'
 
 const navigation = vi.hoisted(() => ({
   pathname: '/traces/administrative',
@@ -239,6 +240,51 @@ describe('GovernedEventExplorer', () => {
     )
   })
 
+  it.each([
+    { field: 'action', legend: 'Action', eventKey: 'eventType', column: 'Change / approval' },
+    { field: 'targetType', legend: 'Target type', eventKey: 'targetType', column: 'Target' },
+    { field: 'outcome', legend: 'Outcome', eventKey: 'outcome', column: 'Outcome' },
+  ])(
+    'names every $field in its row as the filter does',
+    async ({ field, legend, eventKey, column }) => {
+      const codes = ADMINISTRATIVE_FILTERS.flatMap(definition => definition.fields)
+        .find(candidate => candidate.key === field)!
+        .options!.map(option => option.value)
+      mockGetEvents.mockResolvedValue({
+        events: codes.map(code => ({
+          ...ADMIN_EVENT,
+          eventId: code,
+          targetRef: 'the-target',
+          [eventKey]: code,
+        })),
+        nextCursor: null,
+        capturedHighWatermark: '40',
+      })
+
+      const { container } = render(
+        <GovernedEventExplorer
+          family="administrative"
+          subtitle="Administrative changes"
+          title="Administrative"
+        />
+      )
+
+      await waitFor(() =>
+        expect(container.querySelectorAll('td[data-label]').length).toBeGreaterThan(0)
+      )
+      const rowLabels = Array.from(container.querySelectorAll(`td[data-label="${column}"]`), cell =>
+        cell.firstElementChild?.textContent?.replace(' · the-target', '')
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Open filters' }))
+      const options = within(await screen.findByRole('group', { name: legend }))
+        .getAllByRole('checkbox')
+        .map(checkbox => checkbox.closest('label')?.textContent)
+
+      expect(rowLabels).toHaveLength(codes.length)
+      expect(rowLabels).toEqual(options)
+    }
+  )
+
   it('renders a clickable infrastructure workload and sends scope filters to the server', async () => {
     navigation.pathname = '/traces/infrastructure'
     navigation.searchParams = new URLSearchParams({
@@ -246,7 +292,10 @@ describe('GovernedEventExplorer', () => {
       workloadRef: 'control-api',
     })
     mockGetEvents.mockResolvedValue({
-      events: [INFRA_EVENT],
+      events: [
+        INFRA_EVENT,
+        { ...INFRA_EVENT, eventId: 'infra-event-2', workloadKind: 'Host', workloadRef: 'chatllm' },
+      ],
       nextCursor: null,
       capturedHighWatermark: '41',
     })
@@ -259,7 +308,9 @@ describe('GovernedEventExplorer', () => {
       />
     )
 
-    await waitFor(() => expect(screen.getByText('capacity_sample')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getAllByText('capacity_sample')).toHaveLength(2))
+    expect(screen.getByText('Deployment · infra-event-1')).toBeInTheDocument()
+    expect(screen.getByText('Agent · infra-event-2')).toBeInTheDocument()
     expect(mockGetEvents).toHaveBeenCalledWith(
       '/api/v1/admin/tracing/events',
       expect.objectContaining({
@@ -346,7 +397,7 @@ describe('GovernedEventExplorer', () => {
     )
 
     await waitFor(() =>
-      expect(screen.getByText('Target Host · host:1st:mcp-host/chatllm')).toBeInTheDocument()
+      expect(screen.getByText('Target Agent · host:1st:mcp-host/chatllm')).toBeInTheDocument()
     )
     expect(screen.queryByText('Service or resource-level change')).not.toBeInTheDocument()
   })

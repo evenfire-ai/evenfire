@@ -306,7 +306,7 @@ function installApi(real: Real, model: Model) {
 }
 
 function selectProvider(name: string) {
-  fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+  fireEvent.click(screen.getByRole('button', { name: 'External channel provider' }))
   fireEvent.click(screen.getByRole('option', { name }))
 }
 
@@ -902,7 +902,7 @@ async function renderModelPage() {
     </ToastProvider>
   )
   await waitFor(() =>
-    expect(screen.queryByText('Loading communication channel...')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('External channel loading')).not.toBeInTheDocument()
   )
   fireEvent.click(await screen.findByRole('button', { name: /Provider/ }))
   selectProvider('Slack')
@@ -997,7 +997,7 @@ it('keeps the save message, the stores and the dirty fields in step with each su
             </ToastProvider>
           )
           await waitFor(() =>
-            expect(screen.queryByText('Loading communication channel...')).not.toBeInTheDocument()
+            expect(screen.queryByLabelText('External channel loading')).not.toBeInTheDocument()
           )
           fireEvent.click(await screen.findByRole('button', { name: /Provider/ }))
           selectProvider('Slack')

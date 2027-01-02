@@ -368,7 +368,7 @@ export function SecretsTable({
       })
       setRecipeRows(nextRows)
     } catch (e) {
-      setRecipeError(e instanceof Error ? e.message : 'Failed to load recipe secrets')
+      setRecipeError(e instanceof Error ? e.message : 'Failed to load plugin secrets')
     } finally {
       setRecipeLoading(false)
     }
@@ -460,8 +460,8 @@ export function SecretsTable({
       return
     }
     const ok = await confirm({
-      title: 'Delete Recipe Secret',
-      message: `Delete recipe secret ${name} from ${namespace}?`,
+      title: 'Delete Plugin Secret',
+      message: `Delete plugin secret ${name} from ${namespace}?`,
       confirmLabel: 'Delete',
       tone: 'danger',
     })
@@ -474,7 +474,7 @@ export function SecretsTable({
       showToast(`Secret ${name} deleted.`, { tone: 'success' })
       await loadRecipeSecretsAndUsage()
     } catch (e) {
-      setRecipeError(e instanceof Error ? e.message : 'Failed to delete recipe secret')
+      setRecipeError(e instanceof Error ? e.message : 'Failed to delete plugin secret')
     } finally {
       setRecipeDeletingName(null)
     }
@@ -493,7 +493,7 @@ export function SecretsTable({
           subtitle={
             activeScope === 'mcp'
               ? 'Create reusable connector Secrets here. Assign them when creating a connector or from its Credentials tab using Change assigned Secret.'
-              : 'Manage LLM, connector, and recipe credentials in one place.'
+              : 'Manage LLM, connector, and plugin credentials in one place.'
           }
           primaryAction={
             <button
@@ -510,7 +510,7 @@ export function SecretsTable({
                 ? 'Add LLM secret'
                 : scope === 'mcp'
                   ? 'Add connector secret'
-                  : 'Add recipe secret'}
+                  : 'Add plugin secret'}
             </button>
           }
           refreshAction={
@@ -537,7 +537,7 @@ export function SecretsTable({
                       : 'Reload connector secret references'
                     : recipeLoading
                       ? 'Refreshing...'
-                      : 'Reload recipe secrets'
+                      : 'Reload plugin secrets'
               }
             >
               <IconRefresh
@@ -573,7 +573,7 @@ export function SecretsTable({
                   ? 'Search LLM secrets'
                   : scope === 'mcp'
                     ? 'Search connector secrets'
-                    : 'Search recipe secrets'
+                    : 'Search plugin secrets'
               }
               disabled={activeInitialLoad}
             />
@@ -739,7 +739,7 @@ export function SecretsTable({
                       </td>
                       <td style={{ color: 'var(--cu-text-soft)', fontSize: '0.8125rem' }}>
                         {row.servers.length > 0
-                          ? `${row.servers.length} server(s): ${row.servers.join(', ')}`
+                          ? `${row.servers.length} connector(s): ${row.servers.join(', ')}`
                           : 'Not yet attached to a connector.'}
                       </td>
                       <td style={{ color: 'var(--cu-text-soft)', fontSize: '0.8125rem' }}>
@@ -837,7 +837,7 @@ export function SecretsTable({
                   />
                   <TableHeaderCell
                     activeDirection={recipeSort.key === 'recipes' ? recipeSort.direction : null}
-                    label="Used by recipes"
+                    label="Used by plugins"
                     onSort={() => recipeSort.sortBy('recipes')}
                     style={{ width: '32%' }}
                   />
@@ -846,7 +846,7 @@ export function SecretsTable({
               </thead>
               <tbody>
                 {isRecipeInitialLoad ? (
-                  <TableStateRow colSpan={4} kind="loading" message="Loading recipe secrets…" />
+                  <TableStateRow colSpan={4} kind="loading" message="Loading plugin secrets…" />
                 ) : recipeError && filteredRecipeRows.length === 0 ? (
                   <TableStateRow colSpan={4} kind="error" message={recipeError} />
                 ) : filteredRecipeRows.length === 0 ? (
@@ -854,8 +854,8 @@ export function SecretsTable({
                     colSpan={4}
                     message={
                       normalizedRecipeSearch
-                        ? 'No recipe secrets match this search.'
-                        : 'No recipe secrets found.'
+                        ? 'No plugin secrets match this search.'
+                        : 'No plugin secrets found.'
                     }
                   />
                 ) : (
@@ -881,7 +881,7 @@ export function SecretsTable({
                             </span>
                           ) : null}
                           {row.ownership?.kind === 'shared' ? (
-                            <span className="cu-chip" title="Any recipe can reference this secret">
+                            <span className="cu-chip" title="Any plugin can reference this secret">
                               Shared
                             </span>
                           ) : null}
@@ -900,7 +900,7 @@ export function SecretsTable({
                                 color: 'var(--cu-warn-text, var(--cu-text-soft))',
                                 borderColor: 'var(--cu-warn-border, var(--cu-border-subtle))',
                               }}
-                              title="Secret has neither owner-recipe nor shared label — WRC will refuse to project it"
+                              title="Secret has neither the clerum.io/owner-recipe nor the clerum.io/shared label — the plugin controller will refuse to project it"
                             >
                               Unlabeled
                             </span>
@@ -911,13 +911,13 @@ export function SecretsTable({
                         {row.keys.length > 0
                           ? row.keys.join(', ')
                           : row.status === 'missing'
-                            ? 'No keys declared by recipe.'
+                            ? 'No keys declared by plugin.'
                             : 'No keys defined.'}
                       </td>
                       <td style={{ color: 'var(--cu-text-soft)', fontSize: '0.8125rem' }}>
                         {row.recipes.length > 0
-                          ? `${row.recipes.length} recipe(s): ${row.recipes.join(', ')}`
-                          : 'Not yet referenced by a recipe.'}
+                          ? `${row.recipes.length} plugin(s): ${row.recipes.join(', ')}`
+                          : 'Not yet referenced by a plugin.'}
                       </td>
                       <td className="cu-table__cell-actions">
                         {row.status === 'missing' ? (
@@ -932,14 +932,14 @@ export function SecretsTable({
                                 row.namespace
                               )
                             }
-                            aria-label={`Add recipe secret ${row.name}`}
+                            aria-label={`Add plugin secret ${row.name}`}
                           >
                             Add
                           </button>
                         ) : (
                           <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
                             <RowActionsMenu
-                              ariaLabel={`Actions for recipe secret ${row.name}`}
+                              ariaLabel={`Actions for plugin secret ${row.name}`}
                               horizontalTrigger
                               actions={[
                                 {
@@ -978,7 +978,7 @@ export function SecretsTable({
         {scope === 'recipe' && recipeRows.some(row => row.status === 'missing') ? (
           <div className="cu-card__body cu-card__body--auto cu-secrets-message-strip">
             <div className="cu-banner cu-banner--info">
-              Some recipes reference secrets that don&apos;t exist yet. Click <strong>Add</strong>{' '}
+              Some plugins reference secrets that don&apos;t exist yet. Click <strong>Add</strong>{' '}
               on a Missing row to provision the Secret in the namespace shown on that row.
             </div>
           </div>

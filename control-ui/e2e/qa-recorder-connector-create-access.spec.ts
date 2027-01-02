@@ -38,7 +38,7 @@ async function continueWizard(page: Page): Promise<void> {
 async function openCreateConnectorWizard(page: Page): Promise<void> {
   await page.getByRole('link', { name: 'Installed Connectors', exact: true }).click()
   await expect(page).toHaveURL(/\/connectors$/, { timeout: 20_000 })
-  // Creation lives in the header's "Connector actions" menu, next to "Add remote server".
+  // Creation lives in the header's "Connector actions" menu, next to "Add remote connector".
   await page.getByRole('button', { name: 'Connector actions', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Create connector', exact: true }).click()
   await expect(page).toHaveURL(/\/connectors\/new$/, { timeout: 20_000 })
@@ -52,7 +52,7 @@ async function createConnectorThroughWizard(
   journey: string,
   connectorName: string
 ): Promise<void> {
-  await page.getByPlaceholder('my-mcp-server').fill(connectorName)
+  await page.getByPlaceholder('my-connector').fill(connectorName)
   await page
     .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
     .fill('qa-recorder/example:dev')
@@ -141,7 +141,7 @@ test.describe('optional QA recorder: Control UI connector create then Add to age
         spec: {
           host: agentName,
           contextRef: contextName,
-          secretRef: '',
+          secretRef: 'chatllm-api-keys',
           channels: [],
         },
       })

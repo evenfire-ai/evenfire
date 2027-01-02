@@ -61,9 +61,9 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
       'Create agent',
       'Provision a new agent with connectors, credentials, and access.'
     )
-    await expect(page.getByPlaceholder('agent-name')).toBeVisible({ timeout: 20_000 })
+    await expect(page.locator('#wizard-agent-name')).toBeVisible({ timeout: 20_000 })
 
-    await page.getByPlaceholder('agent-name').fill('qa-smoke-agent')
+    await page.locator('#wizard-agent-name').fill('qa-smoke-agent')
     const next = page
       .locator('.cu-create-actions')
       .getByRole('button', { name: 'Next', exact: true })
@@ -93,7 +93,7 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
     await expectShell(
       page,
       'Create LLM secret',
-      'Store provider credentials for agent host secrets.'
+      'Store the LLM provider credentials your agents use.'
     )
     await expect(page.locator('#llm-secret-name')).toBeVisible({ timeout: 20_000 })
 
@@ -112,12 +112,12 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
     await screenshotAndLog(page, testInfo, 'control-ui-create-secret-mcp')
   })
 
-  test('Create recipe secret form mounts', async ({ page }, testInfo) => {
+  test('Create plugin secret form mounts', async ({ page }, testInfo) => {
     await openCreatePage(page, '/secrets/new?scope=recipe')
     await expectShell(
       page,
-      'Create recipe secret',
-      'Create a Kubernetes secret in sandbox-recipes for recipe credential injection.'
+      'Create plugin secret',
+      'Create a Kubernetes secret in sandbox-recipes for plugin credential injection.'
     )
     await expect(page.locator('#recipe-secret-name')).toBeVisible({ timeout: 20_000 })
 
@@ -200,13 +200,13 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
     await screenshotAndLog(page, testInfo, 'control-ui-create-admin')
   })
 
-  test('Create SharedFileSystem form mounts and steps to the access step', async ({
+  test('Create Agent Files form mounts and steps to the access step', async ({
     page,
   }, testInfo) => {
     await openCreatePage(page, '/agent-files/new')
     await expectShell(
       page,
-      'Create SharedFileSystem',
+      'Create Agent Files',
       'Provision workspace storage that agents can mount read-only into their pods.'
     )
     await expect(page.locator('#shared-filesystem-name')).toBeVisible({ timeout: 20_000 })

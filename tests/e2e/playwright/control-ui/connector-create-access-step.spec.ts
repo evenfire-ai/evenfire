@@ -34,11 +34,11 @@ async function dismissAdminEmailPromptIfPresent(page: Page): Promise<void> {
 
 async function createConnectorThroughWizard(page: Page, name: string): Promise<void> {
   await page.goto('/connectors/new')
-  await expect(page.getByPlaceholder('my-mcp-server')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByPlaceholder('my-connector')).toBeVisible({ timeout: 15_000 })
   await dismissAdminEmailPromptIfPresent(page)
 
   // Step 0 — Connector identity.
-  await page.getByPlaceholder('my-mcp-server').fill(name)
+  await page.getByPlaceholder('my-connector').fill(name)
   await page
     .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
     .fill('clerum/mock-mcp-server:test')
@@ -92,7 +92,7 @@ test.describe('Control UI — Connector create, then Add to agents', () => {
       spec: {
         host: agentName,
         contextRef: contextName,
-        secretRef: '',
+        secretRef: 'chatllm-api-keys',
         channels: [],
       },
     })

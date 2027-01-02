@@ -145,7 +145,7 @@ fails (see Troubleshooting), though that has not been confirmed.
 
 ## Enable file upload and download
 
-Workflow results are delivered as files, which the bot cannot send unless the
+Plugin results are delivered as files, which the bot cannot send unless the
 manifest allows it.
 
 **Do this before you install the app.** Microsoft documents that you "must
@@ -160,7 +160,7 @@ the three works and there is nothing extra to look up.
 
 > **Files only work in a one to one chat.** Microsoft's file consent APIs, which
 > this uses, are documented as working in the `personal` context only and not in
-> `channel` or `groupchat`. A workflow that produces a file will deliver it in a
+> `channel` or `groupchat`. A plugin run that produces a file will deliver it in a
 > direct chat with the bot and will not deliver it in a channel. That is
 > Microsoft's constraint, not ours, so test artifact delivery in a direct chat or
 > you will conclude it is broken when it is behaving as designed.
@@ -379,15 +379,15 @@ the bot cannot check who takes part in the thread at that moment.
 
 Confirming links your Teams account to your Evenfire user. The link is keyed by
 the Teams tenant and your Microsoft Entra object id, so it is the same link for
-every conversation of that tenant. Deleting a communication channel does not
+every conversation of that tenant. Deleting an external channel does not
 end a link. The link's conversations on that channel are removed, and your next
-message through another Teams communication channel of the same tenant that you
+message through another Teams external channel of the same tenant that you
 can access resolves to the same Evenfire user. A link with no conversation is
 listed apart, with the tenant id in its **Tenant** column. The person sees it
 in the Profile UI, page **Social channels**, tab **Teams**, under **Linked
 identities without a conversation**, and removes it with **Remove**. An
 administrator sees it in the Control UI, under **Users & Teams**, on the user's
-page, tab **Linked accounts**, under **Identities without a conversation**, and
+page, tab **Social channels**, under **Identities without a conversation**, and
 removes it with **Remove**. If the link gained a conversation after the list was
 loaded, **Remove** is refused and the list reloads; the link is then removed
 with that conversation: **Delete connection** in the Profile UI or **Revoke** in

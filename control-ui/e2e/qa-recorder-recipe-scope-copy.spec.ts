@@ -9,11 +9,11 @@
 //    WITH security.allowContextRef (the API's policy gate only stores agentic
 //    recipes that carry the opt-in), the editor's manifest textarea then
 //    strips it, and the review step's policy banner must say "shared
-//    connector scope" and "WRC will auto-create a private connector scope"
+//    connector scope" and "the plugin controller will auto-create a private connector scope"
 //    — never "private Context";
 //  - (b) a transport-workload recipe WITHOUT spec.contextRef must show the
-//    INFO note "Omitted — WRC will auto-create a private connector scope for
-//    this recipe."
+//    INFO note "Omitted — the plugin controller will auto-create a private connector scope for
+//    this plugin."
 // Both recipes and the staging context are deleted via the Control API in a
 // finally (recipes first, then the context they may reference).
 import { type Page, expect, test } from '@playwright/test'
@@ -41,7 +41,7 @@ function agenticManifestWithoutOptIn(recipeName: string, contextName: string): s
       metadata: { name: recipeName },
       spec: {
         contextRef: contextName,
-        triggers: { onDemand: true },
+        triggers: { onDemand: { allowedActors: ['user'] } },
         workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
         steps: [
           {
@@ -134,6 +134,7 @@ test.describe('optional QA recorder: Control UI recipe connector-scope copy', ()
           spec: {
             contextRef: contextName,
             security: { allowContextRef: true },
+            triggers: { onDemand: { allowedActors: ['user'] } },
             workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
             steps: [
               {
@@ -170,7 +171,9 @@ test.describe('optional QA recorder: Control UI recipe connector-scope copy', ()
       await expect(banner).toBeVisible({ timeout: 20_000 })
       await expect(banner).toContainText('Cannot deploy: policy violation')
       await expect(banner).toContainText('shared connector scope')
-      await expect(banner).toContainText('WRC will auto-create a private connector scope')
+      await expect(banner).toContainText(
+        'The plugin controller will auto-create a private connector scope'
+      )
       await expect(banner).not.toContainText('private Context')
       await screenshotAndLog(page, testInfo, 'control-ui-recipe-agentic-scope-banner')
 
@@ -196,7 +199,7 @@ test.describe('optional QA recorder: Control UI recipe connector-scope copy', ()
       await expect(infoGroup).toContainText('Informational notes')
       await expect(
         page.getByText(
-          /Omitted — WRC will auto-create a private connector scope for this recipe\./u
+          /Omitted — the plugin controller will auto-create a private connector scope for this plugin\./u
         )
       ).toBeVisible()
       await expect(infoGroup).not.toContainText('private Context')

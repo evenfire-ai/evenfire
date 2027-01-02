@@ -332,7 +332,7 @@ function WorkflowAccessReadonly({ namespace, recipeName }: GrantsReadonlyPanelPr
         setApprovalTeams(allowedTeams.items ?? [])
       } catch (err) {
         if (cancelled) return
-        setError(err instanceof Error ? err.message : 'Failed to load workflow access')
+        setError(err instanceof Error ? err.message : 'Failed to load plugin access')
       }
     })()
     return () => {
@@ -371,7 +371,7 @@ function WorkflowAccessReadonly({ namespace, recipeName }: GrantsReadonlyPanelPr
   return (
     <div className="cu-workflow-access" data-testid="grants-readonly-panel">
       <div className="cu-workflow-access__readonly-header">
-        <div className="cu-workflow-access__readonly-eyebrow">Workflow access</div>
+        <div className="cu-workflow-access__readonly-eyebrow">Plugin access</div>
         <div className="cu-workflow-access__readonly-note">Open the Users tab to modify</div>
       </div>
       {error && (
@@ -381,7 +381,7 @@ function WorkflowAccessReadonly({ namespace, recipeName }: GrantsReadonlyPanelPr
       )}
       <ReadonlyAccessGroup
         title={`Trigger users (${grants?.length ?? '...'})`}
-        emptyText="No users authorized to trigger this recipe yet."
+        emptyText="No users authorized to trigger this plugin yet."
         loaded={grants !== null}
       >
         {sortedGrants && sortedGrants.length > 0 && (
@@ -402,7 +402,7 @@ function WorkflowAccessReadonly({ namespace, recipeName }: GrantsReadonlyPanelPr
 
       <ReadonlyAccessGroup
         title={`Trigger teams (${teamGrants?.length ?? '...'})`}
-        emptyText="No teams authorized to trigger this recipe yet."
+        emptyText="No teams authorized to trigger this plugin yet."
         loaded={teamGrants !== null}
       >
         {sortedTeamGrants && sortedTeamGrants.length > 0 && (
@@ -492,7 +492,7 @@ function ArtifactsPanel({
 
   async function handleDownload(artifact: ArtifactInfo) {
     if (!runId) {
-      setDownloadError('Artifact downloads require an explicit workflow run.')
+      setDownloadError('Artifact downloads require an explicit run.')
       return
     }
     setDownloading(artifact.name)
@@ -522,7 +522,7 @@ function ArtifactsPanel({
 
   async function handleDeleteFile(artifact: ArtifactInfo) {
     if (!runId) {
-      setDownloadError('Artifact deletion requires an explicit workflow run.')
+      setDownloadError('Artifact deletion requires an explicit run.')
       return
     }
     const shouldDelete = await confirm({
@@ -548,12 +548,12 @@ function ArtifactsPanel({
 
   async function handleDeleteAll() {
     if (!runId) {
-      setDownloadError('Artifact cleanup requires an explicit workflow run.')
+      setDownloadError('Artifact cleanup requires an explicit run.')
       return
     }
     const shouldDelete = await confirm({
       title: 'Delete All Artifacts',
-      message: `Delete all ${visibleArtifacts.length} visible output artifacts for this workflow run?`,
+      message: `Delete all ${visibleArtifacts.length} visible output artifacts for this run?`,
       confirmLabel: 'Delete all',
       tone: 'danger',
     })
@@ -732,7 +732,7 @@ function formatElapsed(startedAt?: string): string {
  */
 function failureDebugCommands(recipeName: string, runRecipeName: string | null): string {
   const kubectl = (command: string) => `kubectl --context=<context> -n sandbox-recipes ${command}`
-  const target = runRecipeName ?? '<run-recipe>'
+  const target = runRecipeName ?? '<run-name>'
   const inspectTarget = [
     kubectl(`get workflowrecipe ${target} -o yaml`),
     kubectl(`logs -l clerum.io/recipe=${target} --tail=100`),
@@ -1112,9 +1112,9 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
             }}
             role="status"
           >
-            This run isn&apos;t in the cluster. The Kubernetes WorkflowRecipe for this run is either
-            still being created (queued runs) or has been cleaned up. If the run is in flight it
-            will appear here once the controller picks it up.
+            This run isn&apos;t in the cluster. The Kubernetes WorkflowRecipe resource for this run
+            is either still being created (queued runs) or has been cleaned up. If the run is in
+            flight it will appear here once the controller picks it up.
           </p>
         )}
         {error && (
@@ -1146,8 +1146,8 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
               border: '1px solid var(--cu-border)',
             }}
           >
-            No status reported yet — the Workload Recipes Controller has not yet reconciled this
-            recipe. Redeploy or wait for the next reconciliation cycle.
+            No status reported yet — the plugin controller (workflow-recipes) has not yet reconciled
+            this plugin. Redeploy or wait for the next reconciliation cycle.
           </p>
         )}
 
@@ -1185,7 +1185,7 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
                     gap: 8,
                   }}
                 >
-                  Workflow Execution
+                  Run Details
                   {wfExecution.attempt !== undefined && wfExecution.attempt > 1 && (
                     <span
                       style={{
@@ -1233,7 +1233,7 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
                       fontSize: '0.82rem',
                     }}
                   >
-                    Workflow completion is inconsistent: declared steps are still open.
+                    Run completion is inconsistent: declared steps are still open.
                   </p>
                 )}
               </div>
@@ -1495,15 +1495,15 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
                 }}
               >
                 <div style={{ color: '#f87171', fontWeight: 700, fontSize: '0.9rem' }}>
-                  Workflow Execution Failed
+                  Run Failed
                 </div>
                 <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
-                  Start with the error above and the recipe spec. If the run started, check the
-                  coordinator and mcp-host logs.
+                  Start with the error above and the plugin spec. If the run started, check the
+                  coordinator and agent runtime (mcp-host) logs.
                 </p>
                 {!childName && (
                   <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
-                    Replace &lt;run-recipe&gt; with the last recipe the first command lists, or with{' '}
+                    Replace &lt;run-name&gt; with the last name the first command lists, or with{' '}
                     {name} if it lists none.
                   </p>
                 )}

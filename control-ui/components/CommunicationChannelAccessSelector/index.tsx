@@ -163,7 +163,7 @@ function AccessList({ editor, disabled }: AccessListProps) {
       <div className="cu-channel-access__content">
         <TabBar<CommunicationChannelAccessTab>
           activeValue={activeTab}
-          ariaLabel="Communication channel access type"
+          ariaLabel="External channel access type"
           className="cu-tabs--flush"
           onChange={next => {
             searchMembers('')

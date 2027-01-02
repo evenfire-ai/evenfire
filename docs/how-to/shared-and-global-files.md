@@ -2,17 +2,18 @@
 
 evenfire has two ways to give agents files, with different trust models:
 
-- **SharedFileSystem (SFS)** — a per-team workspace. Humans and admins write to
-  it; agents in a Context that mounts it get it **read-only**.
-- **GlobalFileSystem (GFS)** — a brokered, audited drive. Nothing mounts the
-  volume except the broker; every read and write goes through an API that
-  authorizes per operation and audits the decision.
+- **SharedFileSystem (SFS)** — a per-team workspace, called **Agent Files** in
+  Control UI. Humans and admins write to it; agents in a Context that mounts it
+  get it **read-only**.
+- **GlobalFileSystem (GFS)** — a brokered, audited drive, called **EvenDrive**
+  in the apps. Nothing mounts the volume except the broker; every read and write
+  goes through an API that authorizes per operation and audits the decision.
 
 ## SharedFileSystem — a read-only team workspace
 
 ### 1. Create the workspace
 
-Apply a `SharedFileSystem` (or use **Control UI → Directories → Agent Files → New**):
+Apply a `SharedFileSystem` (or open `/agent-files` in Control UI and choose **New**):
 
 ```yaml
 apiVersion: clerum.io/v1alpha1
@@ -70,7 +71,7 @@ HTTP API, and that indirection is the point:
   writes) through the broker.
 
 Create one with a `GlobalFileSystem` CRD and manage access from Control UI's
-**Directories → Global File System** area. For the full API, the writer/reader roles, and the
+**Files → EvenDrive** page. For the full API, the writer/reader roles, and the
 authorization chain, see [`gfs-controller`](../../gfs-controller/README.md) and
 the [GlobalFileSystem CRD](../crds/globalfilesystem.md).
 

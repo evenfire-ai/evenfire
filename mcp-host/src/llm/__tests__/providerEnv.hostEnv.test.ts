@@ -1,10 +1,10 @@
 /**
- * Non-secret provider env set under Control UI Host → Environment lands in the
- * per-Host `host-<ref>-env` ConfigMap / `-env-secret` Secret, which HCC does NOT
+ * Non-secret provider env set under Control UI Agent → Advanced → Env vars lands in
+ * the per-Host `host-<ref>-env` ConfigMap / `-env-secret` Secret, which HCC does NOT
  * `envFrom` into the pod — mcp-host only sees it through ConfigStore. These
  * tests prove the drivers resolve it from there (mirroring main.ts's
- * `hostProviderEnv` wiring), that only declared names flow, and that a Host →
- * Environment edit is detected for the provider rebuild.
+ * `hostProviderEnv` wiring), that only declared names flow, and that an edit
+ * under Env vars is detected for the provider rebuild.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ConfigStore } from '../../config/configStore'
@@ -71,7 +71,7 @@ const SA_JSON_NO_PROJECT = JSON.stringify({
   private_key: 'test-placeholder-not-a-real-key',
 })
 
-describe('per-Host env (Host → Environment) reaches the provider drivers', () => {
+describe('per-Host env (Agent → Advanced → Env vars) reaches the provider drivers', () => {
   let store: ConfigStore | null = null
   const saved: Record<string, string | undefined> = {}
   let watch: ReturnType<typeof makeFakeWatch>
@@ -206,7 +206,7 @@ describe('per-Host env (Host → Environment) reaches the provider drivers', () 
     expect(process.env.AWS_REGION).toBeUndefined()
   })
 
-  it('a Host → Environment edit of AWS_REGION is detected; unrelated env edits are not', async () => {
+  it('an Env vars edit of AWS_REGION is detected; unrelated env edits are not', async () => {
     const s = await startStore(
       'bedrock',
       { 'aws-access-key-id': 'AKIAEXAMPLE', 'aws-secret-access-key': 'secret-example' },

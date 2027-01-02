@@ -117,10 +117,9 @@ const CONFIRMED_CONVERSATIONS_SUBTITLE =
   'Conversations are connected from Profile UI and can be removed here.'
 const SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE =
   'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
-const DELETE_CONVERSATION_MESSAGE =
-  'Delete this confirmed conversation from the communication channel?'
+const DELETE_CONVERSATION_MESSAGE = 'Delete this confirmed conversation from the external channel?'
 const SLACK_DELETE_CONVERSATION_MESSAGE =
-  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
+  'Delete this confirmed conversation from the external channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
 
 /**
  * Key names from `GET .../credentials`, or `undefined` when the answer is not
@@ -154,7 +153,7 @@ function credentialChannelTypesOfSettings(
 type SpecOutcome = 'accepted' | 'refused' | 'unknown' | 'notSent'
 
 function saveErrorText(error: unknown): string {
-  return error instanceof Error ? error.message : 'Failed to save communication channel'
+  return error instanceof Error ? error.message : 'Failed to save external channel'
 }
 
 function conversationsForProvider(
@@ -274,7 +273,7 @@ export default function EditCommunicationChannelPage() {
         if (cancelled || channelResponse === null) return
         const nextItem = extractChannel(channelResponse, name)
         if (!nextItem) {
-          setLoadError(`Communication channel ${name} was not found.`)
+          setLoadError(`External channel ${name} was not found.`)
           return
         }
         const nextHosts = Array.isArray(hostsResponse)
@@ -299,9 +298,7 @@ export default function EditCommunicationChannelPage() {
       } catch (error) {
         if (isSilentApiError(error)) return
         if (!cancelled) {
-          setLoadError(
-            error instanceof Error ? error.message : 'Failed to load communication channel'
-          )
+          setLoadError(error instanceof Error ? error.message : 'Failed to load external channel')
         }
       } finally {
         if (!cancelled) setLoading(false)
@@ -333,7 +330,7 @@ export default function EditCommunicationChannelPage() {
         if (controller.signal.aborted) return
         const polled = extractChannel(response, name)
         if (!polled) {
-          setStatusError(`Communication channel ${name} was not found.`)
+          setStatusError(`External channel ${name} was not found.`)
           return
         }
         statusPollsApplied.current += 1
@@ -487,7 +484,7 @@ export default function EditCommunicationChannelPage() {
         `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
       )
       const storedItem = extractChannel(channelResponse, name)
-      if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
+      if (!storedItem) throw new Error(`External channel ${name} was not found.`)
       const storedDraft = createCommunicationChannelDraft(storedItem)
       setItem(storedItem)
       setDraft(storedDraft)
@@ -636,7 +633,7 @@ export default function EditCommunicationChannelPage() {
 
     async function readStoredChannel() {
       const storedItem = extractChannel(await apiGet(channelPath), name)
-      if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
+      if (!storedItem) throw new Error(`External channel ${name} was not found.`)
       const storedDraft = createCommunicationChannelDraft(storedItem)
       knownAccess = storedChannelAccess(storedItem)
       return {
@@ -816,7 +813,7 @@ export default function EditCommunicationChannelPage() {
         throw new Error('Could not refresh authoritative credential presence after saving.')
       }
       const refreshedItem = extractChannel(refreshedChannel, name) ?? storedItem
-      if (!refreshedItem) throw new Error(`Communication channel ${name} was not found.`)
+      if (!refreshedItem) throw new Error(`External channel ${name} was not found.`)
       const refreshedDraft = createCommunicationChannelDraft(refreshedItem)
       knownAccess = storedChannelAccess(refreshedItem)
       setItem(refreshedItem)
@@ -841,8 +838,8 @@ export default function EditCommunicationChannelPage() {
       const granted = answer?.grantedEveryone
       showToast(
         granted
-          ? `Communication channel ${name} updated. ${grantedEveryoneText(granted)}`
-          : `Communication channel ${name} updated.`,
+          ? `External channel ${name} updated. ${grantedEveryoneText(granted)}`
+          : `External channel ${name} updated.`,
         { tone: 'success' }
       )
       backToChannels()
@@ -939,7 +936,7 @@ export default function EditCommunicationChannelPage() {
           header={
             <CreatePageHeader
               icon={<IconBroadcast />}
-              title={`Edit Communication Channel: ${name}`}
+              title={`Edit External Channel: ${name}`}
               subtitle="Update agent access, provider settings, and write-only credentials."
               backLabel="Back to channels"
               onBack={backToChannels}
@@ -949,7 +946,7 @@ export default function EditCommunicationChannelPage() {
           {loading ? (
             <FormSectionsSkeleton
               className="cu-channel-edit-form"
-              label="Communication channel"
+              label="External channel"
               primaryActionLabel="Save channel"
               sections={3}
             />

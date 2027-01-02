@@ -78,7 +78,7 @@ async function fillStep1AndContinue() {
   fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
   fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-  await screen.findByRole('button', { name: 'Communication channel provider' })
+  await screen.findByRole('button', { name: 'External channel provider' })
 }
 
 /** Leaves the provider step and creates the channel when the step is valid. */
@@ -94,7 +94,7 @@ async function submitFromProviderStep({ everyone = true } = {}) {
 }
 
 function selectProvider(name: string) {
-  fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+  fireEvent.click(screen.getByRole('button', { name: 'External channel provider' }))
   fireEvent.click(screen.getByRole('option', { name }))
 }
 
@@ -176,7 +176,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
     await submitFromProviderStep()
 
     await waitFor(() => {
-      expect(screen.getByText('Communication channel created.')).toBeInTheDocument()
+      expect(screen.getByText('External channel created.')).toBeInTheDocument()
     })
   })
 
@@ -238,9 +238,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 
     fireEvent.change(name, { target: { value: 'a'.repeat(63) } })
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    expect(
-      await screen.findByRole('button', { name: 'Communication channel provider' })
-    ).toBeVisible()
+    expect(await screen.findByRole('button', { name: 'External channel provider' })).toBeVisible()
   })
 
   it('shows provider-scoped credentials without route or Email controls', async () => {
@@ -252,10 +250,8 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 
     await fillStep1AndContinue()
 
-    expect(
-      screen.getByRole('button', { name: 'Communication channel provider' })
-    ).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+    expect(screen.getByRole('button', { name: 'External channel provider' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'External channel provider' }))
     expect(screen.getByRole('option', { name: 'Telegram' })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'Slack' })).toBeInTheDocument()
     expect(screen.queryByRole('option', { name: 'Email' })).not.toBeInTheDocument()
@@ -666,7 +662,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
     const providerSelector = await screen.findByRole('button', {
-      name: 'Communication channel provider',
+      name: 'External channel provider',
     })
     expect(providerSelector).toHaveTextContent('Slack')
 
@@ -732,7 +728,7 @@ describe('CreateCommunicationChannelPage — Slack app manifest', () => {
     fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
     fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    await screen.findByRole('button', { name: 'Communication channel provider' })
+    await screen.findByRole('button', { name: 'External channel provider' })
     selectProvider('Slack')
   }
 
@@ -1049,7 +1045,7 @@ it('starts creation with the provider selected from the channel list tab', async
     </ToastProvider>
   )
   await fillStep1AndContinue()
-  expect(screen.getByRole('button', { name: 'Communication channel provider' })).toHaveTextContent(
+  expect(screen.getByRole('button', { name: 'External channel provider' })).toHaveTextContent(
     'Slack'
   )
   expect(screen.getByLabelText('Slack Bot User OAuth Token')).toBeInTheDocument()
@@ -1070,7 +1066,7 @@ it('keeps access in step three and preserves provider credentials when going bac
   expect(await screen.findByRole('heading', { name: 'Communication access' })).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Create channel' })).toBeInTheDocument()
   expect(
-    screen.queryByRole('button', { name: 'Communication channel provider' })
+    screen.queryByRole('button', { name: 'External channel provider' })
   ).not.toBeInTheDocument()
   expect(api.apiSend).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
@@ -1186,7 +1182,7 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     })
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
-    await screen.findByRole('button', { name: 'Communication channel provider' })
+    await screen.findByRole('button', { name: 'External channel provider' })
     selectTelegramAndToken()
     await submitFromProviderStep()
 
@@ -1481,7 +1477,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     fireEvent.click(screen.getByRole('button', { name: CONFIRM }))
     await waitFor(() =>
       expect(
-        screen.getByText('Communication channel created. 7 members got the agent agent-a.')
+        screen.getByText('External channel created. 7 members got the agent agent-a.')
       ).toBeInTheDocument()
     )
   })
@@ -1590,7 +1586,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     try {
       renderPage()
       expect(
-        await screen.findByText('Communication channel source-channel was not found.')
+        await screen.findByText('External channel source-channel was not found.')
       ).toBeVisible()
     } finally {
       vi.unstubAllGlobals()
@@ -1655,7 +1651,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
         'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.'
       )
     ).toBeVisible()
-    expect(screen.queryByText('Communication channel created.')).not.toBeInTheDocument()
+    expect(screen.queryByText('External channel created.')).not.toBeInTheDocument()
   })
 
   const MAY_BE_CREATED =

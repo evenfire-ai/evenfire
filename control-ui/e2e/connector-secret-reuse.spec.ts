@@ -252,7 +252,7 @@ function appAlert(page: Page) {
  *  the number of steps fails here instead of timing out on a missing button. */
 async function openSecretsStep(page: Page, name: string) {
   await page.goto('/connectors/new')
-  await page.getByPlaceholder('my-mcp-server').fill(name)
+  await page.getByPlaceholder('my-connector').fill(name)
   await page
     .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
     .fill('ghcr.io/example/brave-mcp:1.0')
@@ -397,8 +397,8 @@ test.describe('Connector Secret reuse — change assigned Secret', () => {
 
   async function openChangeFlow(page: Page) {
     await page.goto('/connectors/linear/edit/credentials')
-    await expect(page.getByRole('button', { name: 'Rotate credentials' })).toBeVisible()
-    await expect(page.getByText(`Current Secret: ${LEGACY_SECRET.name}`)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Rotate api-key', exact: true })).toBeVisible()
+    await expect(page.getByLabel('Current Secret').getByText(LEGACY_SECRET.name)).toBeVisible()
     await page.getByRole('button', { name: 'Change assigned Secret' }).click()
     await expect(page.getByLabel(/^Existing Secret/)).toBeEnabled()
     await expect(page.locator('input[type="password"]')).toHaveCount(0)
@@ -451,7 +451,7 @@ test.describe('Connector Secret reuse — change assigned Secret', () => {
     // Correlated readiness: a fresh True resolves the wait without any
     // operator action, then the page reloads the new assignment.
     await expect(page.getByText(/Assigned Secret changed/)).toBeVisible({ timeout: 20_000 })
-    await expect(page.getByText(`Current Secret: ${SHARED_SECRET.name}`)).toBeVisible({
+    await expect(page.getByLabel('Current Secret').getByText(SHARED_SECRET.name)).toBeVisible({
       timeout: 20_000,
     })
     await expect(page.getByRole('button', { name: 'Change assigned Secret' })).toBeFocused()
@@ -488,7 +488,7 @@ test.describe('Connector Secret reuse — change assigned Secret', () => {
     await page.screenshot({ path: evidencePath('pw-04-saved-not-ready.png'), fullPage: true })
 
     await page.getByRole('button', { name: 'Check credentials later' }).click()
-    await expect(page.getByText(`Current Secret: ${SHARED_SECRET.name}`)).toBeVisible()
+    await expect(page.getByLabel('Current Secret').getByText(SHARED_SECRET.name)).toBeVisible()
     await expect(page.getByRole('button', { name: 'Change assigned Secret' })).toBeFocused()
   })
 
@@ -509,7 +509,7 @@ test.describe('Connector Secret reuse — change assigned Secret', () => {
     expect(state.requests.some(r => r.method === 'PUT')).toBe(false)
     expect(state.secretWrites).toEqual([])
     await page.getByRole('button', { name: 'Refresh credentials' }).click()
-    await expect(page.getByText(`Current Secret: ${LEGACY_SECRET.name}`)).toBeVisible()
+    await expect(page.getByLabel('Current Secret').getByText(LEGACY_SECRET.name)).toBeVisible()
   })
 
   test('supports no-op refusal, explicit replacement keys, and cancel with focus return', async ({
@@ -537,7 +537,7 @@ test.describe('Connector Secret reuse — change assigned Secret', () => {
     // Cancel returns to the credentials view with focus on the trigger and
     // nothing written.
     await page.getByRole('button', { name: 'Cancel assignment change' }).click()
-    await expect(page.getByText(`Current Secret: ${LEGACY_SECRET.name}`)).toBeVisible()
+    await expect(page.getByLabel('Current Secret').getByText(LEGACY_SECRET.name)).toBeVisible()
     await expect(page.getByRole('button', { name: 'Change assigned Secret' })).toBeFocused()
     expect(state.requests.some(r => r.method === 'PUT')).toBe(false)
     expect(state.secretWrites).toEqual([])
@@ -562,7 +562,7 @@ test.describe('Connector Secret reuse — change assigned Secret', () => {
     const state = await prepare(page, [current])
 
     await page.goto('/connectors/linear/edit/credentials')
-    await expect(page.getByRole('button', { name: 'Rotate credentials' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Rotate api-key', exact: true })).toBeVisible()
 
     // In-page fetches traverse page.route, so these deliberately issued
     // named-child writes prove the capture itself — not the fallback 404 —

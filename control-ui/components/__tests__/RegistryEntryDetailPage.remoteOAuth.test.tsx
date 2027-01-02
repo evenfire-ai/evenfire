@@ -77,7 +77,7 @@ describe('Marketplace entry detail of a remote-OAuth entry', () => {
     expect(screen.queryByRole('button', { name: 'Installed' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Install' })).toBeNull()
 
-    fireEvent.click(within(slots).getByRole('button', { name: 'Install per context' }))
+    fireEvent.click(within(slots).getByRole('button', { name: 'Install (shared account)' }))
     expect(navigationState.push).toHaveBeenCalledWith(
       CONTROL_ROUTES.connectors.remoteNew({
         entry: '@evenfire/linear-remote',

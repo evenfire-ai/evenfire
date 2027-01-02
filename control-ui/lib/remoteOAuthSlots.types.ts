@@ -16,7 +16,7 @@ export type RemoteOAuthSlotStatus =
 
 export type RemoteOAuthSlotRow = {
   scope: RegistryRemoteOAuthGrantScope
-  /** "Per user" / "Per context". */
+  /** "Per user" / "Shared account". */
   label: string
   status: RemoteOAuthSlotStatus
   /** Manual (by URL) installs of the same URL and grant scope. */

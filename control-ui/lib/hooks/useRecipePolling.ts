@@ -59,7 +59,7 @@ export function useRecipePolling({
           return
         }
         if (!silent && isMountedRef.current) {
-          setError(fetchError instanceof Error ? fetchError.message : 'Failed to load recipes')
+          setError(fetchError instanceof Error ? fetchError.message : 'Failed to load plugins')
         }
       } finally {
         if (showLoading && isMountedRef.current) {

@@ -46,9 +46,9 @@ test.describe('optional QA recorder: Control UI navigation', () => {
     //    /hosts page (the browser URL is not stable across rewrites), so assert
     //    page CONTENT (HostTable's TablePanelHeader subtitle), not the URL.
     await mainNav.getByRole('link', { name: 'Agents', exact: true }).click()
-    await expect(
-      page.getByText('Manage available agents and their host mappings.', { exact: true })
-    ).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByText('Manage available agents.', { exact: true })).toBeVisible({
+      timeout: 20_000,
+    })
     await expectPersistentSidebar()
     await screenshotAndLog(page, testInfo, 'control-ui-navigation-agents')
 

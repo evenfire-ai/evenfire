@@ -76,8 +76,8 @@ const USER_TABS: UserTab[] = [
 
 const USER_TAB_LABELS: Record<UserTab, string> = {
   contact: 'Contact',
-  'linked-accounts': 'Linked accounts',
-  'communication-channels': 'Communication Channels',
+  'linked-accounts': 'Social channels',
+  'communication-channels': 'External Channels',
   teams: 'Teams',
   agents: 'Agents',
 }
@@ -666,7 +666,7 @@ export default function UserDetailsPage() {
       </button>
     ) : activeTab === 'linked-accounts' ? (
       <button
-        aria-label="Reload linked accounts"
+        aria-label="Reload social channels"
         className="cu-btn cu-btn--icon cu-btn--ghost"
         disabled={linkedAccountsRefreshDisabled || !refreshLinkedAccounts}
         onClick={() => refreshLinkedAccounts?.()}
@@ -789,7 +789,7 @@ export default function UserDetailsPage() {
       subtitle={
         initialLoading
           ? 'Loading member details...'
-          : 'Channels, linked accounts, connector access, teams, and agents.'
+          : 'Contact details, social channels, external channels, teams, and agents.'
       }
       tabAriaLabel="Member sections"
       tabs={USER_TABS.map(tab => ({
@@ -881,15 +881,15 @@ export default function UserDetailsPage() {
             Conversations this member connected from Profile UI.
           </p>
           {initialLoading ? (
-            <div className="cu-empty">Loading communication channels...</div>
+            <div className="cu-empty">Loading external channels...</div>
           ) : userCommunicationConversations.length === 0 ? (
-            <div className="cu-empty">No connected communication channel conversations.</div>
+            <div className="cu-empty">No connected external channel conversations.</div>
           ) : (
             <TableViewport className="cu-table-wrap">
               <DataTable className="eft-table cu-table">
                 <thead>
                   <tr>
-                    <th>Communication channel</th>
+                    <th>External channel</th>
                     <th>Provider</th>
                     <th>Type</th>
                     <th>Name</th>

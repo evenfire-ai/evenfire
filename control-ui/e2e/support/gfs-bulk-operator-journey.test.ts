@@ -24,7 +24,7 @@ import {
 import { exerciseGfsPerHostIsolationJourney } from './gfs-per-host-isolation-journey.test'
 import { exerciseGfsResourceCrudJourney } from './gfs-resource-crud-journey.test'
 
-const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or workflows'
+const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or plugins'
 
 async function chooseGrantSubject(
   panel: ReturnType<Page['getByRole']>,

@@ -117,11 +117,11 @@ describe('LlmCredentialFields (additive provider editor)', () => {
     expect(vertex.tagName).toBe('TEXTAREA')
   })
 
-  it('shows the non-secret env hint pointing at Host → Environment (no editor)', () => {
+  it('shows the non-secret env hint pointing at Agent → Advanced → Env vars (no editor)', () => {
     render(<Harness />)
     addProvider('bedrock')
     expect(screen.getByText(/AWS_REGION/)).toBeInTheDocument()
-    const links = screen.getAllByRole('link', { name: /Host → Environment/i })
+    const links = screen.getAllByRole('link', { name: /Agent → Advanced → Env vars/i })
     expect(links.length).toBeGreaterThan(0)
     expect(links[0]).toHaveAttribute('href', '/agents')
   })

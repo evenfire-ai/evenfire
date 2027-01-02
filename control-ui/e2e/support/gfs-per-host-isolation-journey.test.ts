@@ -7,7 +7,7 @@ type PerHostIsolationJourneyInput = {
   unchangedHostSubjectIds: string[]
 }
 
-const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or workflows'
+const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or plugins'
 const TARGET_HOST_SEARCH = 'chatllm'
 const TARGET_HOST_LABEL = 'chatllm (Stateful)'
 const TARGET_HOST_SUBJECT_ID = '1st:mcp-host/chatllm'

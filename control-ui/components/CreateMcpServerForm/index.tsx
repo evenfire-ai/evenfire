@@ -552,7 +552,7 @@ export function CreateMcpServerForm({
                   onChange={event =>
                     setName(event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))
                   }
-                  placeholder="my-mcp-server"
+                  placeholder="my-connector"
                   disabled={submitting}
                   autoFocus
                   value={name}

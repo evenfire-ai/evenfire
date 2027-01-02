@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render as rtlRender,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import * as api from '../../lib/api'
 import * as clipboard from '../../lib/clipboard'
 import * as remoteMcp from '../../lib/remoteMcp'
@@ -175,6 +182,22 @@ describe('AddRemoteServerWizard', () => {
     expect(screen.getByLabelText(/Client secret/)).toHaveAttribute('type', 'password')
   })
 
+  it('says a shared account covers every agent that shares one connector set', async () => {
+    discoverMock.mockResolvedValue(discovered(NOTION_DISCOVER))
+    renderWizard()
+    await fillIdentity()
+    clickDetect()
+
+    const grantScope = await screen.findByLabelText('Grant scope')
+    const shared = within(grantScope).getByRole('option', { name: /^Shared account/ })
+    expect(shared).toHaveTextContent(/agents that share one connector set also share the account/i)
+    expect(
+      screen.getByText(
+        /authorized once per agent, or once for all agents that share one connector set/i
+      )
+    ).toBeInTheDocument()
+  })
+
   it('does not show credential fields for cimd or dcr modes', async () => {
     discoverMock.mockResolvedValue(discovered(LINEAR_DISCOVER)) // cimd
     renderWizard()
@@ -225,7 +248,7 @@ describe('AddRemoteServerWizard', () => {
     await screen.findByText('https://mcp.linear.app/authorize')
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' })) // → Confirm
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     await waitFor(() => expect(installMock).toHaveBeenCalledTimes(1))
     expect(installMock).toHaveBeenCalledWith(
@@ -245,7 +268,7 @@ describe('AddRemoteServerWizard', () => {
     // The server is enabled in no Context yet, so the success copy points at agent access.
     expect(
       await screen.findByText(
-        'Remote server linear installed. Give agents access from the Installed Connectors list whenever you’re ready.'
+        'Remote connector linear installed. Give agents access from the Installed Connectors list whenever you’re ready.'
       )
     ).toBeInTheDocument()
   })
@@ -261,7 +284,7 @@ describe('AddRemoteServerWizard', () => {
     await screen.findByText('https://mcp.linear.app/authorize')
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     const error = await screen.findByText(/callback url is not configured/i)
     expect(error).toHaveTextContent('CONTROL_API_OAUTH_CALLBACK_BASE_URL')
@@ -314,7 +337,7 @@ describe('AddRemoteServerWizard', () => {
 
     // The banner persists on the confirm step.
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    await screen.findByRole('button', { name: 'Install remote server' })
+    await screen.findByRole('button', { name: 'Install remote connector' })
     expect(screen.getByText(/Couldn't confirm the MCP endpoint/i)).toBeInTheDocument()
   })
 
@@ -353,7 +376,7 @@ describe('AddRemoteServerWizard', () => {
     await screen.findByText('https://mcp.notion.com/authorize')
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     expect(await screen.findByText(/isn't reachable at that URL/i)).toBeInTheDocument()
     expect(screen.getByText(/https:\/\/mcp\.vercel\.com\//)).toBeInTheDocument()
@@ -382,7 +405,7 @@ describe('AddRemoteServerWizard', () => {
     await screen.findByText('https://mcp.notion.com/authorize')
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     expect(
       await screen.findByText(
@@ -441,7 +464,7 @@ describe('AddRemoteServerWizard', () => {
     fireEvent.change(screen.getByLabelText(/Client ID/), { target: { value: 'cid' } })
     fireEvent.change(screen.getByLabelText(/Client secret/), { target: { value: 'secret' } })
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     await waitFor(() => expect(installMock).toHaveBeenCalledTimes(1))
     expect(installMock).toHaveBeenCalledWith(
@@ -478,7 +501,7 @@ describe('AddRemoteServerWizard', () => {
     fireEvent.change(screen.getByLabelText(/Client ID/), { target: { value: 'cid' } })
     fireEvent.change(screen.getByLabelText(/Client secret/), { target: { value: 'secret' } })
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Install remote connector' }))
 
     const uri = await screen.findByRole('textbox', { name: 'Redirect URI' })
     expect(uri).toHaveValue(PRE_REGISTERED_SHARED_INSTALLED.redirectUri)
@@ -524,7 +547,7 @@ describe('AddRemoteServerWizard', () => {
     expect(screen.queryByRole('textbox', { name: 'Redirect URI' })).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    await screen.findByRole('button', { name: 'Install remote server' })
+    await screen.findByRole('button', { name: 'Install remote connector' })
     expect(screen.getByRole('region', { name: 'Authorization server hosts' })).toHaveTextContent(
       'auth.atlassian.com'
     )
@@ -582,7 +605,7 @@ describe('AddRemoteServerWizard', () => {
 
   async function toConfirm() {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    return screen.findByRole('button', { name: 'Install remote server' })
+    return screen.findByRole('button', { name: 'Install remote connector' })
   }
 
   it('entra 1: tenant_required asks for the tenant instead of showing an error', async () => {
@@ -641,7 +664,7 @@ describe('AddRemoteServerWizard', () => {
     expect(screen.getByRole('region', { name: 'Install summary' })).toHaveTextContent(
       `Scopes${WORKIQ_DISCOVER.detected.scopes.join(' ')}`
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Install remote connector' }))
 
     await waitFor(() => expect(installMock).toHaveBeenCalledTimes(1))
     expect(lastInstallBody()).toMatchObject({
@@ -664,7 +687,7 @@ describe('AddRemoteServerWizard', () => {
     })
     fillCredentials()
     await toConfirm()
-    fireEvent.click(screen.getByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Install remote connector' }))
 
     await waitFor(() => expect(installMock).toHaveBeenCalledTimes(1))
     expect(lastInstallBody()?.scopes).toEqual(['api://workiq.svc.cloud.microsoft/WorkIQAgent.Ask'])
@@ -676,7 +699,7 @@ describe('AddRemoteServerWizard', () => {
     fireEvent.change(scopesInput(), { target: { value: '   ' } })
     fillCredentials()
     await toConfirm()
-    fireEvent.click(screen.getByRole('button', { name: 'Install remote server' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Install remote connector' }))
 
     await waitFor(() => expect(installMock).toHaveBeenCalledTimes(1))
     expect(lastInstallBody()?.scopes).toEqual(WORKIQ_DISCOVER.detected.scopes)

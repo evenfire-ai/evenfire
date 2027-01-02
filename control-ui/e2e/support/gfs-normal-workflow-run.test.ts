@@ -163,7 +163,7 @@ async function adminRequest<T>(page: Page, path: string): Promise<{ body: T; sta
 }
 async function triggerRun(page: Page, recipeName: string): Promise<string> {
   await loginControlUi(page)
-  const pluginsNavigation = page.getByRole('link', { name: 'Plugins', exact: true })
+  const pluginsNavigation = page.getByRole('link', { name: 'Installed Plugins', exact: true })
   await expect(pluginsNavigation).toBeVisible({ timeout: 20_000 })
   await pluginsNavigation.click()
   await expect(page).toHaveURL(/\/plugins(?:$|\?)/, { timeout: 20_000 })
@@ -181,7 +181,7 @@ async function triggerRun(page: Page, recipeName: string): Promise<string> {
   await expect(page.getByRole('heading', { name: recipeName })).toBeVisible({
     timeout: 20_000,
   })
-  await expect(page.getByText(/Loading recipe/)).toBeHidden({ timeout: 120_000 })
+  await expect(page.getByText(/Loading plugin\b/)).toBeHidden({ timeout: 120_000 })
 
   const runsTab = page.getByRole('tab', { name: /Runs/ })
   await expect(runsTab).toBeVisible({ timeout: 20_000 })

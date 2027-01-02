@@ -164,8 +164,8 @@ export function CommunicationChannelsTable({
     if (!name) return
 
     const ok = await confirm({
-      title: 'Delete Communication Channel',
-      message: `Delete communication channel ${key}? Deleting it does not remove anyone's access to the agent.`,
+      title: 'Delete External Channel',
+      message: `Delete external channel ${key}? Deleting it does not remove anyone's access to the agent.`,
       confirmLabel: 'Delete',
       tone: 'danger',
     })
@@ -176,7 +176,7 @@ export function CommunicationChannelsTable({
     try {
       await apiSend('DELETE', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`)
       await onChanged()
-      showToast(`Communication channel ${key} deleted.`, { tone: 'success' })
+      showToast(`External channel ${key} deleted.`, { tone: 'success' })
     } catch (e) {
       setError(e instanceof Error ? e.message : `Failed to delete ${key}`)
     } finally {
@@ -193,9 +193,7 @@ export function CommunicationChannelsTable({
           title={
             <>
               <IconBroadcast />
-              {isInitialLoad
-                ? 'Communication channels'
-                : `Communication channels (${filteredRows.length})`}
+              {isInitialLoad ? 'External channels' : `External channels (${filteredRows.length})`}
             </>
           }
           subtitle="Route channel messages to the selected agent."
@@ -216,7 +214,7 @@ export function CommunicationChannelsTable({
                 className="cu-btn cu-btn--icon cu-btn--toolbar"
                 onClick={() => void onRefresh()}
                 disabled={refreshing || isInitialLoad}
-                aria-label={refreshing ? 'Refreshing…' : 'Reload communication channels'}
+                aria-label={refreshing ? 'Refreshing…' : 'Reload external channels'}
               >
                 <IconRefresh
                   className={refreshing ? 'cu-spin' : undefined}
@@ -231,7 +229,7 @@ export function CommunicationChannelsTable({
               value={searchQuery}
               onChange={setSearchQuery}
               placeholder="Search channels"
-              ariaLabel="Search communication channels"
+              ariaLabel="Search external channels"
               disabled={isInitialLoad}
             />
           }
@@ -276,7 +274,7 @@ export function CommunicationChannelsTable({
                 <TableStateRow
                   colSpan={columns.length}
                   kind="loading"
-                  message="Loading communication channels…"
+                  message="Loading external channels…"
                 />
               ) : filteredRows.length === 0 ? (
                 <TableStateRow

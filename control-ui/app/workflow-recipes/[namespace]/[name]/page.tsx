@@ -88,15 +88,19 @@ function formatTime(value: string | null | undefined): string {
   }
 }
 
+function triggererLabel(kind: string): string {
+  return kind === 'workflow' ? 'plugin' : kind
+}
+
 function formatTriggerer(run: WorkflowRunSummary): string {
   if (run.actor?.userId) return `user ${run.actor.userId.slice(0, 8)}`
-  if (run.actor?.hostRef) return `host ${run.actor.hostRef}`
-  if (run.actor?.type) return run.actor.type
+  if (run.actor?.hostRef) return `agent ${run.actor.hostRef}`
+  if (run.actor?.type) return triggererLabel(run.actor.type)
   const t = run.triggerer
   if (!t) return '—'
   if (t.userId) return `user ${t.userId.slice(0, 8)}`
-  if (t.hostRef) return `host ${t.hostRef}`
-  if (t.kind) return t.kind
+  if (t.hostRef) return `agent ${t.hostRef}`
+  if (t.kind) return triggererLabel(t.kind)
   return '—'
 }
 
@@ -368,7 +372,7 @@ function WorkflowRecipeDetailContent() {
       } catch (err) {
         if (!mountedRef.current) return
         if (!silent) {
-          setRecipeError(err instanceof Error ? err.message : 'Failed to load recipe')
+          setRecipeError(err instanceof Error ? err.message : 'Failed to load plugin')
         }
       } finally {
         if (mountedRef.current && !silent) setLoadingRecipe(false)
@@ -734,7 +738,7 @@ function WorkflowRecipeDetailContent() {
           ) : (
             <div className="cu-card">
               <div className="cu-card__body">
-                <SectionLoadingSkeleton label="Loading recipe permissions" rows={3} />
+                <SectionLoadingSkeleton label="Loading plugin permissions" rows={3} />
               </div>
             </div>
           )
@@ -787,7 +791,7 @@ function WorkflowRecipeDetailContent() {
                         const shortId = run.id.slice(0, 8)
                         const canOpenRun = run.isClickable !== false
                         const openLabel = isCurrentExecutionRow
-                          ? 'Open current execution status'
+                          ? 'Open current run status'
                           : `Open run ${shortId}`
                         const openRun = () => {
                           if (!canOpenRun) return
@@ -836,7 +840,7 @@ function WorkflowRecipeDetailContent() {
                               </span>
                               {run.isCurrentExecution ? (
                                 <span className="cu-muted" style={{ marginLeft: 8 }}>
-                                  current execution
+                                  current run
                                 </span>
                               ) : null}
                             </td>
@@ -1047,7 +1051,7 @@ function ConditionsTab({ status }: { status: Record<string, unknown> | null }) {
     <div className="cu-card">
       <TablePanelHeader
         title={<>Conditions ({conditions.length})</>}
-        subtitle="Plugin-level signals reported by the workflow-recipes controller."
+        subtitle="Plugin-level signals reported by the plugin controller (workflow-recipes)."
       />
       {conditions.length === 0 ? (
         <div className="cu-empty">

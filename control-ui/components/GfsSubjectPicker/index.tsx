@@ -1,15 +1,14 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { SelectionDropdownOption } from '@components/SelectionDropdown/types'
 import { IconRobot, IconShield, IconUser, IconUsers, IconWorkflow } from '@components/Sidebar/icons'
 import { IconX } from '@components/icons'
 import { Button, TextInput } from '@components/ui'
-import type { GfsSubjectPickerProps } from './types'
+import type { GfsSubjectPickerOption, GfsSubjectPickerProps } from './types'
 
-const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or workflows'
+const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or plugins'
 
-function optionMatches(option: SelectionDropdownOption, query: string): boolean {
+function optionMatches(option: GfsSubjectPickerOption, query: string): boolean {
   const normalized = query.trim().toLowerCase()
   if (!normalized) return true
   return [option.label, option.description, option.badge]
@@ -17,12 +16,12 @@ function optionMatches(option: SelectionDropdownOption, query: string): boolean 
     .some(value => String(value).toLowerCase().includes(normalized))
 }
 
-function subjectAvatarClass(option: SelectionDropdownOption): string {
-  return `cu-gfs-subject-picker__avatar cu-gfs-subject-picker__avatar--${option.badge?.toLowerCase() || 'user'}`
+function subjectAvatarClass(option: GfsSubjectPickerOption): string {
+  return `cu-gfs-subject-picker__avatar cu-gfs-subject-picker__avatar--${option.kind}`
 }
 
-function subjectAvatarContent(option: SelectionDropdownOption): React.ReactNode {
-  switch (option.badge?.toLowerCase()) {
+function subjectAvatarContent(option: GfsSubjectPickerOption): React.ReactNode {
+  switch (option.kind) {
     case 'agent':
       return <IconRobot />
     case 'operator':
@@ -82,7 +81,7 @@ export function GfsSubjectPicker({
     if (disabled) setOpen(false)
   }, [disabled])
 
-  function selectSubject(option: SelectionDropdownOption) {
+  function selectSubject(option: GfsSubjectPickerOption) {
     onChange([...value, option.value])
     setQuery('')
     focusInput()

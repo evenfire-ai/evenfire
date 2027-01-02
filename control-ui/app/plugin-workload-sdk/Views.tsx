@@ -14,7 +14,7 @@ import type {
 } from '@lib/api'
 
 const GRANT_COLUMNS: TableHeaderColumn[] = [
-  { key: 'recipe', label: 'Recipe', width: '12rem' },
+  { key: 'recipe', label: 'Plugin', width: '12rem' },
   { key: 'namespace', label: 'Namespace', width: '10rem' },
   { key: 'family', label: 'Capability', width: '13rem' },
   { key: 'allowlist', label: 'Allowlist' },
@@ -25,7 +25,7 @@ const GRANT_COLUMNS: TableHeaderColumn[] = [
 
 const INVOCATION_COLUMNS: TableHeaderColumn[] = [
   { key: 'created', label: 'Created' },
-  { key: 'recipe', label: 'Recipe' },
+  { key: 'recipe', label: 'Plugin' },
   { key: 'caller', label: 'Caller' },
   { key: 'method', label: 'Method' },
   { key: 'detail', label: 'Model / Event' },
@@ -103,7 +103,7 @@ export function GrantsView({
     return (
       <div className="cu-card__body">
         <div className="cu-empty">
-          No SDK grants yet. Click <strong>New grant</strong> to authorize a recipe capability.
+          No SDK grants yet. Click <strong>New grant</strong> to authorize a plugin capability.
         </div>
       </div>
     )
@@ -226,10 +226,10 @@ export function InvocationsView({
         <TextInput
           compact
           narrow
-          placeholder="Recipe name"
+          placeholder="Plugin name"
           value={filterRecipe}
           onChange={e => onFilterRecipe(e.target.value)}
-          aria-label="Filter by recipe name"
+          aria-label="Filter by plugin name"
         />
         <SelectInput
           compact

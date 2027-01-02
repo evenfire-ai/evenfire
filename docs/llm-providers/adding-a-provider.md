@@ -193,8 +193,8 @@ refused for it.
   in `PROVIDER_CREDENTIAL_SLOTS`. The credential-exclusion boundary
   (`userEnvSnapshot`) derives from the full slot set — never `primarySlot()`.
 - Non-secret, per-Host config (region, project, endpoint) goes in
-  `PROVIDER_NON_SECRET_ENV`, surfaced in the UI as a "configure in Host →
-  Environment" hint, never a secret field. It is not in the pod env: mcp-host
+  `PROVIDER_NON_SECRET_ENV`, surfaced in the UI as a "set under Agent →
+  Advanced → Env vars" hint, never a secret field. It is not in the pod env: mcp-host
   resolves it from the watched per-Host `host-<ref>-env` / `-env-secret` and
   passes the driver a lookup (`ProviderEnvLookup`, `src/llm/providerEnv.ts`)
   limited to the provider's declared names (`process.env` outside a Host pod,

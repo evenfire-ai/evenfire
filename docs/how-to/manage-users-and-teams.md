@@ -13,19 +13,19 @@ Both are managed in **Control UI → Users & Teams**.
 
 ## Where it lives
 
-| Screen        | Path                                | What you do there                                                                      |
-| ------------- | ----------------------------------- | -------------------------------------------------------------------------------------- |
-| Members tab   | `/users-and-teams/users`            | List members and pending member invitations; create, open, or delete a member          |
-| Teams tab     | `/users-and-teams/teams`            | List teams; create, open, or delete a team                                             |
-| Admins tab    | `/users-and-teams/admins`           | List control admins and pending admin invitations; invite or delete an admin           |
-| Invite admin  | `/users-and-teams/admins/new`       | The admin invitation wizard                                                            |
-| Member detail | `/users-and-teams/users/<id>/<tab>` | Tabs: **Contact**, **Linked accounts**, **Communication Channels**, **Teams**, **Agents** |
-| Team detail   | `/users-and-teams/teams/<id>/<tab>` | Tabs: **Members**, **Agents**                                                          |
+| Screen        | Path                                | What you do there                                                                    |
+| ------------- | ----------------------------------- | ------------------------------------------------------------------------------------ |
+| Members tab   | `/users-and-teams/users`            | List members and pending member invitations; create, open, or delete a member        |
+| Teams tab     | `/users-and-teams/teams`            | List teams; create, open, or delete a team                                           |
+| Admins tab    | `/users-and-teams/admins`           | List control admins and pending admin invitations; invite or delete an admin         |
+| Invite admin  | `/users-and-teams/admins/new`       | The admin invitation wizard                                                          |
+| Member detail | `/users-and-teams/users/<id>/<tab>` | Tabs: **Contact**, **Social channels**, **External Channels**, **Teams**, **Agents** |
+| Team detail   | `/users-and-teams/teams/<id>/<tab>` | Tabs: **Members**, **Agents**                                                        |
 
 `/users-and-teams` opens the Members tab. Older `/profile-admin/*` links
 redirect here, and the old `contexts` and `access` tab URLs on member and team
 pages redirect to the **Agents** tab. The old `approval-dms` tab URL on member
-pages redirects to the **Linked accounts** tab.
+pages redirects to the **Social channels** tab.
 
 ## Team roles
 
@@ -249,7 +249,7 @@ approval buttons do nothing and no notification is sent. Giving the person an
 agent, adding them to a list or opening a channel again does not let them in.
 They keep their agents in the Desktop App.
 
-- **From the Control UI:** open the person's page, tab **Linked accounts**, and
+- **From the Control UI:** open the person's page, tab **Social channels**, and
   choose **Revoke** on an account, or **Remove** on an identity without a
   conversation. This ends every link the person has in that Slack workspace or
   Teams tenant, or in Telegram, and excludes them from it.
@@ -420,7 +420,7 @@ on the agent's channels tab. The page has two lists. Each shows at most 200 rows
 and says when there are more.
 
 **Linked people** are the people whose account is linked, with how and since when.
-Open a person to see or revoke their linked accounts.
+Open a person to see or revoke their social channels.
 
 - For Slack and Teams, the list has the people who linked their account in this
   channel or who, with an account linked in another channel, used the agent here.
@@ -433,11 +433,11 @@ Open a person to see or revoke their linked accounts.
 **Senders without a link** are the Slack and Teams accounts of the last 30 days
 that an email lookup did not link, with its result.
 
-| Last email lookup | What you can do |
-|---|---|
-| "Not eligible for email linking: …" | The provider's answer cannot be used, for one of the reasons in the text. A person with an Evenfire account can link with a code. |
-| "No single active Evenfire user with this email" | Create the member, or correct the email of the member. When two members have the same email, change one of them. A member can also link with a code. |
-| "Matched an Evenfire user who could not use this channel" | Give that person the agent and, when the channel uses a list, add them to it. If an administrator excluded them, revert the exclusion. |
+| Last email lookup                                         | What you can do                                                                                                                                      |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "Not eligible for email linking: …"                       | The provider's answer cannot be used, for one of the reasons in the text. A person with an Evenfire account can link with a code.                    |
+| "No single active Evenfire user with this email"          | Create the member, or correct the email of the member. When two members have the same email, change one of them. A member can also link with a code. |
+| "Matched an Evenfire user who could not use this channel" | Give that person the agent and, when the channel uses a list, add them to it. If an administrator excluded them, revert the exclusion.               |
 
 This is not a list of everyone who was refused. It leaves out, for example, the
 senders of Telegram, the ones whose lookup failed or was paused, all of them when
@@ -451,23 +451,23 @@ There is no "deactivate" for members. The options are:
 - **Remove from a team** (team detail → member row → **Remove member**). This
   ends that one membership. The account stays.
 - **Delete member** (Members tab or member detail). This ends the member's team
-  memberships, direct agent access, Context membership, workflow grants, file
-  grants and shares, personal connector sign-ins, open approval requests and
-  sessions, and the open member and password reset invitations to their address.
+  memberships, access to agents, permission to run plugins, EvenDrive grants and
+  shares, personal connector sign-ins, open approval requests and sessions, and
+  the open member and password reset invitations to their address.
   If one of these cannot be ended, nothing changes and you can try again. Then
   do the steps in [After you delete a member](#after-you-delete-a-member). If
   the member was the only person on some teams, you can tick **Delete empty
   teams too**. The account is hard-deleted, or kept as a retired record if it was
   ever linked to a control admin, if the person ever signed in through OIDC, or
-  if OIDC member sign-in is on. Its linked accounts are disabled either way. A
+  if OIDC member sign-in is on. Its social channels are disabled either way. A
   hard delete also deletes the person's
   [exclusions](#agent-access-through-external-channels): if you invite them
   again, exclude them again.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with
   no active members, and returns `team_not_empty` otherwise. Remove or delete
-  its members first. A team referenced by workflow audit history is kept, and
+  its members first. A team referenced by plugin audit history is kept, and
   the API returns `team_has_audit_history`. Deleting the team also removes its
-  pending invitations and its agent and Context grants.
+  pending invitations and its access to agents.
 - **Delete admin** (Admins tab). This removes the admin's Control UI access
   immediately: their sessions end and their EvenDrive operator link is
   revoked. It also revokes their pending or opened Control Admin invitations

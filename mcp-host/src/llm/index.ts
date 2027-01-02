@@ -97,7 +97,7 @@ export type CreateLlmProviderOptions = {
   /**
    * Non-secret provider env source (see ./providerEnv). Omitted → process.env.
    * mcp-host's Host runtime passes the per-Host env from ConfigStore so values
-   * set under Control UI Host → Environment reach the drivers.
+   * set under Control UI Agent → Advanced → Env vars reach the drivers.
    */
   env?: ProviderEnvLookup
 }

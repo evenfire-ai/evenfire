@@ -43,9 +43,7 @@ export function CommunicationChannelsContent({
       setError('')
     } catch (nextError) {
       if (signal?.aborted || id !== listRequestId.current || isSilentApiError(nextError)) return
-      setError(
-        nextError instanceof Error ? nextError.message : 'Failed to load communication channels'
-      )
+      setError(nextError instanceof Error ? nextError.message : 'Failed to load external channels')
     } finally {
       listReadsPending.current -= 1
     }

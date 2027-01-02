@@ -321,7 +321,7 @@ export function ChannelCredentialsPanel({
         <>
           {fields.length === 0 ? (
             <div className="cu-empty">
-              Select a communication channel provider to configure its credentials.
+              Select an external channel provider to configure its credentials.
             </div>
           ) : (
             <div className="cu-form-stack">

@@ -29,7 +29,7 @@ export const BUDGET_DIMENSION_LABELS: Record<string, string> = {
   llm_secret_name: 'Secret',
   context_ref: 'Connector scope',
   source_kind: 'Source',
-  recipe_name: 'Recipe',
+  recipe_name: 'Plugin',
   cron_job_id: 'Cron job',
 }
 

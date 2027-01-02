@@ -114,7 +114,13 @@ describe('RegistryInstallPage — remote-OAuth entries', () => {
   it('a two-slot entry asks which slot to install and opens the wizard for that one', async () => {
     renderFor(CURATOR_CIMD_ENTRY)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Install per context' }))
+    const sharedSlot = await screen.findByRole('button', { name: 'Install with a shared account' })
+    expect(
+      screen.getByText(
+        'A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it.'
+      )
+    ).toBeInTheDocument()
+    fireEvent.click(sharedSlot)
     expect(mockPush).toHaveBeenCalledWith(
       CONTROL_ROUTES.connectors.remoteNew({
         entry: '@evenfire/linear-remote',
@@ -141,7 +147,7 @@ describe('RegistryInstallPage — remote-OAuth entries', () => {
       '@evenfire/broken-remote v1.0.0 cannot be installed (setup_guide_required)'
     )
     expect(mockReplace).not.toHaveBeenCalled()
-    expect(screen.queryByRole('button', { name: /Install per/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Install (per|with)/ })).not.toBeInTheDocument()
     expectNoInstallForm()
   })
 

@@ -120,10 +120,10 @@ export async function createTelegramCommunicationChannelFromControlUi(
   const baseUrl = requireControlUiBaseUrl()
   await controlUiWatchdogStep('login Control UI', 35_000, () => loginControlUi(page, baseUrl))
 
-  await controlUiWatchdogStep('open communication channels tab', 35_000, async () => {
+  await controlUiWatchdogStep('open external channels tab', 35_000, async () => {
     await externalChannelsNav(page).click()
     await expect(page).toHaveURL(/\/communication-channels(?:$|[?#])/, { timeout: 30_000 })
-    await expect(page.getByText(/Communication channels/i).first()).toBeVisible({
+    await expect(page.locator('.cu-panel-title')).toContainText('External channels', {
       timeout: 30_000,
     })
   })
@@ -131,7 +131,7 @@ export async function createTelegramCommunicationChannelFromControlUi(
   await controlUiWatchdogStep('open create channel form', 35_000, async () => {
     await page.getByRole('button', { name: 'Add channel' }).click()
     await expect(page).toHaveURL(/\/communication-channels\/new$/, { timeout: 30_000 })
-    await expect(page.getByRole('heading', { name: 'Create communication channel' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Create external channel' })).toBeVisible()
     await dismissOptionalAdminEmailAlert(page)
   })
 
@@ -164,7 +164,7 @@ export async function createTelegramCommunicationChannelFromControlUi(
     await expect(memberOption).toHaveAttribute('aria-selected', 'true')
   })
 
-  await controlUiWatchdogStep('submit Telegram communication channel', 45_000, async () => {
+  await controlUiWatchdogStep('submit Telegram external channel', 45_000, async () => {
     await page.getByRole('button', { name: 'Create channel' }).click()
     await expect(page).toHaveURL(/\/communication-channels(?:$|[?#])/, { timeout: 45_000 })
     await expect(

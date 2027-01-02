@@ -20,9 +20,12 @@ import { useToast } from '@components/Toast'
 import { IconRefresh, IconX } from '@components/icons'
 import { Button } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
+import { agentNamesForContextAccess, contextAgentsLabel } from '@lib/agentAccessCompatibility'
 import {
+  type HostResource,
   type SharedFileSystemResource,
   deleteSharedFileSystem,
+  getHosts,
   getSharedFileSystems,
   isSilentApiError,
 } from '@lib/api'
@@ -32,9 +35,13 @@ const SHARED_FILE_SYSTEM_COLUMNS: TableHeaderColumn[] = [
   { key: 'phase', label: 'Phase' },
   { key: 'capacity', label: 'Capacity' },
   { key: 'storage-class', label: 'Storage Class' },
-  { key: 'mounted-by-contexts', label: 'Mounted by Contexts' },
+  { key: 'mounted-by-contexts', label: 'Mounted by' },
   { key: 'actions', label: 'Actions', width: '8rem', align: 'right' },
 ]
+
+function mountedContextNames(item: SharedFileSystemResource): string[] {
+  return (item.status?.mountedByContexts || []).map(context => context.name)
+}
 
 const DELETE_REFRESH_DELAY_MS = 1200
 const DELETE_REFRESH_ATTEMPTS = 6
@@ -54,6 +61,8 @@ export default function SharedFileSystemsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [items, setItems] = useState<SharedFileSystemResource[]>([])
+  // undefined while the agent list loads, null when it could not be loaded.
+  const [hosts, setHosts] = useState<HostResource[] | null>()
   const [searchQuery, setSearchQuery] = useState('')
   const [deletingNames, setDeletingNames] = useState<Set<string>>(() => new Set())
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
@@ -71,7 +80,7 @@ export default function SharedFileSystemsPage() {
         return nextItems
       } catch (e) {
         if (isSilentApiError(e)) return null
-        const message = e instanceof Error ? e.message : 'Failed to load shared filesystems'
+        const message = e instanceof Error ? e.message : 'Failed to load Agent Files'
         if (toastOnError) showToast(message, { tone: 'error' })
         else setError(message)
         return null
@@ -81,6 +90,17 @@ export default function SharedFileSystemsPage() {
     },
     [showToast]
   )
+
+  // Apart from the files, so a slow or failed agent list never holds them back. A failed reload
+  // keeps the agents already shown.
+  const loadHosts = useCallback(async () => {
+    try {
+      const response = await getHosts()
+      setHosts(response.items ?? [])
+    } catch {
+      setHosts(current => current ?? null)
+    }
+  }, [])
 
   const markDeleting = useCallback((name: string, deleting: boolean) => {
     if (!mountedRef.current) return
@@ -109,7 +129,7 @@ export default function SharedFileSystemsPage() {
     }
 
     markDeleting(name, false)
-    showToast(`Shared filesystem "${name}" is still being removed. Refresh again in a moment.`, {
+    showToast(`Agent Files "${name}" is still being removed. Refresh again in a moment.`, {
       tone: 'info',
       durationMs: 6000,
     })
@@ -123,7 +143,8 @@ export default function SharedFileSystemsPage() {
 
   useEffect(() => {
     void load()
-  }, [load])
+    void loadHosts()
+  }, [load, loadHosts])
 
   async function handleDelete(name: string) {
     if (deletingNames.has(name)) return
@@ -133,7 +154,7 @@ export default function SharedFileSystemsPage() {
     try {
       await deleteSharedFileSystem(name)
       setDeleteTarget(null)
-      showToast(`Shared filesystem "${name}" is being deleted.`, { tone: 'success' })
+      showToast(`Agent Files "${name}" is being deleted.`, { tone: 'success' })
 
       const latest = await load({ silent: true, toastOnError: true })
       if (!latest || latest.some(item => item.metadata?.name === name)) {
@@ -148,13 +169,20 @@ export default function SharedFileSystemsPage() {
     }
   }
 
+  function mountingAgentNames(item: SharedFileSystemResource): string {
+    return agentNamesForContextAccess(mountedContextNames(item), hosts ?? []).join(', ')
+  }
+
   const normalizedSearch = searchQuery.trim().toLowerCase()
   const filteredItems = normalizedSearch
     ? items.filter(item => {
         const name = item.metadata?.name || ''
         const phase = item.status?.phase || ''
         const storageClass = item.status?.storageClassName || item.spec?.storageClassName || ''
-        return [name, phase, storageClass].join(' ').toLowerCase().includes(normalizedSearch)
+        return [name, phase, storageClass, mountingAgentNames(item)]
+          .join(' ')
+          .toLowerCase()
+          .includes(normalizedSearch)
       })
     : items
   const fileSystemSort = useTableSort<
@@ -169,10 +197,7 @@ export default function SharedFileSystemsPage() {
       phase: item => item.status?.phase,
       capacity: item => item.status?.capacity || item.spec?.size,
       'storage-class': item => item.status?.storageClassName || item.spec?.storageClassName,
-      'mounted-by-contexts': item =>
-        (item.status?.mountedByContexts || [])
-          .map(context => `${context.namespace}/${context.name}`)
-          .join(', '),
+      'mounted-by-contexts': mountingAgentNames,
     },
   })
   const columns = SHARED_FILE_SYSTEM_COLUMNS.map(column =>
@@ -199,7 +224,7 @@ export default function SharedFileSystemsPage() {
               {isInitialLoad ? 'Agent Files' : `Agent Files (${filteredItems.length})`}
             </>
           }
-          subtitle="Workspace volumes that Contexts can mount read-only into agent pods."
+          subtitle="Workspace volumes that agents can mount read-only into their pods."
           primaryAction={
             <button
               type="button"
@@ -214,7 +239,10 @@ export default function SharedFileSystemsPage() {
             <button
               type="button"
               className="cu-btn cu-btn--icon cu-btn--toolbar"
-              onClick={() => void load()}
+              onClick={() => {
+                void load()
+                void loadHosts()
+              }}
               disabled={loading || isInitialLoad}
               aria-label={loading ? 'Refreshing agent files' : 'Refresh agent files'}
             >
@@ -257,10 +285,15 @@ export default function SharedFileSystemsPage() {
                   colSpan={columns.length}
                   message={
                     normalizedSearch ? (
-                      'No shared files match this search.'
+                      hosts ? (
+                        'No Agent Files match this search.'
+                      ) : (
+                        // Agent names were not searched, so a missing match proves nothing.
+                        `No match in name, phase or storage class. ${hosts === null ? 'Agents unavailable.' : 'Loading agents…'}`
+                      )
                     ) : (
                       <>
-                        No SharedFileSystems yet. Click <strong>New</strong> to create one
+                        No Agent Files yet. Click <strong>New</strong> to create them
                       </>
                     )
                   }
@@ -270,7 +303,6 @@ export default function SharedFileSystemsPage() {
                   const name = item.metadata?.name || ''
                   const isDeleting = deletingNames.has(name)
                   const status = item.status || {}
-                  const mountedBy = status.mountedByContexts || []
                   const phase = status.phase || 'Unknown'
                   const phaseClass =
                     phase === 'Ready'
@@ -288,7 +320,7 @@ export default function SharedFileSystemsPage() {
                         }
                       }}
                       role="link"
-                      aria-label={`Open shared filesystem ${name}`}
+                      aria-label={`Open Agent Files ${name}`}
                     >
                       <td>
                         <span className="cu-link">{name}</span>
@@ -298,14 +330,10 @@ export default function SharedFileSystemsPage() {
                       </td>
                       <td>{status.capacity || item.spec?.size || '—'}</td>
                       <td>{status.storageClassName || item.spec?.storageClassName || '—'}</td>
-                      <td>
-                        {mountedBy.length === 0
-                          ? '—'
-                          : mountedBy.map(c => `${c.namespace}/${c.name}`).join(', ')}
-                      </td>
+                      <td>{contextAgentsLabel(mountedContextNames(item), hosts)}</td>
                       <td style={{ textAlign: 'right' }} onClick={e => e.stopPropagation()}>
                         <RowActionMenu
-                          ariaLabel={`Actions for shared filesystem ${name}`}
+                          ariaLabel={`Actions for Agent Files ${name}`}
                           actions={[
                             {
                               key: 'view',
@@ -361,11 +389,11 @@ function DeleteSharedFileSystemModal({
   onConfirm: () => void
 }) {
   return (
-    <ModalShell title="Delete shared filesystem" onClose={() => !busy && onCancel()}>
+    <ModalShell title="Delete Agent Files" onClose={() => !busy && onCancel()}>
       <div className="cu-modal-panel__body">
         <p className="cu-modal-copy">
-          Delete SharedFileSystem <strong>{name}</strong>? This removes the files controller
-          Deployment and Service. Storage is kept when retainOnDelete is enabled.
+          Delete Agent Files <strong>{name}</strong>? This removes the files controller Deployment
+          and Service. Storage is kept when retainOnDelete is enabled.
         </p>
       </div>
       <div className="cu-modal-panel__foot">

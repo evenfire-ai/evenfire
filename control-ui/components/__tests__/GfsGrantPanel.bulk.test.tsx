@@ -74,7 +74,7 @@ function renderPanel(target = resource) {
 
 async function openSubjectPicker() {
   const input = await screen.findByRole('combobox', {
-    name: 'Add people, teams, agents, or workflows',
+    name: 'Add people, teams, agents, or plugins',
   })
   fireEvent.mouseDown(input)
   fireEvent.focus(input)

@@ -22,7 +22,7 @@ under **LLM Prices**. Usage is recorded whether or not budgets are enabled.
 | `model`           | Model            | The model ID                                                                                         |
 | `llm_secret_name` | Secret           | The LLM credential secret the call used                                                              |
 | `source_kind`     | Source           | What started the call: `channel`, `desktop`, `workflow`, `cron`, `plugin_workload_sdk`, or `unknown` |
-| `recipe_name`     | Recipe           | The workflow recipe (plugin) behind the call                                                         |
+| `recipe_name`     | Plugin           | The plugin (WorkflowRecipe) behind the call                                                          |
 | `cron_job_id`     | Cron job         | The agent's scheduled job. Set for cron calls only                                                   |
 
 For channel calls that carry no team, the team is resolved from the agent's
@@ -40,12 +40,12 @@ Open **Control UI → Cost & Usage** (`/cost-and-usage`). It has three tabs:
 
 The **Usage** tab shows token totals and a stacked-area chart over the last
 24 hours, 7 days, or 30 days. **Break down by** splits the chart by Team,
-Recipe, Model, Provider, Agent (host), LLM secret, Desktop user, or Source
+Plugin, Model, Provider, Agent, LLM secret, Desktop user, or Source
 kind. Some breakdowns filter by source:
 
-- **Recipe** shows workflow calls only.
-- **Agent (host)** leaves out workflow calls, so recipe Hosts do not show up
-  as agents.
+- **Plugin** shows calls from plugin runs only.
+- **Agent** leaves out calls from plugin runs, so the Hosts of a plugin do not
+  show up as agents.
 - **Desktop user** shows Desktop App calls only.
 
 See the [Control UI tour](../surfaces/control-ui.md) for the screens.

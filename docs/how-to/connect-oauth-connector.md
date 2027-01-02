@@ -35,7 +35,7 @@ also rejects an OAuth server that pins a static `Authorization` header.
 | `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                     | Unset in base, `http://127.0.0.1:8090` in minikube                                                                                                | Must be the bare, browser-reachable origin that routes `/api/v1/oauth-callback/` to control-api (and, for CIMD, `/api/v1/.well-known/evenfire-mcp-client`; see the gateway note below). When unset, control-api builds the redirect URI from the request Host, which is usually an internal hostname. Marketplace built-in and generic installs, and remote installs that use CIMD, DCR, or a per-server callback (no RFC 9207), are rejected while it is unset. |
 | `CONTROL_API_OAUTH_STATE_HMAC_SECRET`, `CONTROL_API_OAUTH_ENCRYPTION_KEY` | Built-in dev values only when `NODE_ENV` is not `production` (production refuses to start without them); read from the control-api Secret in base | Generate real values (`deploy/scripts/gen-jwt-keys.sh` does this). The encryption key protects stored grants.                                                                                                                                                                                                                                                                                                                                                    |
 | `OAUTH_PROACTIVE_REFRESH_CRON_ENABLED`                                    | **Off**, including in minikube                                                                                                                    | Remote-server tokens are only refreshed when someone uses them. See [Refresh and background use](#refresh-and-background-use).                                                                                                                                                                                                                                                                                                                                   |
-| `OAUTH_SHARED_GRANT_SWEEP_INTERVAL_MS`                                    | `600000` (10 minutes), minimum `10000`; always on                                                                                                 | Shared (Per context) grants whose Context no longer enables the server, or no longer exists, are deleted at startup and then on this interval; the broker already refuses them in between. A value below the minimum stops control-api from starting.                                                                                                                                                                                                            |
+| `OAUTH_SHARED_GRANT_SWEEP_INTERVAL_MS`                                    | `600000` (10 minutes), minimum `10000`; always on                                                                                                 | Shared grants (**Shared account**) whose Context no longer enables the server, or no longer exists, are deleted at startup and then on this interval; the broker already refuses them in between. A value below the minimum stops control-api from starting.                                                                                                                                                                                                     |
 
 The Control UI **Marketplace** OAuth install form (built-in and generic
 providers) reads the redirect URI from control-api at runtime
@@ -47,11 +47,11 @@ The desktop app opens the provider's authorize URL only if it uses `https:`.
 
 ## Three ways to configure OAuth
 
-| Style                               | `spec.oauth.source`                                                                                                      | How you install it                                                                          | Redirect URI to register                                                                                                                    |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Built-in provider adapter           | absent; `provider` is one of `salesforce`, `slack`, `notion`, `microsoft-graph`, `google`, `monday`, `clickup`, `vercel` | YAML, or the Marketplace OAuth form                                                         | `<CALLBACK_BASE>/api/v1/oauth-callback/<oauth.id>`                                                                                          |
-| Remote MCP server (discovery)       | `remote`                                                                                                                 | Control UI **Add remote server** wizard, or a Marketplace connector marked **Remote OAuth** | `/api/v1/oauth-callback/remote` if the authorization server supports RFC 9207 `iss`; otherwise `/api/v1/oauth-callback/remote/<serverName>` |
-| Generic, operator-configured client | `generic`                                                                                                                | YAML, or the Marketplace OAuth form (adds an **Endpoints** step)                            | `<CALLBACK_BASE>/api/v1/oauth-callback/<oauth.id>`                                                                                          |
+| Style                               | `spec.oauth.source`                                                                                                      | How you install it                                                                             | Redirect URI to register                                                                                                                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Built-in provider adapter           | absent; `provider` is one of `salesforce`, `slack`, `notion`, `microsoft-graph`, `google`, `monday`, `clickup`, `vercel` | YAML, or the Marketplace OAuth form                                                            | `<CALLBACK_BASE>/api/v1/oauth-callback/<oauth.id>`                                                                                          |
+| Remote connector (discovery)        | `remote`                                                                                                                 | Control UI **Add remote connector** wizard, or a Marketplace connector marked **Remote OAuth** | `/api/v1/oauth-callback/remote` if the authorization server supports RFC 9207 `iss`; otherwise `/api/v1/oauth-callback/remote/<serverName>` |
+| Generic, operator-configured client | `generic`                                                                                                                | YAML, or the Marketplace OAuth form (adds an **Endpoints** step)                               | `<CALLBACK_BASE>/api/v1/oauth-callback/<oauth.id>`                                                                                          |
 
 Endpoints for `remote` and `generic` must use `https` and a public host. Hosts
 that resolve to private, metadata, link-local, or reserved addresses are
@@ -67,11 +67,12 @@ UID, so users must authorize again.
 - **`user`** (default; shown as **Per user**): each user authorizes their own
   account. One grant per user covers every agent of theirs that uses this
   connector.
-- **`context`** (shown as **Per context** / **Shared (context)**): one shared
-  grant per Context. One user who reaches that Context authorizes it (see
-  below), and every agent in that Context then acts with that identity.
-  Desktop asks the user to confirm before connecting or disconnecting a shared
-  grant.
+- **`context`** (shown as **Shared account**): one shared grant per Context. In
+  the setup Control UI creates, each agent has its own Context, so everyone who
+  uses an agent shares one account for the connector.
+  One user who reaches that Context authorizes it (see below), and every agent
+  in that Context then acts with that identity. Desktop asks the user to
+  confirm before connecting or disconnecting a shared grant.
 
 Who may authorize depends on the Contexts that enable the server in their
 `spec.mcpServers` allowlist; the McpServer itself names no Context.
@@ -105,12 +106,12 @@ If the user does not qualify, the request fails with
 `context_membership_denied`. Installing a connector enables it for no Context;
 adding it to a Context's `mcpServers` is a separate step.
 
-## Operator: add a remote MCP server (Control UI)
+## Operator: add a remote connector (Control UI)
 
-1. Open **Connectors** (`/connectors`) and click **Add remote server**
-   (`/connectors/remote/new`).
+1. Open **Installed Connectors** (`/connectors`), open the **Connector actions**
+   menu, and click **Add remote connector** (`/connectors/remote/new`).
 2. **Identify**: enter the **Remote server URL** (for example
-   `https://mcp.example.com/mcp`) and a **Server name** (a Kubernetes name).
+   `https://mcp.example.com/mcp`) and a **Connector name** (a Kubernetes name).
    Click **Detect**.
    control-api runs RFC 9728/8414 discovery and probes the MCP endpoint. If the
    endpoint is unreachable, the wizard stays on this step and may suggest the
@@ -144,9 +145,9 @@ adding it to a Context's `mcpServers` is a separate step.
      with the **Redirect URI** the wizard shows, then paste its **Client ID**
      and **Client secret**.
 
-   Choose the **Grant scope**: **Per user** (recommended) or **Per context**.
+   Choose the **Grant scope**: **Per user** (recommended) or **Shared account**.
 
-4. **Confirm**: review the summary and click **Install remote server**. If the
+4. **Confirm**: review the summary and click **Install remote connector**. If the
    mode is pre-registered, the wizard shows the final redirect URI again.
    Register exactly that URI. If the authorization server changed since
    detection, the wizard warns that the URI is different.
@@ -162,7 +163,7 @@ equivalents: `POST /api/v1/admin/mcp-servers/remote/discover` (dry run) and
 ## Microsoft 365 / Entra ID
 
 Microsoft 365 MCP servers sign users in with Microsoft Entra ID. You add them
-with the same **Add remote server** wizard, but Entra needs a tenant ID, a
+with the same **Add remote connector** wizard, but Entra needs a tenant ID, a
 pre-registered app, and scopes that name the server's own API. This section
 covers [Work IQ](#work-iq-recommended), which is the recommended server, and
 the [Agent 365](#agent-365-legacy-not-verified) per-app servers, which
@@ -188,8 +189,8 @@ Microsoft marks as legacy.
   rejects a tenant authority for a server that does not advertise Entra's
   multi-tenant authority, and any other authorization server address.
 - **One install per tenant.** The tenant is pinned at install, and users sign
-  in against it. To serve several tenants, install the server once per tenant,
-  each with its own server name and app registration.
+  in against it. To serve several tenants, install the connector once per tenant,
+  each with its own connector name and app registration.
 - **Authorization server profile.** The Configure step shows
   **Authorization server: Microsoft Entra ID**, and the McpServer is
   installed with `spec.oauth.asProfile: entra-v2`. With this profile,
@@ -408,7 +409,8 @@ its audience can be the application ID URI or the application ID.
 ## Operator: built-in or generic provider (YAML)
 
 Create an OAuth app at the provider, register the redirect URI, and store the
-client credentials in a Secret in the MCP server namespace:
+client credentials in a Secret in the connectors namespace (`mcp-server` by
+default):
 
 ```yaml
 apiVersion: clerum.io/v1alpha1
@@ -470,8 +472,8 @@ mcp-host restart.
 
 - **User:** **Disconnect** on the Desktop Connectors page. Desktop asks for
   confirmation, then calls `DELETE /api/v1/mcp-oauth/<server>/grant` through
-  rpc-proxy, which deletes the stored grant. For a **Per context** connector,
-  this removes access for everyone in the Context.
+  rpc-proxy, which deletes the stored grant. For a **Shared account**
+  connector, this removes access for everyone in the Context.
 - **Admin (API only, no Control UI screen):**
   `GET /api/v1/admin/mcp-servers/<name>/oauth/user-grants` lists users with a
   grant. `DELETE /api/v1/admin/mcp-servers/<name>/oauth/user-grants/<userId>`
@@ -485,8 +487,8 @@ mcp-host restart.
 ## Part 2: credentials for static-credential connectors
 
 Connectors that use API keys read them from the Secret named in
-`spec.envSecret` (in the MCP server namespace). OAuth connectors do not use
-this flow. Their **Credentials** tab shows the client configuration read-only,
+`spec.envSecret`, in the connectors namespace (`mcp-server` by default). OAuth
+connectors do not use this flow. Their **Credentials** tab shows the client configuration read-only,
 and rotating an OAuth client secret is not available in Control UI.
 
 ### Install now, add credentials later
@@ -532,30 +534,30 @@ out too, but the screen only tracks the current one.
 
 ## Troubleshooting
 
-| Symptom                                                                             | Likely cause                                                                                                                                           | Fix                                                                                                                                         |
-| ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Agent keeps asking to **Connect** after the user authorized                         | `MCP_OAUTH_BROKER_ENABLED` is not `true`                                                                                                               | Set it on control-api and restart                                                                                                           |
-| Provider says `redirect_uri` mismatch                                               | Callback base is unset or wrong, or the registered URI differs from the one shown                                                                      | Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` to the public origin. Register the exact URI the wizard shows.                                    |
-| Remote install returns `callback_base_url_unconfigured`                             | CIMD, DCR, or a server without RFC 9207 needs the public callback origin                                                                               | Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                   |
-| CIMD authorization fails; the authorization server cannot fetch the client ID       | The callback origin is not public, or a custom gateway does not route `/api/v1/.well-known/evenfire-mcp-client`                                        | Point `CONTROL_API_OAUTH_CALLBACK_BASE_URL` at the public origin, or forward that path to control-api                                       |
-| **Detect** stops with an unreachable transport (`transport_unreachable` on install) | The URL is not the MCP endpoint                                                                                                                        | Use the URL the wizard suggests, or the server's documented MCP path                                                                        |
-| Marketplace OAuth form says the callback URL is not configured                      | `CONTROL_API_OAUTH_CALLBACK_BASE_URL` is unset on control-api                                                                                          | Set it, restart control-api, and reload the form                                                                                            |
-| `503 integration_not_configured`                                                    | The client ID or secret Secret, or one of its keys, is missing                                                                                         | Create the Secret the hint names                                                                                                            |
-| `403 context_membership_denied`                                                     | No Context the user reaches enables the server (for **Per context**: the user does not reach that Context, or that Context does not enable the server), or the account was removed before a personal connection finished | Enable the server in one of the user's Contexts, or add the user to a Context that enables it                                               |
-| Users must authorize again after a reinstall                                        | Grants are bound to the old McpServer UID                                                                                                              | Expected                                                                                                                                    |
-| Connector shows **Missing Secret**                                                  | `SecretResolved=False`                                                                                                                                 | Use **Set credentials** on the **Credentials** tab                                                                                          |
-| Rotation restarted other connectors                                                 | They share the same `envSecret`                                                                                                                        | Expected. Check `affectedConnectors`.                                                                                                       |
-| **Detect** asks for a Microsoft Entra tenant ID                                     | The server signs in through Entra's multi-tenant authority (`tenant_required`)                                                                         | Enter the Directory (tenant) ID as a GUID                                                                                                   |
-| "Microsoft Entra ID did not recognize this tenant ID"                               | The GUID is not a tenant Entra knows                                                                                                                   | Copy the Directory (tenant) ID from the Microsoft Entra admin center overview                                                               |
-| Install returns `scope_audience_mismatch`                                           | A scope names another API: a blocked Microsoft API, a URL on another host, or a bare permission                                                        | Use the server's own scope. See [Scopes and audience](#scopes-and-audience)                                                                 |
-| Install returns `scope_audience_missing`                                            | Only sign-in scopes (`openid`, `profile`, `email`, `offline_access`)                                                                                   | Add the server's own scope                                                                                                                  |
-| Install asks to confirm scopes (`scope_audience_unverified`)                        | A GUID scope names an API the platform cannot tie to the server                                                                                        | Confirm only if that API belongs to the server; otherwise change the scope                                                                  |
-| `409 oauth_client_id_in_use`                                                        | The app registration is already used by another server                                                                                                 | Create a separate app registration for each server                                                                                          |
-| Connect or token requests fail with `409 remote_oauth_spec_incoherent`              | The McpServer was edited and breaks a rule (reason `scope_audience_mismatch` or `as_profile_issuer_mismatch`)                                          | Fix `spec.oauth.scopes` or `spec.remote.baseUrl`, or reinstall the server. For a Marketplace connector, change only the scopes or reinstall |
-| Install returns `409 mcpserver_crd_outdated`                                        | The cluster's McpServer CRD predates `spec.oauth.asProfile`, so Kubernetes dropped it                                                                  | Apply the latest clerum-crds, then install again                                                                                            |
-| Saving a connector returns `409 catalog_instance_immutable`                         | It was installed from the Marketplace, and the change touches its identity                                                                             | Uninstall it and install it again                                                                                                           |
-| The browser shows `oauth_state_outdated` after signing in                           | The sign-in started before control-api was upgraded, or before the server was reinstalled                                                              | Start **Connect** again                                                                                                                     |
-| Saving a Context returns `422 unknown_mcp_server`                                   | It adds a connector that does not exist, or no longer exists                                                                                           | Create the McpServer first, or reload and choose again                                                                                      |
+| Symptom                                                                             | Likely cause                                                                                                                                                                                                                | Fix                                                                                                                                         |
+| ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Agent keeps asking to **Connect** after the user authorized                         | `MCP_OAUTH_BROKER_ENABLED` is not `true`                                                                                                                                                                                    | Set it on control-api and restart                                                                                                           |
+| Provider says `redirect_uri` mismatch                                               | Callback base is unset or wrong, or the registered URI differs from the one shown                                                                                                                                           | Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` to the public origin. Register the exact URI the wizard shows.                                    |
+| Remote install returns `callback_base_url_unconfigured`                             | CIMD, DCR, or a server without RFC 9207 needs the public callback origin                                                                                                                                                    | Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                   |
+| CIMD authorization fails; the authorization server cannot fetch the client ID       | The callback origin is not public, or a custom gateway does not route `/api/v1/.well-known/evenfire-mcp-client`                                                                                                             | Point `CONTROL_API_OAUTH_CALLBACK_BASE_URL` at the public origin, or forward that path to control-api                                       |
+| **Detect** stops with an unreachable transport (`transport_unreachable` on install) | The URL is not the MCP endpoint                                                                                                                                                                                             | Use the URL the wizard suggests, or the server's documented MCP path                                                                        |
+| Marketplace OAuth form says the callback URL is not configured                      | `CONTROL_API_OAUTH_CALLBACK_BASE_URL` is unset on control-api                                                                                                                                                               | Set it, restart control-api, and reload the form                                                                                            |
+| `503 integration_not_configured`                                                    | The client ID or secret Secret, or one of its keys, is missing                                                                                                                                                              | Create the Secret the hint names                                                                                                            |
+| `403 context_membership_denied`                                                     | No Context the user reaches enables the server (for **Shared account**: the user does not reach that Context, or that Context does not enable the server), or the account was removed before a personal connection finished | Enable the server in one of the user's Contexts, or add the user to a Context that enables it                                               |
+| Users must authorize again after a reinstall                                        | Grants are bound to the old McpServer UID                                                                                                                                                                                   | Expected                                                                                                                                    |
+| Connector shows **Missing Secret**                                                  | `SecretResolved=False`                                                                                                                                                                                                      | Use **Set credentials** on the **Credentials** tab                                                                                          |
+| Rotation restarted other connectors                                                 | They share the same `envSecret`                                                                                                                                                                                             | Expected. Check `affectedConnectors`.                                                                                                       |
+| **Detect** asks for a Microsoft Entra tenant ID                                     | The server signs in through Entra's multi-tenant authority (`tenant_required`)                                                                                                                                              | Enter the Directory (tenant) ID as a GUID                                                                                                   |
+| "Microsoft Entra ID did not recognize this tenant ID"                               | The GUID is not a tenant Entra knows                                                                                                                                                                                        | Copy the Directory (tenant) ID from the Microsoft Entra admin center overview                                                               |
+| Install returns `scope_audience_mismatch`                                           | A scope names another API: a blocked Microsoft API, a URL on another host, or a bare permission                                                                                                                             | Use the server's own scope. See [Scopes and audience](#scopes-and-audience)                                                                 |
+| Install returns `scope_audience_missing`                                            | Only sign-in scopes (`openid`, `profile`, `email`, `offline_access`)                                                                                                                                                        | Add the server's own scope                                                                                                                  |
+| Install asks to confirm scopes (`scope_audience_unverified`)                        | A GUID scope names an API the platform cannot tie to the server                                                                                                                                                             | Confirm only if that API belongs to the server; otherwise change the scope                                                                  |
+| `409 oauth_client_id_in_use`                                                        | The app registration is already used by another server                                                                                                                                                                      | Create a separate app registration for each server                                                                                          |
+| Connect or token requests fail with `409 remote_oauth_spec_incoherent`              | The McpServer was edited and breaks a rule (reason `scope_audience_mismatch` or `as_profile_issuer_mismatch`)                                                                                                               | Fix `spec.oauth.scopes` or `spec.remote.baseUrl`, or reinstall the server. For a Marketplace connector, change only the scopes or reinstall |
+| Install returns `409 mcpserver_crd_outdated`                                        | The cluster's McpServer CRD predates `spec.oauth.asProfile`, so Kubernetes dropped it                                                                                                                                       | Apply the latest clerum-crds, then install again                                                                                            |
+| Saving a connector returns `409 catalog_instance_immutable`                         | It was installed from the Marketplace, and the change touches its identity                                                                                                                                                  | Uninstall it and install it again                                                                                                           |
+| The browser shows `oauth_state_outdated` after signing in                           | The sign-in started before control-api was upgraded, or before the server was reinstalled                                                                                                                                   | Start **Connect** again                                                                                                                     |
+| Saving a Context returns `422 unknown_mcp_server`                                   | It adds a connector that does not exist, or no longer exists                                                                                                                                                                | Create the McpServer first, or reload and choose again                                                                                      |
 
 ## Related
 

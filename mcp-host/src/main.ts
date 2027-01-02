@@ -851,7 +851,7 @@ function installConfigStore(opened: OpenedConfigStore, host: HostCRD): void {
   // lives in control-api/WRC. Re-checked on every allowlist reload below.
   signalHostModelAllowlist(store, host.spec.model)
 
-  // Host → Environment edits (host-<ref>-env CM / -env-secret) fire only
+  // Edits under Agent → Advanced → Env vars (host-<ref>-env CM / -env-secret) fire only
   // `envChanged`. Rebuild the provider when one of ITS declared non-secret env
   // values (AWS_REGION, VERTEX_*, AZURE_OPENAI_*) actually changed; unrelated
   // env edits keep the live provider. The store is rebuilt on a provider change,
@@ -2458,7 +2458,7 @@ async function handleIncomingMessage(
     const provider = currentHost?.spec.model?.provider ?? 'unknown'
     const deniedText =
       workflowAccessDeniedResponseForMessage(message) ??
-      'Could not verify this channel conversation for your Clerum account.'
+      'Could not verify this channel conversation for your Evenfire account.'
     if (!message.providerIdentity) {
       return {
         success: false,
@@ -3115,7 +3115,7 @@ async function handleProviderWorkflowResultRequest(
       success: false,
       status: 'completed',
       response:
-        'Could not verify this provider conversation for workflow result access. Use the verified conversation connected to your Clerum account.',
+        'Could not verify this provider conversation for workflow result access. Use the verified conversation connected to your Evenfire account.',
       error: {
         code: 'WORKFLOW_RESULT_UNAUTHORIZED',
         message: 'Provider workflow result access is not authorized',

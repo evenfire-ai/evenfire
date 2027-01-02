@@ -23,7 +23,7 @@ describe('HostEnvTable simple edit dialog', () => {
     vi.mocked(putHostEnv).mockResolvedValue({ keys: [] })
     render(<HostEnvTable hostRef="agent-a" />)
 
-    await screen.findByText('No env vars set for this Host yet.')
+    await screen.findByText('No env vars set for this agent yet.')
     fireEvent.click(screen.getByRole('button', { name: 'Add variable' }))
     const dialog = screen.getByRole('dialog', { name: 'Add variable' })
     fireEvent.change(within(dialog).getByLabelText(/^Name/), { target: { value: 'API_TOKEN' } })

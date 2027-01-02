@@ -22,7 +22,7 @@ five steps live together.
 
 1. **See it** — `UsageDashboard` (`components/UsageDashboard`), at
    `/cost-and-usage/usage`. A stacked-area chart of input/output tokens over time, with
-   **8 group-by dimensions**: team, model, agent (host), desktop user, recipe,
+   **8 group-by dimensions**: team, model, agent, desktop user, plugin,
    provider, LLM secret, and source kind
    (`components/UsageDashboard/types.ts`). The desktop-user dimension is what
    makes per-person attribution possible — no other surface in the platform
@@ -121,7 +121,7 @@ CRD (registry entries, publisher credentials, users/teams, secrets, outputs,
 cost records, global-file resources and grants, settings). See the
 [CRD reference](../crds/README.md) for the full schema of each resource. One
 caveat to the heading: the `GlobalFileSystem` CRD itself is applied out of band
-(kustomize), and the Global File System screen only manages the brokered gfs
+(kustomize), and the EvenDrive screen only manages the brokered gfs
 resources and grants inside it — it never writes that CR.
 
 | Sidebar label         | Route                                                                                          | CRD / control-api resource                                       |
@@ -157,7 +157,7 @@ Stateful; absent or `false` both show **Stateful**. **Stateless** is
 `spec.lifecycle.stateless: true`: session state is persisted and the
 controller may scale the agent to zero while idle, then wake it on demand.
 The create wizard offers **Stateful (always on)** and **Stateless (suspends
-when idle)**, and says that communication channels keep an agent always-on
+when idle)**, and says that external channels keep an agent always-on
 and that a desktop agent stays stateful. The controller rejects stateless
 for a Host that has channels or a desktop (`StatelessEnableRejected`).
 EvenDrive's grant picker labels a first-party agent `name (Stateful)` or

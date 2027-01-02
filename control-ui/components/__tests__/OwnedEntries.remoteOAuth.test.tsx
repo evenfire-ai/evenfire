@@ -68,7 +68,7 @@ describe('OwnedEntries for remote-OAuth entries', () => {
     )
     const items = await menuItems('@acme/linear-pre')
     expect(items).toContain('Per user: unavailable')
-    expect(items).toContain('Per context: unavailable')
+    expect(items).toContain('Shared account: unavailable')
     expect(items.some(item => item === 'Install' || item.startsWith('Install ('))).toBe(false)
   })
 

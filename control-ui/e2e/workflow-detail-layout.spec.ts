@@ -22,7 +22,7 @@ type DetailScrollMetrics = {
 }
 
 function workflowRecipesNav(page: Page) {
-  return page.getByRole('button', { name: 'Workflow Recipes', exact: true })
+  return page.getByRole('link', { name: 'Installed Plugins', exact: true })
 }
 
 function escapeRegExp(value: string): string {
@@ -53,9 +53,9 @@ async function login(page: Page) {
 
 async function openRecipeDetailFromList(page: Page) {
   await workflowRecipesNav(page).click()
-  await expect(page).toHaveURL(/\/workflow-recipes/)
-  await expect(page.getByLabel('Search workflow recipes')).toBeVisible({ timeout: 20_000 })
-  await page.getByLabel('Search workflow recipes').fill(RECIPE_NAME)
+  await expect(page).toHaveURL(/\/plugins/)
+  await expect(page.getByLabel('Search plugins')).toBeVisible({ timeout: 20_000 })
+  await page.getByLabel('Search plugins').fill(RECIPE_NAME)
 
   const recipeLink = page.getByRole('link', { name: `Open ${RECIPE_NAME}` })
   await expect(recipeLink).toBeVisible({ timeout: 20_000 })
@@ -63,11 +63,11 @@ async function openRecipeDetailFromList(page: Page) {
 
   await expect(page).toHaveURL(
     new RegExp(
-      `/workflow-recipes/${escapeRegExp(RECIPE_NAMESPACE)}/${escapeRegExp(RECIPE_NAME)}(?:\\?|$)`
+      `/plugins/${escapeRegExp(RECIPE_NAMESPACE)}/${escapeRegExp(RECIPE_NAME)}(?:/workloads)?(?:\\?|$)`
     )
   )
   await expect(page.getByRole('heading', { name: RECIPE_NAME })).toBeVisible({ timeout: 20_000 })
-  await expect(page.getByText(/Loading recipe/)).toBeHidden({ timeout: 120_000 })
+  await expect(page.getByText(/Loading plugin\b/)).toBeHidden({ timeout: 120_000 })
   await expect(page.getByRole('tab', { name: /Workloads\s*\(\d+\)/ })).toBeVisible({
     timeout: 120_000,
   })
@@ -75,23 +75,23 @@ async function openRecipeDetailFromList(page: Page) {
 
 async function ensureRecipeInstalled(page: Page) {
   await workflowRecipesNav(page).click()
-  await expect(page).toHaveURL(/\/workflow-recipes/)
-  await expect(page.getByLabel('Search workflow recipes')).toBeVisible({ timeout: 20_000 })
-  await page.getByLabel('Search workflow recipes').fill(RECIPE_NAME)
+  await expect(page).toHaveURL(/\/plugins/)
+  await expect(page.getByLabel('Search plugins')).toBeVisible({ timeout: 20_000 })
+  await page.getByLabel('Search plugins').fill(RECIPE_NAME)
 
   const recipeLink = page.getByRole('link', { name: `Open ${RECIPE_NAME}` })
-  await expect(
-    recipeLink.or(page.getByText('No workflow recipes match this search.')).first()
-  ).toBeVisible({ timeout: 20_000 })
+  await expect(recipeLink.or(page.getByText('No plugins match this search.')).first()).toBeVisible({
+    timeout: 20_000,
+  })
   if (await recipeLink.isVisible()) return
 
-  await page.getByRole('button', { name: 'Install Recipe' }).click()
-  await expect(page.getByRole('heading', { name: 'Install Recipe' })).toBeVisible({
+  await page.getByRole('button', { name: 'Install Plugin' }).click()
+  await expect(page.getByRole('heading', { name: 'Install Plugin' })).toBeVisible({
     timeout: 20_000,
   })
 
-  await page.getByLabel('Load recipe template').selectOption(RECIPE_TEMPLATE)
-  await expect(page.getByLabel('Recipe JSON (WorkflowRecipe manifest)')).toHaveValue(
+  await page.getByLabel('Load plugin template').selectOption(RECIPE_TEMPLATE)
+  await expect(page.getByLabel('Plugin JSON (WorkflowRecipe manifest)')).toHaveValue(
     new RegExp(`"name"\\s*:\\s*"${escapeRegExp(RECIPE_NAME)}"`),
     { timeout: 20_000 }
   )
@@ -105,8 +105,8 @@ async function ensureRecipeInstalled(page: Page) {
     timeout: 20_000,
   })
   await page.getByRole('button', { name: 'Deploy plugin' }).click()
-  await expect(page.getByLabel('Search workflow recipes')).toBeVisible({ timeout: 120_000 })
-  await page.getByLabel('Search workflow recipes').fill(RECIPE_NAME)
+  await expect(page.getByLabel('Search plugins')).toBeVisible({ timeout: 120_000 })
+  await page.getByLabel('Search plugins').fill(RECIPE_NAME)
   await expect(recipeLink).toBeVisible({ timeout: 120_000 })
 }
 
@@ -114,7 +114,7 @@ async function readWorkloadCounts(page: Page): Promise<WorkloadCounts> {
   const tabText = (await page.getByRole('tab', { name: /Workloads/ }).innerText()).trim()
   const panelText = (
     await page
-      .locator('.cu-table-panel__heading')
+      .locator('.cu-table-panel__head')
       .filter({ hasText: /Workloads\s*\(\d+\)/ })
       .first()
       .innerText()
@@ -129,7 +129,7 @@ async function readWorkloadCounts(page: Page): Promise<WorkloadCounts> {
 async function ensureActiveWorkflowMonitor(page: Page) {
   const runsTab = page.getByRole('tab', { name: /Runs/ })
   await runsTab.click()
-  await expect(page).toHaveURL(/[?&]tab=runs/)
+  await expect(page).toHaveURL(/\/runs(?:[?#]|$)/)
   const hasExistingActiveMonitor = await expect
     .poll(
       async () => {
@@ -163,9 +163,9 @@ async function ensureActiveWorkflowMonitor(page: Page) {
     })
     .toBeGreaterThan(runsBefore)
 
-  await expect(page).toHaveURL(/[?&]tab=runs/)
+  await expect(page).toHaveURL(/\/runs(?:[?#]|$)/)
   await expect(page.locator('#live-status')).toBeVisible({ timeout: 120_000 })
-  await expect(page.getByText('Workflow Execution')).toBeVisible({ timeout: 120_000 })
+  await expect(page.getByText('Run Details')).toBeVisible({ timeout: 120_000 })
   await expect(page.getByTestId('wf-execution-phase')).toHaveText(
     /pending|initializing|running|recovering/i,
     { timeout: 120_000 }
@@ -251,7 +251,7 @@ test.describe('Workflow detail layout and live run monitor', () => {
     await page.getByRole('tab', { name: /Workloads/ }).click()
     await expect(
       page
-        .locator('.cu-table-panel__heading')
+        .locator('.cu-table-panel__head')
         .filter({ hasText: /Workloads\s*\(\d+\)/ })
         .first()
     ).toBeVisible({ timeout: 20_000 })
@@ -278,7 +278,6 @@ test.describe('Workflow detail layout and live run monitor', () => {
 
     const menu = page.getByRole('menu')
     await expect(menu).toBeVisible()
-    await expect(menu.getByRole('menuitem', { name: 'Edit' })).toBeVisible()
     await expect(menu.getByRole('menuitem', { name: 'Uninstall' })).toBeVisible()
 
     const rect = await menu.evaluate(node => {
@@ -301,33 +300,32 @@ test.describe('Workflow detail layout and live run monitor', () => {
 
   test('keeps edit mode scrollable for existing workflow recipes', async ({ page }) => {
     await page.setViewportSize({ width: 904, height: 420 })
-    await page.getByRole('button', { name: 'More plugin actions' }).click()
-    await page.getByRole('menuitem', { name: 'Edit' }).click()
+    await page.getByRole('button', { name: 'Edit plugin', exact: true }).click()
 
     await expect(page).toHaveURL(/[?&]edit=1/)
-    await expect(page.getByRole('heading', { name: `Edit Recipe: ${RECIPE_NAME}` })).toBeVisible({
+    await expect(page.getByRole('heading', { name: 'Edit Plugin' })).toBeVisible({
       timeout: 20_000,
     })
     await assertDetailPageOwnsVerticalScroll(page)
-    await expect(page.getByLabel('Recipe JSON (WorkflowRecipe manifest)')).toBeVisible()
+    await expect(page.getByLabel('Plugin JSON (WorkflowRecipe manifest)')).toBeVisible()
   })
 
   test('keeps the install editor scrollable through validation and workflow access setup', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 904, height: 420 })
-    await page.getByRole('button', { name: 'Back to recipes' }).click()
-    await expect(page).toHaveURL(/\/workflow-recipes$/)
-    await expect(page.getByLabel('Search workflow recipes')).toBeVisible({ timeout: 20_000 })
+    await page.getByRole('button', { name: 'Back to plugins' }).click()
+    await expect(page).toHaveURL(/\/plugins$/)
+    await expect(page.getByLabel('Search plugins')).toBeVisible({ timeout: 20_000 })
 
-    await page.getByRole('button', { name: 'Install Recipe' }).click()
-    await expect(page.getByRole('heading', { name: 'Install Recipe' })).toBeVisible({
+    await page.getByRole('button', { name: 'Install Plugin' }).click()
+    await expect(page.getByRole('heading', { name: 'Install Plugin' })).toBeVisible({
       timeout: 20_000,
     })
     await assertDetailPageOwnsVerticalScroll(page)
 
-    await page.getByLabel('Load recipe template').selectOption(RECIPE_TEMPLATE)
-    await expect(page.getByLabel('Recipe JSON (WorkflowRecipe manifest)')).toHaveValue(
+    await page.getByLabel('Load plugin template').selectOption(RECIPE_TEMPLATE)
+    await expect(page.getByLabel('Plugin JSON (WorkflowRecipe manifest)')).toHaveValue(
       new RegExp(`"name"\\s*:\\s*"${escapeRegExp(RECIPE_NAME)}"`),
       { timeout: 20_000 }
     )
@@ -353,9 +351,9 @@ test.describe('Workflow detail layout and live run monitor', () => {
     await ensureActiveWorkflowMonitor(page)
     await assertDetailPageOwnsVerticalScroll(page)
 
-    const currentExecutionLink = page.getByRole('link', { name: 'Open current execution status' })
-    if ((await currentExecutionLink.count()) > 0) {
-      await currentExecutionLink.click()
+    const currentRunLink = page.getByRole('link', { name: 'Open current run status' })
+    if ((await currentRunLink.count()) > 0) {
+      await currentRunLink.click()
       await expect(page).toHaveURL(/#live-status$/)
       await expect(page.locator('#live-status')).toBeFocused()
     }

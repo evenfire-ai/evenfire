@@ -1,7 +1,7 @@
 // control-ui/e2e/qa-recorder-secret-recipe.spec.ts
 //
 // Optional QA recorder journey (MUTATING): records create → list → delete for a
-// shared recipe secret (dummy values) through the Control UI. Run with
+// shared plugin secret (dummy values) through the Control UI. Run with
 // QA_RECORDER_CONFIRM_MUTATIONS=1.
 import { expect, test } from '@playwright/test'
 import { type SecretIdentity, requireSecretIdentity } from '../test-utils/secretIdentity'
@@ -19,11 +19,11 @@ import {
 
 const RECIPE_NAMESPACE = 'sandbox-recipes'
 
-test.describe('optional QA recorder: Control UI recipe secret lifecycle', () => {
-  test('records create → list → delete for a shared recipe secret', async ({ page }, testInfo) => {
+test.describe('optional QA recorder: Control UI plugin secret lifecycle', () => {
+  test('records create → list → delete for a shared plugin secret', async ({ page }, testInfo) => {
     requireRecorderConfirm(
       'QA_RECORDER_CONFIRM_MUTATIONS',
-      'This journey creates and deletes a local recipe secret.'
+      'This journey creates and deletes a local plugin secret.'
     )
     assertAllowedTarget('CONTROL_UI_URL', CONTROL_UI_URL)
     assertAllowedTarget('CONTROL_API_URL', CONTROL_API_URL)
@@ -37,23 +37,23 @@ test.describe('optional QA recorder: Control UI recipe secret lifecycle', () => 
       await loginThroughUi(page, credentials)
 
       await page.getByRole('link', { name: 'Secrets', exact: true }).click()
-      await expect(page).toHaveURL(/\/secrets$/, { timeout: 20_000 })
-      await page.getByRole('tab', { name: 'Recipe', exact: true }).click()
+      await expect(page).toHaveURL(/\/secrets\/llm$/, { timeout: 20_000 })
+      await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
       await expect(page).toHaveURL(/\/secrets\/recipe$/, { timeout: 20_000 })
-      await page.getByRole('button', { name: 'Add recipe secret', exact: true }).click()
+      await page.getByRole('button', { name: 'Add plugin secret', exact: true }).click()
       await expect(
-        page.getByRole('heading', { name: 'Create recipe secret', exact: true })
+        page.getByRole('heading', { name: 'Create plugin secret', exact: true })
       ).toBeVisible({ timeout: 20_000 })
       await expect(
         page.getByText(
-          `Create a Kubernetes secret in ${RECIPE_NAMESPACE} for recipe credential injection.`,
+          `Create a Kubernetes secret in ${RECIPE_NAMESPACE} for plugin credential injection.`,
           { exact: true }
         )
       ).toBeVisible()
 
-      await page.getByPlaceholder('my-recipe-credentials').fill(secretName)
+      await page.getByPlaceholder('my-plugin-credentials').fill(secretName)
       await page
-        .getByText('Shared across all recipes (e.g. one Anthropic key reused by many)', {
+        .getByText('Shared across all plugins (e.g. one Anthropic key reused by many)', {
           exact: true,
         })
         .click()
@@ -77,24 +77,25 @@ test.describe('optional QA recorder: Control UI recipe secret lifecycle', () => 
 
       const created = await createSecretResponse
       expect(created.status()).toBe(201)
-      secretIdentity = requireSecretIdentity(await created.json(), 'Create recipe Secret')
+      secretIdentity = requireSecretIdentity(await created.json(), 'Create plugin Secret')
 
       await expect(page.getByText(`Secret ${secretName} created.`, { exact: true })).toBeVisible({
         timeout: 20_000,
       })
 
       await expect(page).toHaveURL(/\/secrets\/recipe$/, { timeout: 20_000 })
-      const deleteButton = page.getByRole('button', {
-        name: `Delete recipe secret ${secretName}`,
+      const rowActions = page.getByRole('button', {
+        name: `Actions for plugin secret ${secretName}`,
         exact: true,
       })
-      await expect(deleteButton).toBeVisible({ timeout: 20_000 })
+      await expect(rowActions).toBeVisible({ timeout: 20_000 })
 
-      await deleteButton.click()
+      await rowActions.click()
+      await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
       const confirmDialog = page.getByRole('alertdialog')
       await expect(confirmDialog).toBeVisible()
       await expect(confirmDialog).toContainText(
-        `Delete recipe secret ${secretName} from ${RECIPE_NAMESPACE}?`
+        `Delete plugin secret ${secretName} from ${RECIPE_NAMESPACE}?`
       )
       await confirmDialog.getByRole('button', { name: 'Delete', exact: true }).click()
 
@@ -110,7 +111,7 @@ test.describe('optional QA recorder: Control UI recipe secret lifecycle', () => 
           `/api/v1/admin/recipe-secrets/${encodeURIComponent(secretName)}?targetNamespace=${encodeURIComponent(RECIPE_NAMESPACE)}`,
           secretIdentity
         )
-        expect(deleted.status, 'cleanup recipe Secret').toBe(200)
+        expect(deleted.status, 'cleanup plugin Secret').toBe(200)
       }
     }
   })

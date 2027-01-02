@@ -16,7 +16,7 @@ import { loginControlUiVisible } from '../helpers/visible-login'
 
 const BASE_API = process.env.CONTROL_API_URL ?? process.env.CONTROL_API_BASE_URL ?? ''
 const RECIPE_NS = 'sandbox-recipes'
-const CODEX_TEMPLATE = 'Agentic Workflow (Codex Subscription)'
+const CODEX_TEMPLATE = 'Agentic Plugin (Codex Subscription)'
 
 type ApiResult<T> = { status: number; data: T; text: string }
 
@@ -50,7 +50,9 @@ async function createPlaceholderRecipe(name: string): Promise<void> {
   const result = await api<{ metadata?: { name?: string } }>('POST', '/api/v1/admin/recipes', {
     metadata: { name, namespace: RECIPE_NS },
     spec: {
-      agent: { provider: 'codex-subscription', model: 'gpt-5.1' },
+      // The API refuses a Codex plugin without a grant, and the template under test
+      // replaces this manifest anyway.
+      agent: { provider: 'openai', model: 'gpt-5.4-mini' },
       triggers: { onDemand: { requiresApproval: false, allowedActors: ['user'] } },
       steps: [{ id: 'noop', instruction: 'Return ok.', timeoutSeconds: 60 }],
       workloads: [],
@@ -105,12 +107,11 @@ test.describe('Codex subscription workflow recipe authoring', () => {
       await recipeLink.click()
       await expect(page).toHaveURL(new RegExp(`/plugins/${RECIPE_NS}/${recipeName}`))
 
-      await page.getByRole('button', { name: 'More plugin actions' }).click()
-      await page.getByRole('menuitem', { name: 'Edit' }).click()
+      await page.getByRole('button', { name: 'Edit plugin', exact: true }).click()
       await expect(page).toHaveURL(new RegExp(`edit=1`))
 
-      await page.getByLabel('Load recipe template').selectOption(CODEX_TEMPLATE)
-      const manifest = page.getByLabel('Recipe JSON (WorkflowRecipe manifest)')
+      await page.getByLabel('Load plugin template').selectOption(CODEX_TEMPLATE)
+      const manifest = page.getByLabel('Plugin JSON (WorkflowRecipe manifest)')
       await expect(manifest).toContainText('"provider": "codex-subscription"')
       await expect(manifest).not.toContainText('secretRef')
 

@@ -31,7 +31,7 @@ function filterCountForColumn(
 }
 
 export function SessionReplay({
-  subtitle = 'MCP host sessions with verified human and acting-agent attribution.',
+  subtitle = 'Agent sessions with verified human and acting-agent attribution.',
   title = 'Run replay',
 }: SessionReplayProps) {
   const [boundaryEpoch, setBoundaryEpoch] = useState(0)
@@ -219,7 +219,7 @@ export function SessionReplay({
                     <td className="cu-empty" colSpan={columns.length}>
                       {activeFilterCount
                         ? 'No sessions match the active server-side filters.'
-                        : 'No governed MCP host sessions are available in this time window.'}
+                        : 'No governed agent sessions are available in this time window.'}
                     </td>
                   </tr>
                 ) : null}

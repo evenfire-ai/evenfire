@@ -279,7 +279,7 @@ export function PublishToRegistryForm({ onPublished, onCancel, pageHeader }: Pro
                 className="cu-input"
                 value={name}
                 onChange={e => setName(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))}
-                placeholder="my-mcp-server"
+                placeholder="my-connector"
                 maxLength={63}
               />
               {name.length > 0 && !nameValid && (

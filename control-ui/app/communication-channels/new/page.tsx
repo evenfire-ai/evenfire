@@ -200,7 +200,7 @@ export default function CreateCommunicationChannelPage() {
         const response = (await apiGet('/api/v1/admin/hosts')) as { items?: HostResource[] }
         setHosts(response.items || [])
       } catch (loadError) {
-        setError(loadError instanceof Error ? loadError.message : 'Failed to load hosts')
+        setError(loadError instanceof Error ? loadError.message : 'Failed to load agents')
       } finally {
         setLoadingHosts(false)
       }
@@ -228,7 +228,7 @@ export default function CreateCommunicationChannelPage() {
         })
         const source = extractChannel(response, copyFrom)
         if (!source) {
-          setError(`Communication channel ${copyFrom} was not found.`)
+          setError(`External channel ${copyFrom} was not found.`)
           return
         }
         setChannelName('')
@@ -240,7 +240,7 @@ export default function CreateCommunicationChannelPage() {
         setError(
           copyError instanceof Error
             ? copyError.message
-            : 'Failed to load communication channel copy source'
+            : 'Failed to load the external channel to copy'
         )
       }
     }
@@ -400,8 +400,8 @@ export default function CreateCommunicationChannelPage() {
         const granted = answer?.grantedEveryone
         showToast(
           granted
-            ? `Communication channel created. ${grantedEveryoneText(granted)}`
-            : 'Communication channel created.',
+            ? `External channel created. ${grantedEveryoneText(granted)}`
+            : 'External channel created.',
           { tone: 'success' }
         )
       }
@@ -419,7 +419,7 @@ export default function CreateCommunicationChannelPage() {
           ) ??
           (createError instanceof Error
             ? createError.message
-            : 'Failed to create communication channel'),
+            : 'Failed to create external channel'),
       })
     } finally {
       setSaving(false)
@@ -433,7 +433,7 @@ export default function CreateCommunicationChannelPage() {
           header={
             <CreatePageHeader
               icon={<IconBroadcast />}
-              title="Create communication channel"
+              title="Create external channel"
               subtitle="Define a bot channel and choose who can talk to its agent."
               backLabel="Back to channels"
               onBack={() => router.push(CONTROL_ROUTES.externalChannels.root)}

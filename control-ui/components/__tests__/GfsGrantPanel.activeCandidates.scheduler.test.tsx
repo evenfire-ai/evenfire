@@ -29,7 +29,7 @@ function compare(m: Model) {
   if (!m.mounted) return
   expect(Boolean(screen.queryByRole('button', { name: `Remove ${active.name}` }))).toBe(m.selected)
   if (!m.ready) return
-  fireEvent.focus(screen.getByRole('combobox', { name: 'Add people, teams, agents, or workflows' }))
+  fireEvent.focus(screen.getByRole('combobox', { name: 'Add people, teams, agents, or plugins' }))
   const list = screen.getByRole('listbox', { name: 'Available grant subjects' })
   expect(Boolean(within(list).queryByRole('option', { name: active.name! }))).toBe(
     !m.selected && m.query !== 'retired'
@@ -86,7 +86,7 @@ class Search implements fc.AsyncCommand<Model, Real> {
     const value =
       this.query === 'active' ? active.email : this.query === 'retired' ? retired.email : ''
     fireEvent.change(
-      screen.getByRole('combobox', { name: 'Add people, teams, agents, or workflows' }),
+      screen.getByRole('combobox', { name: 'Add people, teams, agents, or plugins' }),
       { target: { value } }
     )
     m.query = this.query

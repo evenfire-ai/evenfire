@@ -87,7 +87,7 @@ export function SessionRow({
           <div className="cu-table__cell-muted">{session.human.identityIssuer}</div>
         ) : null}
       </td>
-      <td data-label="Agent">
+      <td data-label="Acting agent">
         <div>{agentLabel}</div>
         <div className="cu-table__cell-muted">{agentStatus}</div>
       </td>

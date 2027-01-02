@@ -26,7 +26,7 @@ function ManualRemoteServerWizard() {
       pageHeader={
         <CreatePageHeader
           icon={<IconServer />}
-          title="Add remote server"
+          title="Add remote connector"
           subtitle="Discover a remote MCP server by URL and install it as an OAuth connector."
           backLabel="Back to connectors"
           onBack={() => router.push(CONTROL_ROUTES.connectors.root)}
@@ -101,7 +101,7 @@ function CatalogRemoteServerWizard({
           icon={<IconStore />}
           title="Install from Marketplace"
           subtitle={`Install ${target.entry.name} as a remote OAuth connector, ${
-            target.grantScope === 'user' ? 'per user' : 'per context'
+            target.grantScope === 'user' ? 'per user' : 'with a shared account'
           }.`}
           backLabel="Back to Marketplace"
           onBack={back}

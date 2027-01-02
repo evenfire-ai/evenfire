@@ -382,16 +382,14 @@ async function navigateToRegistry(page: Page) {
     .getByRole('link', { name: 'Marketplace', exact: true })
     .or(page.getByRole('button', { name: 'Marketplace', exact: true }))
   await regLink.click()
-  await expect(page.getByLabel('Search Marketplace entries')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByPlaceholder('Search connectors...')).toBeVisible({ timeout: 15_000 })
 }
 
 async function navigateToPlugins(page: Page) {
   await dismissAdminEmailPrompt(page)
-  const pluginsLink = page
-    .getByRole('link', { name: 'Plugins' })
-    .or(page.getByRole('button', { name: 'Workflow Recipes' }))
+  const pluginsLink = page.getByRole('link', { name: 'Installed Plugins', exact: true })
   await pluginsLink.click()
-  await expect(page).toHaveURL(/\/workflow-recipes/)
+  await expect(page).toHaveURL(/\/plugins/)
   await expect(page.getByRole('button', { name: 'Install Plugin' })).toBeVisible({
     timeout: 15_000,
   })
@@ -521,11 +519,12 @@ function externalEgressReady(server: Record<string, unknown>): boolean {
 
 async function openRegistryInstallPackage(page: Page, entryName: string): Promise<void> {
   await navigateToRegistry(page)
-  await page.getByLabel('Search Marketplace entries').fill(entryName)
+  await page.getByPlaceholder('Search connectors...').fill(entryName)
   const entryRow = page.locator('tr', { hasText: entryName })
   await expect(entryRow).toBeVisible({ timeout: 15_000 })
-  await entryRow.getByRole('button', { name: /^Install$/ }).click()
-  await page.waitForURL(/\/registry\/install\?/, { timeout: 10_000 })
+  await entryRow.getByRole('button', { name: /^Actions for / }).click()
+  await page.getByRole('menuitem', { name: 'Install', exact: true }).click()
+  await page.waitForURL(/\/marketplace\/install\?/, { timeout: 10_000 })
   await expect(page).toHaveURL(new RegExp(`entry=${encodeURIComponent(entryName)}`))
   await expect(page.getByText('Install Connector from Marketplace')).toBeVisible({
     timeout: 10_000,
@@ -553,11 +552,12 @@ async function submitRegistryInstallForm(
   await installForm.locator('#ri-name').clear()
   await installForm.locator('#ri-name').fill(serverName)
   await installForm.getByRole('button', { name: 'Continue' }).click()
-  const credentialInputs = installForm.locator('fieldset input')
-  for (const credentialInput of await credentialInputs.all()) {
+  // `installForm` is matched by the name field, which only the first step renders.
+  await expect(page.getByRole('heading', { name: 'Credentials', exact: true })).toBeVisible()
+  for (const credentialInput of await page.locator('fieldset input').all()) {
     await credentialInput.fill('e2e-test-value')
   }
-  await installForm.getByRole('button', { name: 'Continue' }).click()
+  await page.getByRole('button', { name: 'Continue' }).click()
   await expect(
     page.getByLabel('Install summary').getByText(serverName, { exact: true })
   ).toBeVisible({
@@ -1450,7 +1450,7 @@ test.describe('H. Control-UI Smoke Tests', () => {
       await navigateToRegistry(page)
       await expect(page.locator('text=/Marketplace \\(\\d+\\)/')).toBeVisible({ timeout: 15_000 })
 
-      await page.getByLabel('Search Marketplace entries').fill(recipeEntryName)
+      await page.getByPlaceholder('Search connectors...').fill(recipeEntryName)
       await page.locator('select').filter({ hasText: 'All Types' }).selectOption('recipe')
 
       const entryRow = page.locator('tr', { hasText: recipeEntryName })
@@ -1537,7 +1537,7 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
     await login(page)
     await openRegistryInstallPackage(page, exactEntryName)
     const installForm = await continueToRegistryInstallForm(page)
-    await expect(installForm.getByText('External Egress')).toBeVisible()
+    await expect(installForm.getByText('External Egress').first()).toBeVisible()
     await expect(installForm.getByLabel('Egress mode')).toHaveValue('exact-host')
 
     await submitRegistryInstallForm(page, installForm, exactServerName, exactEntryName)
@@ -1584,12 +1584,16 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
   }) => {
     await login(page)
     await page.getByRole('link', { name: 'Installed Connectors', exact: true }).click()
-    await expect(page).toHaveURL(/\/mcp-servers/)
+    await expect(page).toHaveURL(/\/connectors/)
 
     const serverRow = page.locator('tr', { hasText: exactServerName })
     await expect(serverRow).toBeVisible({ timeout: 15_000 })
-    await serverRow.getByRole('button', { name: `Edit connector ${exactServerName}` }).click()
-    await page.waitForURL(new RegExp(`/mcp-servers/${exactServerName}/edit`), { timeout: 10_000 })
+    await serverRow
+      .getByRole('button', { name: `Actions for connector ${exactServerName}` })
+      .click()
+    await page.getByRole('menuitem', { name: 'View details', exact: true }).click()
+    await page.getByRole('button', { name: 'Edit connector', exact: true }).click()
+    await page.waitForURL(new RegExp(`/connectors/${exactServerName}/edit`), { timeout: 10_000 })
     await expect(
       page.getByRole('heading', { name: `Edit Connector: ${exactServerName}` })
     ).toBeVisible()
@@ -1597,7 +1601,7 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
 
     const egressSection = page.locator('section', { hasText: 'External Egress' })
     await expect(egressSection.getByText('Egress summary:')).toBeVisible()
-    const publicWebMode = egressSection.getByRole('combobox')
+    const publicWebMode = egressSection.getByLabel('Egress mode')
     await expect(publicWebMode).toHaveCount(1)
     await publicWebMode.selectOption('public-web')
     await expect(egressSection.getByRole('alert')).toContainText('Public web egress allows')
@@ -1610,7 +1614,7 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
     )
     await page.getByRole('button', { name: 'Save egress' }).click()
     expect((await publicWebUpdate).status()).toBe(200)
-    await expect(page).toHaveURL(/\/mcp-servers$/)
+    await expect(page).toHaveURL(/\/connectors$/)
     await expect(page.locator('tr', { hasText: exactServerName })).toBeVisible({ timeout: 15_000 })
 
     let server = await waitForMcpServer(
@@ -1630,8 +1634,12 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
 
     const editedRow = page.locator('tr', { hasText: exactServerName })
     await expect(editedRow).toBeVisible({ timeout: 15_000 })
-    await editedRow.getByRole('button', { name: `Edit connector ${exactServerName}` }).click()
-    await page.waitForURL(new RegExp(`/mcp-servers/${exactServerName}/edit`), { timeout: 10_000 })
+    await editedRow
+      .getByRole('button', { name: `Actions for connector ${exactServerName}` })
+      .click()
+    await page.getByRole('menuitem', { name: 'View details', exact: true }).click()
+    await page.getByRole('button', { name: 'Edit connector', exact: true }).click()
+    await page.waitForURL(new RegExp(`/connectors/${exactServerName}/edit`), { timeout: 10_000 })
     await page.getByRole('tab', { name: 'External Egress', exact: true }).click()
 
     const restoredEgressSection = page.locator('section', { hasText: 'External Egress' })
@@ -1651,7 +1659,7 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
     )
     await page.getByRole('button', { name: 'Save egress' }).click()
     expect((await exactHostUpdate).status()).toBe(200)
-    await expect(page).toHaveURL(/\/mcp-servers$/)
+    await expect(page).toHaveURL(/\/connectors$/)
     await expect(page.locator('tr', { hasText: exactServerName })).toBeVisible({ timeout: 15_000 })
 
     server = await waitForMcpServer(
@@ -1753,12 +1761,13 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await test.step('create exact-host connector from the visible form flow', async () => {
       await page.getByRole('link', { name: 'Installed Connectors', exact: true }).click()
-      await expect(page).toHaveURL(/\/mcp-servers/)
-      await page.getByRole('button', { name: 'Create Connector' }).click()
-      await expect(page).toHaveURL(/\/mcp-servers\/new/)
+      await expect(page).toHaveURL(/\/connectors/)
+      await page.getByRole('button', { name: 'Connector actions' }).click()
+      await page.getByRole('menuitem', { name: 'Create connector', exact: true }).click()
+      await expect(page).toHaveURL(/\/connectors\/new/)
       await expect(page.getByRole('heading', { name: 'Create connector', level: 2 })).toBeVisible()
 
-      await page.getByPlaceholder('my-mcp-server').fill(manualExactServerName)
+      await page.getByPlaceholder('my-connector').fill(manualExactServerName)
       await page
         .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
         .fill('clerum/mock-mcp-server:test')
@@ -1766,7 +1775,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       // Egress lives in the Advanced options disclosure on the Connector step.
       await page.getByText('Advanced options').click()
       const egressSection = page.locator('section', { hasText: 'External Egress' })
-      const exactHostMode = egressSection.getByRole('combobox')
+      const exactHostMode = egressSection.getByLabel('Egress mode')
       await expect(exactHostMode).toHaveCount(1)
       await exactHostMode.selectOption('exact-host')
       await egressSection
@@ -1786,7 +1795,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       await page.getByRole('radio', { name: 'No credentials required' }).check()
       await page.getByRole('button', { name: 'Create connector' }).click()
       expect((await createResponse).status()).toBe(201)
-      await expect(page).toHaveURL(/\/mcp-servers$/)
+      await expect(page).toHaveURL(/\/connectors$/)
       await expect(page.locator('tr', { hasText: manualExactServerName })).toBeVisible({
         timeout: 15_000,
       })
@@ -1811,10 +1820,11 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     })
 
     await test.step('create public-web connector from the visible form flow', async () => {
-      await page.getByRole('button', { name: 'Create Connector' }).click()
-      await expect(page).toHaveURL(/\/mcp-servers\/new/)
+      await page.getByRole('button', { name: 'Connector actions' }).click()
+      await page.getByRole('menuitem', { name: 'Create connector', exact: true }).click()
+      await expect(page).toHaveURL(/\/connectors\/new/)
 
-      await page.getByPlaceholder('my-mcp-server').fill(manualPublicServerName)
+      await page.getByPlaceholder('my-connector').fill(manualPublicServerName)
       await page
         .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
         .fill('clerum/mock-mcp-server:test')
@@ -1822,7 +1832,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       // Egress lives in the Advanced options disclosure on the Connector step.
       await page.getByText('Advanced options').click()
       const egressSection = page.locator('section', { hasText: 'External Egress' })
-      const publicWebMode = egressSection.getByRole('combobox')
+      const publicWebMode = egressSection.getByLabel('Egress mode')
       await expect(publicWebMode).toHaveCount(1)
       await publicWebMode.selectOption('public-web')
       await expect(egressSection.getByRole('alert')).toContainText('Public web egress allows')
@@ -1839,7 +1849,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       await page.getByRole('radio', { name: 'No credentials required' }).check()
       await page.getByRole('button', { name: 'Create connector' }).click()
       expect((await createResponse).status()).toBe(201)
-      await expect(page).toHaveURL(/\/mcp-servers$/)
+      await expect(page).toHaveURL(/\/connectors$/)
       await expect(page.locator('tr', { hasText: manualPublicServerName })).toBeVisible({
         timeout: 15_000,
       })
@@ -1870,7 +1880,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await navigateToPlugins(page)
     await page.getByRole('button', { name: 'Install Plugin' }).click()
-    await expect(page.getByRole('heading', { name: /Install (Recipe|Plugin)/ })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Install Plugin' })).toBeVisible()
 
     const initialManifestEditor = page.locator('textarea')
     await expect(initialManifestEditor).toHaveCount(1)
@@ -1904,7 +1914,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
     await page.getByRole('button', { name: 'Deploy plugin' }).click()
     expect([200, 201]).toContain((await createResponse).status())
-    await expect(page).toHaveURL(/\/workflow-recipes$/)
+    await expect(page).toHaveURL(/\/plugins$/)
     await expect(page.locator('tr', { hasText: manualRecipeName })).toBeVisible({ timeout: 15_000 })
 
     let recipe = await waitForWorkflowRecipe(
@@ -1924,9 +1934,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
 
     await page.locator('tr', { hasText: manualRecipeName }).click()
-    await expect(page).toHaveURL(
-      new RegExp(`/workflow-recipes/sandbox-recipes/${manualRecipeName}`)
-    )
+    await expect(page).toHaveURL(new RegExp(`/plugins/sandbox-recipes/${manualRecipeName}`))
     await page.getByRole('button', { name: 'More plugin actions' }).click()
     await page.getByRole('menuitem', { name: 'Edit' }).click()
     await expect(page).toHaveURL(new RegExp(`edit=1`))
@@ -1948,9 +1956,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
     await page.getByRole('button', { name: 'Update plugin' }).click()
     expect((await updateResponse).status()).toBe(200)
-    await expect(page).toHaveURL(
-      new RegExp(`/workflow-recipes/sandbox-recipes/${manualRecipeName}`)
-    )
+    await expect(page).toHaveURL(new RegExp(`/plugins/sandbox-recipes/${manualRecipeName}`))
 
     recipe = await waitForWorkflowRecipe(
       token,
@@ -1976,7 +1982,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await navigateToPlugins(page)
     await page.getByRole('button', { name: 'Install Plugin' }).click()
-    await expect(page.getByRole('heading', { name: /Install (Recipe|Plugin)/ })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Install Plugin' })).toBeVisible()
 
     const pendingManifestEditor = page.locator('textarea')
     await expect(pendingManifestEditor).toHaveCount(1)
@@ -1994,7 +2000,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await expect(page.getByText('Configuration & Secrets')).toBeVisible()
     await expect(page.getByText(manualPendingSecretName)).toBeVisible()
-    await expect(page.getByText(/Deploy the recipe with pending secrets/)).toBeVisible()
+    await expect(page.getByText(/Deploy the plugin with pending secrets/)).toBeVisible()
     await expect(page.getByText('Pending after deploy')).toBeVisible()
     await expect(page.getByText('Pending secret value')).toHaveCount(2)
     await expect(page.getByPlaceholder('Enter value for apiKey')).toHaveCount(0)
@@ -2007,7 +2013,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
     await page.getByRole('button', { name: 'Deploy plugin' }).click()
     expect([200, 201]).toContain((await createResponse).status())
-    await expect(page).toHaveURL(/\/workflow-recipes$/)
+    await expect(page).toHaveURL(/\/plugins$/)
     await expect(page.locator('tr', { hasText: manualPendingRecipeName })).toBeVisible({
       timeout: 15_000,
     })
@@ -2026,21 +2032,23 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     expect(specText).toContain(manualPendingSecretName)
 
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
-    await page.getByRole('tab', { name: /^Recipe$/ }).click()
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
+    await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
     await expect(page).toHaveURL(/\/secrets\/recipe$/)
     const recipeSecretRow = page.locator('tr', { hasText: manualPendingSecretName })
     await expect(recipeSecretRow).toBeVisible({ timeout: 15_000 })
     await expect(recipeSecretRow.getByText('Missing')).toBeVisible()
     await expect(recipeSecretRow.getByText('apiKey, dbPassword')).toBeVisible()
     await recipeSecretRow
-      .getByRole('button', { name: `Add recipe secret ${manualPendingSecretName}` })
+      .getByRole('button', { name: `Add plugin secret ${manualPendingSecretName}` })
       .click()
 
     await expect(page).toHaveURL(/\/secrets\/new\?/)
-    await expect(page.getByRole('heading', { name: 'Create recipe secret' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Create plugin secret' })).toBeVisible()
     await expect(page.locator('#recipe-secret-name')).toHaveValue(manualPendingSecretName)
-    await expect(page.getByLabel('Owner recipe')).toHaveValue(manualPendingRecipeName)
+    await expect(page.getByLabel('Owner plugin', { exact: true })).toHaveValue(
+      manualPendingRecipeName
+    )
     await page.getByRole('button', { name: 'Continue' }).click()
     const manualKeyInputs = page.getByPlaceholder('API_KEY')
     const manualValueInputs = page.getByPlaceholder('secret value')
@@ -2097,7 +2105,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     await cleanupRecipesByCatalogId(token, registryRecipeName)
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(registryRecipeName)
+    await page.getByPlaceholder('Search connectors...').fill(registryRecipeName)
     const entryRow = page.locator('tr', { hasText: registryRecipeName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
 
@@ -2153,10 +2161,11 @@ test.describe('J. Operator Egress Editor Journeys', () => {
   }) => {
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(deferredMcpEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(deferredMcpEntryName)
     const entryRow = page.locator('tr', { hasText: deferredMcpEntryName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
-    await entryRow.getByRole('button', { name: /^Install$/ }).click()
+    await entryRow.getByRole('button', { name: /^Actions for / }).click()
+    await page.getByRole('menuitem', { name: 'Install', exact: true }).click()
     await expect(page.getByText('Install Connector from Marketplace')).toBeVisible({
       timeout: 10_000,
     })
@@ -2245,10 +2254,11 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       expectedSecretName
     )
 
+    await page.getByRole('button', { name: 'Go to Connectors' }).click()
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
     await page.getByRole('tab', { name: /^Connector$/ }).click()
-    await expect(page).toHaveURL(/\/secrets\/mcp$/)
+    await expect(page).toHaveURL(/\/secrets\/connector$/)
     const secretRow = page.locator('tr', { hasText: expectedSecretName })
     await expect(secretRow).toBeVisible({ timeout: 15_000 })
     await secretRow
@@ -2260,22 +2270,9 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     await expect(page.getByRole('heading', { name: 'Create connector secret' })).toBeVisible()
     await expect(page.locator('#mcp-secret-name')).toHaveValue(expectedSecretName)
     await page.getByRole('button', { name: 'Continue' }).click()
-    const connectorKeyInputs = page.getByPlaceholder('API_KEY')
-    const connectorValueInputs = page.getByPlaceholder('secret value')
-    await expect(connectorKeyInputs).toHaveCount(1)
-    await expect(connectorValueInputs).toHaveCount(1)
-    await connectorKeyInputs.fill('API_KEY')
-    await connectorValueInputs.fill('e2e-api-key')
-    await page.getByRole('button', { name: 'Add key' }).click()
-    await expect(connectorKeyInputs).toHaveCount(2)
-    await expect(connectorValueInputs).toHaveCount(2)
-    const [, connectorClientKey] = await connectorKeyInputs.all()
-    const [, connectorClientValue] = await connectorValueInputs.all()
-    if (!connectorClientKey || !connectorClientValue) {
-      throw new Error('connector credential row was not added')
-    }
-    await connectorClientKey.fill('CLIENT_SECRET')
-    await connectorClientValue.fill('e2e-client-secret')
+    // The Marketplace entry declares both keys, so the form only asks for values.
+    await page.getByLabel('API Key', { exact: true }).fill('e2e-api-key')
+    await page.getByLabel('Client Secret', { exact: true }).fill('e2e-client-secret')
 
     const createSecretResponse = page.waitForResponse(
       response => {
@@ -2297,7 +2294,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     } | null
     expect(createRequest?.name).toBe(expectedSecretName)
     expect(Object.keys(createRequest?.data ?? {}).sort()).toEqual(['API_KEY', 'CLIENT_SECRET'])
-    await expect(page).toHaveURL(/\/secrets\/mcp$/)
+    await expect(page).toHaveURL(/\/secrets\/connector$/)
   })
 
   test('J5. Registry recipe with deferred envSecret installs through UI and persists the CRD', async ({
@@ -2305,7 +2302,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
   }) => {
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(deferredEnvSecretEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(deferredEnvSecretEntryName)
     const entryRow = page.locator('tr', { hasText: deferredEnvSecretEntryName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
     const installResponse = page.waitForResponse(
@@ -2392,21 +2389,23 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     ).toBe(deferredEnvSecretEntryName)
 
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
-    await page.getByRole('tab', { name: /^Recipe$/ }).click()
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
+    await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
     await expect(page).toHaveURL(/\/secrets\/recipe$/)
     const recipeSecretRow = page.locator('tr', { hasText: deferredEnvSecretName })
     await expect(recipeSecretRow).toBeVisible({ timeout: 15_000 })
     await expect(recipeSecretRow.getByText('Missing')).toBeVisible()
     await expect(recipeSecretRow.getByText('apiKey, dbPassword')).toBeVisible()
     await recipeSecretRow
-      .getByRole('button', { name: `Add recipe secret ${deferredEnvSecretName}` })
+      .getByRole('button', { name: `Add plugin secret ${deferredEnvSecretName}` })
       .click()
 
     await expect(page).toHaveURL(/\/secrets\/new\?/)
-    await expect(page.getByRole('heading', { name: 'Create recipe secret' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Create plugin secret' })).toBeVisible()
     await expect(page.locator('#recipe-secret-name')).toHaveValue(deferredEnvSecretName)
-    await expect(page.getByLabel('Owner recipe')).toHaveValue(installedDeferredEnvSecretRecipeName)
+    await expect(page.getByLabel('Owner plugin', { exact: true })).toHaveValue(
+      installedDeferredEnvSecretRecipeName
+    )
     await page.getByRole('button', { name: 'Continue' }).click()
     const deferredKeyInputs = page.getByPlaceholder('API_KEY')
     const deferredValueInputs = page.getByPlaceholder('secret value')
@@ -2462,7 +2461,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
   }) => {
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(deferredSandboxUiEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(deferredSandboxUiEntryName)
     const entryRow = page.locator('tr', { hasText: deferredSandboxUiEntryName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
 
@@ -2527,8 +2526,8 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     expect((recipe.spec as { ui?: { workloadRef?: string } }).ui?.workloadRef).toBe('web')
 
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
-    await page.getByRole('tab', { name: /^Recipe$/ }).click()
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
+    await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
     await expect(page).toHaveURL(/\/secrets\/recipe$/)
     const recipeSecretRow = page.locator('tr', { hasText: deferredSandboxUiSecretName })
     await expect(recipeSecretRow).toBeVisible({ timeout: 15_000 })
@@ -2536,13 +2535,15 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     await expect(recipeSecretRow.getByText('Missing')).toBeVisible()
     await expect(recipeSecretRow.getByText('apiKey')).toBeVisible()
     await recipeSecretRow
-      .getByRole('button', { name: `Add recipe secret ${deferredSandboxUiSecretName}` })
+      .getByRole('button', { name: `Add plugin secret ${deferredSandboxUiSecretName}` })
       .click()
 
     await expect(page).toHaveURL(/\/secrets\/new\?/)
-    await expect(page.getByRole('heading', { name: 'Create recipe secret' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Create plugin secret' })).toBeVisible()
     await expect(page.locator('#recipe-secret-name')).toHaveValue(deferredSandboxUiSecretName)
-    await expect(page.getByLabel('Owner recipe')).toHaveValue(installedSandboxUiRecipeName)
+    await expect(page.getByLabel('Owner plugin', { exact: true })).toHaveValue(
+      installedSandboxUiRecipeName
+    )
     await page.getByRole('button', { name: 'Continue' }).click()
     const sandboxKeyInput = page.getByPlaceholder('API_KEY')
     const sandboxValueInput = page.getByPlaceholder('secret value')
@@ -2587,8 +2588,9 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     await expect(provisionedRecipeSecretRow.getByText('Missing')).toHaveCount(0)
 
     await provisionedRecipeSecretRow
-      .getByRole('button', { name: `Update recipe secret ${deferredSandboxUiSecretName}` })
+      .getByRole('button', { name: `Actions for plugin secret ${deferredSandboxUiSecretName}` })
       .click()
+    await page.getByRole('menuitem', { name: 'Update', exact: true }).click()
     await expect(page).toHaveURL(
       new RegExp(`/secrets/recipe/${deferredSandboxUiSecretName}/edit\\?namespace=sandbox-ui`)
     )
@@ -2624,11 +2626,12 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     const rotatedRecipeSecretRow = page.locator('tr', { hasText: deferredSandboxUiSecretName })
     await expect(rotatedRecipeSecretRow).toBeVisible({ timeout: 15_000 })
     await rotatedRecipeSecretRow
-      .getByRole('button', { name: `Delete recipe secret ${deferredSandboxUiSecretName}` })
+      .getByRole('button', { name: `Actions for plugin secret ${deferredSandboxUiSecretName}` })
       .click()
-    await expect(page.getByRole('alertdialog', { name: 'Delete Recipe Secret' })).toBeVisible()
+    await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
+    await expect(page.getByRole('alertdialog', { name: 'Delete Plugin Secret' })).toBeVisible()
     await expect(
-      page.getByText(`Delete recipe secret ${deferredSandboxUiSecretName} from sandbox-ui?`)
+      page.getByText(`Delete plugin secret ${deferredSandboxUiSecretName} from sandbox-ui?`)
     ).toBeVisible()
 
     const deleteRecipeSecretResponse = page.waitForResponse(
@@ -2645,7 +2648,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       { timeout: 30_000 }
     )
     await page
-      .getByRole('alertdialog', { name: 'Delete Recipe Secret' })
+      .getByRole('alertdialog', { name: 'Delete Plugin Secret' })
       .getByRole('button', { name: 'Delete' })
       .click()
     expect((await deleteRecipeSecretResponse).status()).toBe(200)
@@ -2664,12 +2667,10 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(overLimitEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(overLimitEntryName)
     const entryRow = page.locator('tr', { hasText: overLimitEntryName })
     await expect(entryRow).toHaveCount(0)
-    await expect(
-      page.getByText(/No entries match your filters|No Marketplace entries found/)
-    ).toBeVisible()
+    await expect(page.getByText('No connectors match your filters.')).toBeVisible()
   })
 
   test.afterAll(async () => {

@@ -10,6 +10,8 @@ export type GfsInheritedAccessDialogRequest = {
   /** 'change-role' confirms a parent-folder role update; 'remove' removes the member from every contributing ancestor folder. */
   mode: 'change-role' | 'remove'
   memberLabel: string
+  /** The entry authorizes nobody, so the copy must not say that someone gains or loses access. */
+  inactiveEntry?: boolean
   /** The file whose Share dialog opened this confirmation. */
   fileName: string
   /**

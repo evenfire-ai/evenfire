@@ -15,8 +15,12 @@ type ValidRemoteOAuthView = Extract<RemoteOAuthCatalogView, { valid: true }>
 
 export const REMOTE_OAUTH_SLOT_LABELS: Record<RegistryRemoteOAuthGrantScope, string> = {
   user: 'Per user',
-  context: 'Per context',
+  context: 'Shared account',
 }
+
+/** Who a shared account covers and who authorizes it, wherever that grant scope is picked or shown. */
+export const SHARED_ACCOUNT_EXPLANATION =
+  'A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it.'
 
 /**
  * The form control-api compares remote base URLs in: lowercase scheme and host (the

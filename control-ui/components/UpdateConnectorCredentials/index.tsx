@@ -210,8 +210,8 @@ export function UpdateConnectorCredentials({
     return (
       <FormSection title="Update credentials">
         <p className="cu-muted">
-          This connector&apos;s credentials are managed by its WorkflowRecipe. Add the Secret
-          through the recipe&apos;s secrets, not here.
+          This connector&apos;s credentials are managed by its plugin. Add the Secret through the
+          plugin&apos;s secrets, not here.
         </p>
       </FormSection>
     )

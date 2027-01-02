@@ -232,24 +232,24 @@ function plainObject(value: unknown): value is Record<string, unknown> {
 function parseUploadCapabilities(value: unknown): NonNullable<UploadCapabilities['upload']> {
   if (!plainObject(value)) {
     throw new GfsUploadCapabilityError(
-      'Invalid GFS upload capabilities response: expected a plain JSON object.'
+      'Invalid EvenDrive upload capabilities response: expected a plain JSON object.'
     )
   }
   const upload = value.upload
   if (!plainObject(upload)) {
     throw new GfsUploadCapabilityError(
-      'Invalid GFS upload capabilities response: missing upload object.'
+      'Invalid EvenDrive upload capabilities response: missing upload object.'
     )
   }
   const resumableV2 = upload.resumableV2
   if (!plainObject(resumableV2)) {
     throw new GfsUploadCapabilityError(
-      'Invalid GFS upload capabilities response: missing resumableV2 object.'
+      'Invalid EvenDrive upload capabilities response: missing resumableV2 object.'
     )
   }
   if (typeof resumableV2.enabled !== 'boolean') {
     throw new GfsUploadCapabilityError(
-      'Invalid GFS upload capabilities response: resumableV2.enabled must be Boolean.'
+      'Invalid EvenDrive upload capabilities response: resumableV2.enabled must be Boolean.'
     )
   }
   return upload as NonNullable<UploadCapabilities['upload']>
@@ -263,7 +263,7 @@ export function normalizeUploadProductMaxBytes(value: unknown): number {
     (value as number) > GFS_FILE_UPLOAD_PROTOCOL_MAX_BYTES
   ) {
     throw new GfsUploadCapabilityError(
-      'Resumable GFS upload capabilities advertised an invalid file ceiling.'
+      'Resumable EvenDrive upload capabilities advertised an invalid file ceiling.'
     )
   }
   return value as number
@@ -277,7 +277,7 @@ export function normalizeInstabilityFailureThreshold(value: unknown): number {
     (value as number) > GFS_UPLOAD_MAX_INSTABILITY_FAILURE_THRESHOLD
   ) {
     throw new GfsUploadCapabilityError(
-      'Resumable GFS upload capabilities advertised an invalid instability threshold.'
+      'Resumable EvenDrive upload capabilities advertised an invalid instability threshold.'
     )
   }
   return value as number
@@ -310,7 +310,7 @@ export function signalWithTimeout(
 ): { signal: AbortSignal; cancel: () => void } {
   const controller = new AbortController()
   const timer = window.setTimeout(() => {
-    const timeout = new Error('GFS upload request timed out')
+    const timeout = new Error('EvenDrive upload request timed out')
     timeout.name = 'TimeoutError'
     controller.abort(timeout)
   }, timeoutMs)
@@ -353,7 +353,7 @@ async function uploadError(
   response: Response
 ): Promise<Error & { status?: number; code?: string; retryAfterMs?: number }> {
   const text = await response.text().catch(() => '')
-  let message = text || response.statusText || 'GFS upload failed'
+  let message = text || response.statusText || 'EvenDrive upload failed'
   let code: string | undefined
   try {
     const parsed = JSON.parse(text) as { error?: unknown; message?: unknown; code?: unknown }
@@ -782,18 +782,18 @@ async function putPart(
           return
         }
         const error = new Error(
-          `${xhr.status} ${xhr.responseText || 'GFS upload failed'}`
+          `${xhr.status} ${xhr.responseText || 'EvenDrive upload failed'}`
         ) as Error & { status?: number; retryAfterMs?: number }
         error.status = xhr.status
         error.retryAfterMs = parseRetryAfter(xhr.getResponseHeader('retry-after'))
         reject(error)
       }
-      xhr.onerror = () => reject(new Error('GFS upload network error'))
+      xhr.onerror = () => reject(new Error('EvenDrive upload network error'))
       xhr.onabort = () =>
         reject(
           signal?.aborted
-            ? abortError('GFS upload request aborted')
-            : new Error('GFS upload response timed out')
+            ? abortError('EvenDrive upload request aborted')
+            : new Error('EvenDrive upload response timed out')
         )
       timed.signal.addEventListener('abort', abort, { once: true })
       xhr.send(blob)
@@ -1080,7 +1080,7 @@ export class GfsUploadJob {
     const session = this.session
     this.canceled = true
     this.pauseRequested = false
-    this.abortController.abort(abortError('GFS upload canceled'))
+    this.abortController.abort(abortError('EvenDrive upload canceled'))
     this.state = 'canceling'
     this.emit()
     if (session && !['completed', 'aborted'].includes(session.state)) {
@@ -1153,7 +1153,7 @@ export class GfsUploadJob {
     }
     for (;;) {
       if (this.session) return this.session
-      if (!this.runPromise) throw new Error('GFS upload session was not created')
+      if (!this.runPromise) throw new Error('EvenDrive upload session was not created')
       await Promise.race([this.runPromise.catch(() => undefined), delay(10)])
     }
   }
@@ -1239,16 +1239,22 @@ export class GfsUploadJob {
       capabilityData = capabilities.data
     } catch (error) {
       const allowLegacyFallback = allowsLegacyCapabilityFallback(error)
-      throw new GfsUploadCapabilityError('Resumable GFS upload capabilities are unavailable.', {
-        cause: error,
-        allowLegacyFallback,
-      })
+      throw new GfsUploadCapabilityError(
+        'Resumable EvenDrive upload capabilities are unavailable.',
+        {
+          cause: error,
+          allowLegacyFallback,
+        }
+      )
     }
     const upload = parseUploadCapabilities(capabilityData)
     if (!upload.resumableV2?.enabled)
-      throw new GfsUploadCapabilityError('Resumable GFS uploads are not enabled on this writer.', {
-        allowLegacyFallback: true,
-      })
+      throw new GfsUploadCapabilityError(
+        'Resumable EvenDrive uploads are not enabled on this writer.',
+        {
+          allowLegacyFallback: true,
+        }
+      )
     return upload
   }
 
@@ -1282,11 +1288,11 @@ export class GfsUploadJob {
     if (this.input.file.size > productMaxFileBytes) {
       if (resumable.maxFileBytes === undefined) {
         throw new Error(
-          `GFS uploads use the ${formatGfsUploadLimit(GFS_FILE_UPLOAD_DEFAULT_PRODUCT_MAX_BYTES)} compatibility limit because the writer omitted maxFileBytes.`
+          `EvenDrive uploads use the ${formatGfsUploadLimit(GFS_FILE_UPLOAD_DEFAULT_PRODUCT_MAX_BYTES)} compatibility limit because the writer omitted maxFileBytes.`
         )
       }
       throw new Error(
-        `GFS writer permits files up to ${formatGfsUploadLimit(productMaxFileBytes)} for this upload.`
+        `EvenDrive permits files up to ${formatGfsUploadLimit(productMaxFileBytes)} for this upload.`
       )
     }
     const createBody = {
@@ -1318,7 +1324,7 @@ export class GfsUploadJob {
     )
     const session = receiptFromResponse(create)
     if (session.expectedBytes !== this.input.file.size)
-      throw new Error('GFS upload session size changed before transfer')
+      throw new Error('EvenDrive upload session size changed before transfer')
     if (session.drive !== GFS_UPLOAD_DRIVE)
       throw new Error('upload_drive_mismatch: writer changed drive')
     return { session, committed: new Set<number>(), resumable }
@@ -1372,7 +1378,7 @@ export class GfsUploadJob {
         partBytes < 1 ||
         partBytes > GFS_FILE_UPLOAD_MAX_PART_BYTES
       )
-        throw new Error('GFS server returned an invalid part size')
+        throw new Error('EvenDrive returned an invalid part size')
       const parts = Array.from({ length: prepared.session.partCount }, (_, partNumber) => ({
         partNumber,
         offsetBytes: partNumber * partBytes,
@@ -1545,7 +1551,7 @@ export function assertGfsFileUploadSize(byteLength: number): void {
     byteLength < 0 ||
     byteLength > GFS_FILE_UPLOAD_PROTOCOL_MAX_BYTES
   ) {
-    throw new Error('GFS uploads cannot exceed the 1 GiB Upload v2 protocol maximum.')
+    throw new Error('EvenDrive uploads cannot exceed the 1 GiB Upload v2 protocol maximum.')
   }
 }
 
@@ -1568,7 +1574,7 @@ export async function uploadGfsFileLegacy(input: {
 }): Promise<unknown> {
   if (input.file.size > GFS_LEGACY_UPLOAD_MAX_BYTES) {
     throw new Error(
-      `This writer does not advertise resumable uploads; legacy GFS is limited to ${formatGfsUploadLimit(GFS_LEGACY_UPLOAD_MAX_BYTES)}.`
+      `This writer does not advertise resumable uploads; legacy EvenDrive uploads are limited to ${formatGfsUploadLimit(GFS_LEGACY_UPLOAD_MAX_BYTES)}.`
     )
   }
   const contentBase64 = digestBase64(await input.file.arrayBuffer())

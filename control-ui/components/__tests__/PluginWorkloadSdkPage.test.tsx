@@ -212,7 +212,7 @@ describe('Plugin Workload SDK operator page', () => {
     await waitFor(() => expect(create).toBeEnabled())
     fireEvent.click(create)
     const dialog = screen.getByRole('dialog', { name: 'New SDK grant' })
-    fireEvent.change(within(dialog).getByRole('textbox', { name: /^Recipe name\b/ }), {
+    fireEvent.change(within(dialog).getByRole('textbox', { name: /^Plugin name\b/ }), {
       target: { value: 'unsaved-recipe' },
     })
     const provider = within(dialog).getByRole('combobox', { name: 'Target provider' })
@@ -220,13 +220,13 @@ describe('Plugin Workload SDK operator page', () => {
     const alert = await within(dialog).findByRole('alert')
     expect(alert).toHaveTextContent('Try again in 12 seconds.')
     expect(provider).toHaveValue('grok-subscription')
-    expect(within(dialog).getByRole('textbox', { name: /^Recipe name\b/ })).toHaveValue(
+    expect(within(dialog).getByRole('textbox', { name: /^Plugin name\b/ })).toHaveValue(
       'unsaved-recipe'
     )
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     expect(await within(dialog).findByRole('option', { name: /Team Grok/ })).toBeInTheDocument()
     expect(provider).toHaveValue('grok-subscription')
-    expect(within(dialog).getByRole('textbox', { name: /^Recipe name\b/ })).toHaveValue(
+    expect(within(dialog).getByRole('textbox', { name: /^Plugin name\b/ })).toHaveValue(
       'unsaved-recipe'
     )
     await waitFor(() => expect(within(dialog).queryByText('Try again in 12 seconds.')).toBeNull())
@@ -240,7 +240,7 @@ describe('Plugin Workload SDK operator page', () => {
     await waitFor(() => expect(newGrant).toBeEnabled())
     fireEvent.click(newGrant)
 
-    const recipePicker = await screen.findByLabelText('Recipe (declares the SDK)')
+    const recipePicker = await screen.findByLabelText('Plugin (declares the SDK)')
     fireEvent.change(recipePicker, { target: { value: 'sandbox-recipes/notify-recipe' } })
 
     const usersPicker = await screen.findByLabelText('Allowed users')

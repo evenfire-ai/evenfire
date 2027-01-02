@@ -745,7 +745,7 @@ export function CodexSubscriptionHub() {
               <IconKey /> Secrets
             </>
           }
-          subtitle="Manage LLM, connector, and recipe credentials in one place."
+          subtitle="Manage LLM, connector, and plugin credentials in one place."
         />
         <div className="cu-card__body cu-card__body--auto cu-secrets-strip">
           <SecretsScopeTabs activeValue="llm-subscriptions" />
@@ -771,7 +771,7 @@ export function CodexSubscriptionHub() {
               {initialLoad ? 'Secrets' : `Secrets (${filtered.length})`}
             </>
           }
-          subtitle="Manage LLM, connector, and recipe credentials in one place."
+          subtitle="Manage LLM, connector, and plugin credentials in one place."
           primaryAction={
             <button
               type="button"

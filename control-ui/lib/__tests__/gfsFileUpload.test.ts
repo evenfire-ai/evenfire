@@ -23,7 +23,7 @@ describe('assertGfsFileUploadSize', () => {
 
   it('rejects files above the absolute protocol maximum', () => {
     expect(() => assertGfsFileUploadSize(1024 * 1024 * 1024 + 1)).toThrow(
-      'GFS uploads cannot exceed the 1 GiB Upload v2 protocol maximum.'
+      'EvenDrive uploads cannot exceed the 1 GiB Upload v2 protocol maximum.'
     )
   })
 })
@@ -96,7 +96,7 @@ describe('uploadGfsFileLegacy', () => {
         name: file.name,
         target: { operation: 'create', parentRid: 'parent-legacy-limit' },
       })
-    ).rejects.toThrow('legacy GFS is limited to 16 MiB')
+    ).rejects.toThrow('legacy EvenDrive uploads are limited to 16 MiB')
     expect(arrayBuffer).not.toHaveBeenCalled()
     expect(fetchMock).not.toHaveBeenCalled()
   })
@@ -255,7 +255,7 @@ describe('GfsUploadJob', () => {
         name: file.name,
         target: { operation: 'create', parentRid: 'parent-ceiling' },
       }).start()
-    ).rejects.toThrow('writer permits files up to 1 byte')
+    ).rejects.toThrow('EvenDrive permits files up to 1 byte')
     expect(createCalls).toBe(0)
   })
 
@@ -323,7 +323,7 @@ describe('GfsUploadJob', () => {
         name: file.name,
         target: { operation: 'create', parentRid: 'parent-runtime-lower' },
       }).start()
-    ).rejects.toThrow('GFS writer permits files up to 100 MiB')
+    ).rejects.toThrow('EvenDrive permits files up to 100 MiB')
     expect(createCalls).toBe(0)
   })
 

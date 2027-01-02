@@ -118,7 +118,7 @@ afterEach(async () => {
   vi.clearAllMocks()
 })
 
-describe('communication channels list: status poll and other reads', () => {
+describe('external channels list: status poll and other reads', () => {
   async function renderList() {
     const view = render(
       <ToastProvider>
@@ -211,7 +211,7 @@ describe('communication channels list: status poll and other reads', () => {
   })
 })
 
-describe('edit communication channel: status poll and other reads', () => {
+describe('edit external channel: status poll and other reads', () => {
   async function renderEditor() {
     const view = render(
       <ToastProvider>

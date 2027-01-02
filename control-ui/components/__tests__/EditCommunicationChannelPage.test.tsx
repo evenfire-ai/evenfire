@@ -214,13 +214,13 @@ async function renderLoadedPage() {
     </ToastProvider>
   )
   await waitFor(() => {
-    expect(screen.queryByText('Loading communication channel...')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('External channel loading')).not.toBeInTheDocument()
   })
   fireEvent.click(await screen.findByRole('button', { name: /Provider/ }))
 }
 
 function selectProvider(name: string) {
-  fireEvent.click(screen.getByRole('button', { name: 'Communication channel provider' }))
+  fireEvent.click(screen.getByRole('button', { name: 'External channel provider' }))
   fireEvent.click(screen.getByRole('option', { name }))
 }
 
@@ -304,7 +304,7 @@ describe('EditCommunicationChannelPage', () => {
     )
 
     await waitFor(() => {
-      expect(screen.queryByText('Loading communication channel...')).not.toBeInTheDocument()
+      expect(screen.queryByLabelText('External channel loading')).not.toBeInTheDocument()
     })
 
     fireEvent.click(screen.getByRole('button', { name: /Provider/ }))
@@ -1379,14 +1379,14 @@ describe('shared channel details layout', () => {
     async ({ provider, spec, field }) => {
       mockChannel('fixture-channel', spec)
       await renderLoadedPage()
-      expect(
-        screen.getByRole('button', { name: 'Communication channel provider' })
-      ).toHaveTextContent(provider)
+      expect(screen.getByRole('button', { name: 'External channel provider' })).toHaveTextContent(
+        provider
+      )
       fireEvent.change(screen.getByLabelText(field), { target: { value: 'fixture-replacement' } })
       fireEvent.click(screen.getByRole('button', { name: /Access.*Members and teams/ }))
       expect(screen.getByRole('heading', { name: 'Communication access' })).toBeInTheDocument()
       expect(
-        screen.queryByRole('button', { name: 'Communication channel provider' })
+        screen.queryByRole('button', { name: 'External channel provider' })
       ).not.toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: /Channel.*Name and assign/ }))
       expect(screen.getByRole('textbox', { name: /Channel name/ })).toBeDisabled()
@@ -2354,7 +2354,7 @@ describe('EditCommunicationChannelPage credentials status poll', () => {
     expect(apiGetCount('/api/v1/admin/hosts')).toBe(hostReads)
     expect(apiGetCount(`${CHANNEL_PATH}/credentials`)).toBe(credentialReads)
     expect(credentialsBadge('Missing Secret')).toHaveAttribute('title', SECRET_NOT_FOUND.message)
-    expect(screen.queryByLabelText('Communication channel loading')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('External channel loading')).not.toBeInTheDocument()
     expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
 
@@ -2635,6 +2635,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
       'GET keys',
     ])
     expect(navigation.push).toHaveBeenCalledWith('/external-channels')
+    expect(screen.getByText(`External channel ${CHANNEL} updated.`)).toBeInTheDocument()
   })
 
   it('case 2: a spec refused after the token was stored says only the credentials were saved, with no Retry Save', async () => {
@@ -3373,7 +3374,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(saveMessage()).not.toContain('Retry Save')
     expect(saveMessage()).not.toContain('409')
     expect(navigation.push).not.toHaveBeenCalled()
-    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    expect(screen.queryByText(`External channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
     selectProvider('Slack')
     expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
 
@@ -3404,7 +3405,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(saveMessage()).not.toContain('Retry Save')
     expect(saveMessage()).not.toContain('400')
     expect(navigation.push).not.toHaveBeenCalled()
-    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    expect(screen.queryByText(`External channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
     selectProvider('Slack')
     expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
     expect(screen.getByRole('button', { name: 'Restore Slack Bot User OAuth Token' })).toBeEnabled()
@@ -3430,7 +3431,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     )
     expect(saveMessage()).not.toContain('Retry Save')
     expect(navigation.push).not.toHaveBeenCalled()
-    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    expect(screen.queryByText(`External channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
     selectProvider('Slack')
     expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
   })
@@ -3464,7 +3465,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     )
     expect(saveMessage()).not.toContain('Retry Save')
     expect(navigation.push).not.toHaveBeenCalled()
-    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    expect(screen.queryByText(`External channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
     selectProvider('Slack')
     expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
   })
@@ -3522,7 +3523,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(saveMessage()).not.toContain('409')
     expect(saveMessage()).not.toContain('Retry Save')
     expect(navigation.push).not.toHaveBeenCalled()
-    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    expect(screen.queryByText(`External channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
     selectProvider('Slack')
     expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
   })
@@ -4071,7 +4072,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     expect(saveTitle()).toBe(title)
     expect(saveMessage()).toBe(text)
     expect(navigation.push).not.toHaveBeenCalled()
-    expect(screen.queryByText(/^Communication channel .* updated/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/^External channel .* updated/)).not.toBeInTheDocument()
 
     server.putFailure = null
     await pressSave()

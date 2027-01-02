@@ -167,7 +167,7 @@ DashboardLayout(isDetailPage)
 └── connected content card or detail content stack
 ```
 
-The following routes currently use this family or its equivalent: host detail, user detail, team detail, workflow recipe detail, context detail, connector edit, shared filesystem detail, registry entry detail/edit, communication channel edit, and most create/install flows.
+The following routes currently use this family or its equivalent: host detail, user detail, team detail, workflow recipe detail, context detail, connector edit, shared filesystem detail, registry entry detail/edit, external channel edit, and most create/install flows.
 
 ### H3 — Create/install wizard header and step rail
 
@@ -218,7 +218,7 @@ All rows below are parent-level unless marked as a nested parent/tab surface. Th
 | Parent surface / route | Outer surface and width | Header and tabs | Table/body layout | Key width and color evidence |
 | --- | --- | --- | --- | --- |
 | **Users & Teams** `/profile-admin/users` | `cu-card cu-card--viewport-fill`; current component adds inline `margin-bottom: 1.25rem` | H1 with Users & Teams icon/title, explanatory subtitle, search, refresh, create/invite actions; one flush-top `TabBar` for Users/Teams/Admins | Profile tables use `cu-table--profile cu-table--header-band`; multiple sections in one scrolling card | Profile table is `100%`; reusable role/date/action columns are `5.5rem`, `9rem`, `11rem`, and `14rem`; section labels uppercase soft text. Evidence: `ProfileAdminHome.tsx:432-584`, `globals.css:8916-8992`. |
-| **Agents** `/hosts` | Viewport-fill card; inline `margin-bottom: 1.25rem` | H1: icon, `Agents` plus count, “Manage available agents and their host mappings.”, search, refresh, Create agent | Header-band table; clickable rows; shared `TableHeaderRow` | Name intrinsic; Context `20%`; Providers `min-width: 8rem`; actions `3.5rem`. Evidence: `HostTable.tsx:16-21`, `166-224`. |
+| **Agents** `/hosts` | Viewport-fill card; inline `margin-bottom: 1.25rem` | H1: icon, `Agents` plus count, “Manage available agents.”, search, refresh, Create agent | Header-band table; clickable rows; shared `TableHeaderRow` | Name intrinsic; Context `20%`; Providers `min-width: 8rem`; actions `3.5rem`. Evidence: `HostTable.tsx:16-21`, `166-224`. |
 | **Contexts** `/contexts` | Viewport-fill card; inline `margin-bottom: 1.25rem` | H1: icon, count, “Group connectors into reusable access scopes.”, search, refresh, create | Header-band clickable table | Connectors `7rem`; actions `8rem`; name intrinsic. Evidence: `ContextTable.tsx:16-20`, `84-140`. |
 | **Installed connectors** `/mcp-servers` | Viewport-fill card plus `cu-section-card` (`margin-bottom: 1.25rem`) | H1 with connector-specific action class; search is narrower (`11rem` max, `8.5rem` min); title actions include overflow/create affordances | Header-band, fixed-layout, expandable rows and detail insets | Minimum table width `48rem`; expand column `3rem`; name `45%` max; enabled `8rem`; status `10rem`; action column `max(7rem, calc(55% - 21rem))`. Evidence: `McpServerTable.tsx:25-31`, `406-490`; `globals.css:1884-1928`. |
 | **Installed Guardrails** `/guardrails` | Viewport-fill card plus `cu-section-card` | H1 with guardrail icon/count, search, refresh, install action | Header-band, fixed-layout, expandable rows | Minimum table width `52rem`; expand `3rem`; name `30%`; order `5rem`; fail mode `8rem`; status `9rem`; actions `6rem`. Evidence: `GuardrailHooksTable.tsx:20-28`, `130-186`; `globals.css:1930-1974`. |
@@ -258,7 +258,7 @@ All rows below are parent-level unless marked as a nested parent/tab surface. Th
 | Team detail `/profile-admin/teams/[teamId]` | `DetailPageShell`; team title/actions | Detail tabs; nested existing/invite tab control | Multiple plain child tables with local inline action columns (`4rem`, `6rem`, `8rem`, `10rem`, `12rem`) | C1 shell + nested C2 |
 | Workflow recipe detail `/workflow-recipes/[namespace]/[name]` | Detail-flow/create header; recipe title, subtitle, actions | Detail tabs/recipe navigation as applicable | Nested Workloads, Conditions, Integrations, Secrets, and access panels; many tables are plain `.cu-table` inside nested cards | C1 shell + many C2 variants |
 | Marketplace entry detail `/marketplace/entries/[name]/[version]` | Detail-flow `CreatePageHeader`; entry title and version/author/type subtitle | Usually no detail tab row | Connected content card; overview uses subtle-border, `8px` radius, `rgba(edge,.06)` nested surface | C1 shell + C2 nested overview |
-| Communication channel edit `/communication-channels/[name]/edit` | Detail-flow `CreatePageHeader`; edit title and subtitle | No standard detail tab row | Create/edit form sections and local channel configuration sections | C1 + C3 |
+| External channel edit `/communication-channels/[name]/edit` | Detail-flow `CreatePageHeader`; edit title and subtitle | No standard detail tab row | Create/edit form sections and local channel configuration sections | C1 + C3 |
 
 Evidence for the shared shell: `control-ui/components/DetailPageShell/index.tsx:35-74` and `control-ui/app/globals.css:4895-4982`. Representative route evidence: host `app/hosts/[name]/page.tsx:814-845`, context `app/contexts/[name]/page.tsx:844-877`, connector `app/mcp-servers/[name]/edit/page.tsx:300-327`, shared filesystem `app/shared-filesystems/[name]/page.tsx:319-411`, and registry entry `app/registry/entries/[name]/[version]/page.tsx:255-304`.
 
@@ -276,7 +276,7 @@ Evidence for the shared shell: `control-ui/components/DetailPageShell/index.tsx:
 
 Most create and edit routes use H3 and should remain a distinct family from parent collection headers. Current examples include:
 
-- Agents, Contexts, connectors, shared filesystems, users, teams, control admins, LLM models, cost prices, token budgets, secrets, communication channels, registry install/publish/edit, and Marketplace entry edit.
+- Agents, Contexts, connectors, shared filesystems, users, teams, control admins, LLM models, cost prices, token budgets, secrets, external channels, registry install/publish/edit, and Marketplace entry edit.
 - Form-heavy child sections generally use `FormSection`, which is the most consistent nested form container in the codebase.
 - Some create/edit surfaces use the full step rail; others use a single form body inside the same outer panel. The outer width/radius family is shared, but vertical density varies with the route.
 
@@ -529,7 +529,7 @@ These groups are intentionally smaller than the route list. They describe where 
 
 ### Group F — Child forms and wizards
 
-**Members:** Connector edit, communication channel edit, create flows, cost forms, LLM model forms, secrets, registry flows, team/user creation.
+**Members:** Connector edit, external channel edit, create flows, cost forms, LLM model forms, secrets, registry flows, team/user creation.
 
 **Target basis already present:** H3 outer panel + `FormSection` nested sections.
 

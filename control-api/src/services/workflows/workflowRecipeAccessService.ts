@@ -402,7 +402,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'mcpserver_missing',
-        message: `Workflow runtime is still preparing MCP server "${mcpServerName}" for workload "${workloadId}". Retry when the workflow infrastructure is ready.`,
+        message: `Plugin "${recipeName}" is still preparing connector "${mcpServerName}" for workload "${workloadId}". Retry in a few moments.`,
       }
     }
     throw err
@@ -415,7 +415,7 @@ async function getMcpServerRuntimeReadiness(
       ready: false,
       error: 'workflow_runtime_not_ready',
       reason: 'mcpserver_not_ready',
-      message: `Workflow runtime MCP server "${mcpServerName}" is not ready yet. Retry when the workflow infrastructure is ready.`,
+      message: `Connector "${mcpServerName}" of plugin "${recipeName}" is not ready yet. Retry in a few moments.`,
     }
   }
 
@@ -425,7 +425,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'mcpserver_egress_not_ready',
-        message: `Workflow runtime egress policy for MCP server "${mcpServerName}" is not ready yet. Retry when the workflow infrastructure is ready.`,
+        message: `The egress policy for connector "${mcpServerName}" of plugin "${recipeName}" is not ready yet. Retry in a few moments.`,
       }
     }
   }
@@ -444,7 +444,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'context_allowlist_missing',
-        message: `Workflow runtime Context "${contextRef}" does not allow MCP server "${mcpServerName}" yet. Retry when the workflow infrastructure is ready.`,
+        message: `Plugin "${recipeName}" does not have access to connector "${mcpServerName}" yet. Retry in a few moments.`,
       }
     }
   } catch (err) {
@@ -453,7 +453,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'context_missing',
-        message: `Workflow runtime Context "${contextRef}" is not ready yet. Retry when the workflow infrastructure is ready.`,
+        message: `Connector access for plugin "${recipeName}" is not ready yet. Retry in a few moments.`,
       }
     }
     throw err
@@ -468,7 +468,7 @@ async function getMcpServerRuntimeReadiness(
       ready: false,
       error: 'workflow_runtime_not_ready',
       reason: 'service_endpoints_missing',
-      message: `Workflow runtime Service/Endpoints for MCP server "${mcpServerName}" are not ready yet. Retry when the workflow infrastructure is ready.`,
+      message: `The service endpoints for connector "${mcpServerName}" of plugin "${recipeName}" are not ready yet. Retry in a few moments.`,
     }
   }
   if (readyAddressCount < 1) {
@@ -476,7 +476,7 @@ async function getMcpServerRuntimeReadiness(
       ready: false,
       error: 'workflow_runtime_not_ready',
       reason: 'service_endpoints_not_ready',
-      message: `Workflow runtime MCP server "${mcpServerName}" has no ready endpoint yet. Retry when the workflow infrastructure is ready.`,
+      message: `Connector "${mcpServerName}" of plugin "${recipeName}" has no ready endpoint yet. Retry in a few moments.`,
     }
   }
 
@@ -497,8 +497,8 @@ export async function getWorkflowRuntimeReadiness(
       error: 'workflow_runtime_not_ready',
       reason: 'recipe_phase_not_ready',
       message: phase
-        ? `Workflow recipe is ${phase}; wait until transport runtime infrastructure is ready.`
-        : 'Workflow recipe status is still loading; wait until transport runtime infrastructure is ready.',
+        ? `The plugin is ${phase}; wait until its connectors are ready.`
+        : 'The plugin status is still loading; wait until its connectors are ready.',
     }
   }
 
@@ -513,7 +513,7 @@ export async function getWorkflowRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'workload_instance_missing',
-        message: `Workflow runtime has not registered an MCP server for workload "${workloadId}" yet. Retry when the workflow infrastructure is ready.`,
+        message: `Plugin "${name}" has not registered a connector for workload "${workloadId}" yet. Retry in a few moments.`,
       }
     }
 

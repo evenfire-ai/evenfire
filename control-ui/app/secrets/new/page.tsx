@@ -444,7 +444,7 @@ function CreateSecretPageContent() {
         ? { kind: 'shared' }
         : { kind: 'owner-recipe', recipeName: recipeOwnerName.trim() }
     if (ownership.kind === 'owner-recipe' && !ownership.recipeName) {
-      setError('Owner recipe is required when ownership is "Owned by recipe".')
+      setError('Owner plugin is required when ownership is "Owned by a specific plugin".')
       return
     }
 
@@ -489,14 +489,14 @@ function CreateSecretPageContent() {
                   ? 'Create LLM secret'
                   : scope === 'mcp'
                     ? 'Create connector secret'
-                    : 'Create recipe secret'
+                    : 'Create plugin secret'
               }
               subtitle={
                 scope === 'llm'
-                  ? 'Store provider credentials for agent host secrets.'
+                  ? 'Store the LLM provider credentials your agents use.'
                   : scope === 'mcp'
                     ? 'Create a Kubernetes secret for connector credential injection.'
-                    : `Create a Kubernetes secret in ${prefillRecipeNamespace || 'sandbox-recipes'} for recipe credential injection.`
+                    : `Create a Kubernetes secret in ${prefillRecipeNamespace || 'sandbox-recipes'} for plugin credential injection.`
               }
               backLabel="Back to secrets"
               onBack={() => router.push(secretsListPath)}
@@ -659,8 +659,8 @@ function CreateSecretPageContent() {
                                 className="cu-btn cu-btn--icon cu-btn--danger-icon"
                                 onClick={() => removeMcpDraftRow(index)}
                                 disabled={saving || mcpRows.length === 1}
-                                aria-label={`Remove MCP secret key row ${index + 1}`}
-                                title={`Remove MCP secret key row ${index + 1}`}
+                                aria-label={`Remove connector secret key row ${index + 1}`}
+                                title={`Remove connector secret key row ${index + 1}`}
                               >
                                 <IconX width={16} height={16} />
                               </button>
@@ -699,7 +699,7 @@ function CreateSecretPageContent() {
                       monospace
                       value={recipeName}
                       onChange={event => setRecipeName(event.target.value)}
-                      placeholder="my-recipe-credentials"
+                      placeholder="my-plugin-credentials"
                       disabled={saving}
                       autoFocus
                     />
@@ -708,7 +708,7 @@ function CreateSecretPageContent() {
                   <div className="cu-banner cu-banner--info">
                     This secret will be created in{' '}
                     <code>{prefillRecipeNamespace || 'sandbox-recipes'}</code>, matching the
-                    namespace where the recipe workload will read it.
+                    namespace where the plugin workload will read it.
                   </div>
 
                   <FormSection title="Ownership">
@@ -722,7 +722,7 @@ function CreateSecretPageContent() {
                           onChange={() => setRecipeOwnershipKind('owner-recipe')}
                           disabled={saving}
                         />
-                        <span>Owned by a specific recipe (only that recipe can read it)</span>
+                        <span>Owned by a specific plugin (only that plugin can read it)</span>
                       </label>
                       {recipeOwnershipKind === 'owner-recipe' ? (
                         availableRecipes.length > 0 ? (
@@ -730,9 +730,9 @@ function CreateSecretPageContent() {
                             value={recipeOwnerName}
                             onChange={event => setRecipeOwnerName(event.target.value)}
                             disabled={saving}
-                            aria-label="Owner recipe"
+                            aria-label="Owner plugin"
                           >
-                            <option value="">-- select a recipe --</option>
+                            <option value="">-- select a plugin --</option>
                             {availableRecipes.map(name => (
                               <option key={name} value={name}>
                                 {name}
@@ -743,9 +743,9 @@ function CreateSecretPageContent() {
                           <TextInput
                             value={recipeOwnerName}
                             onChange={event => setRecipeOwnerName(event.target.value)}
-                            placeholder="recipe-name"
+                            placeholder="plugin-name"
                             disabled={saving}
-                            aria-label="Owner recipe name"
+                            aria-label="Owner plugin name"
                           />
                         )
                       ) : null}
@@ -759,7 +759,7 @@ function CreateSecretPageContent() {
                           disabled={saving}
                         />
                         <span>
-                          Shared across all recipes (e.g. one Anthropic key reused by many)
+                          Shared across all plugins (e.g. one Anthropic key reused by many)
                         </span>
                       </label>
                     </div>
@@ -798,8 +798,8 @@ function CreateSecretPageContent() {
                             className="cu-btn cu-btn--icon cu-btn--danger-icon"
                             onClick={() => removeRecipeDraftRow(index)}
                             disabled={saving || recipeRows.length === 1}
-                            aria-label={`Remove recipe secret key row ${index + 1}`}
-                            title={`Remove recipe secret key row ${index + 1}`}
+                            aria-label={`Remove plugin secret key row ${index + 1}`}
+                            title={`Remove plugin secret key row ${index + 1}`}
                           >
                             <IconX width={16} height={16} />
                           </button>

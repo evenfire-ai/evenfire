@@ -227,7 +227,7 @@ describe('create page', () => {
     fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
     fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Communication channel provider' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'External channel provider' }))
     fireEvent.click(screen.getByRole('option', { name: 'Slack' }))
     fireEvent.change(screen.getByPlaceholderText('Your Slack App'), {
       target: { value: 'Support' },

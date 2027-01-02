@@ -111,7 +111,7 @@ describe('RegistryInstallForm -- pending connector credentials', () => {
 })
 
 describe('RegistryInstallForm -- server name default', () => {
-  it('defaults the Server name to a K8s-valid derivation of a scoped registry name', async () => {
+  it('defaults the Connector name to a K8s-valid derivation of a scoped registry name', async () => {
     const scopedEntry = { ...MOCK_ENTRY, name: '@test-oss-jose/helloo' }
     render(<RegistryInstallForm entry={scopedEntry} onCancel={vi.fn()} onInstalled={vi.fn()} />)
 
@@ -119,7 +119,7 @@ describe('RegistryInstallForm -- server name default', () => {
     await waitForContinue()
     fireEvent.click(screen.getByText('Configuration'))
 
-    const nameInput = (await screen.findByLabelText('Server name')) as HTMLInputElement
+    const nameInput = (await screen.findByLabelText('Connector name')) as HTMLInputElement
     // `@test-oss-jose/helloo` sanitized to a valid RFC 1123 label — no manual fix.
     expect(nameInput.value).toBe('test-oss-jose-helloo')
     expect(screen.queryByText(/Must be a valid K8s name/i)).toBeNull()
@@ -135,6 +135,9 @@ describe('RegistryInstallForm -- server name default', () => {
     const configuration = container.querySelector('details.cu-registry-install-configuration')
     expect(configuration).not.toBeNull()
     expect(configuration).not.toHaveAttribute('open')
+    expect(configuration).toHaveTextContent(
+      'The connector is created from this selection, not from the Marketplace warning alone.'
+    )
     expect(screen.getByRole('button', { name: /Package/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Credentials/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Install/ })).toBeInTheDocument()

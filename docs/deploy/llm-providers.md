@@ -24,11 +24,11 @@ family, labelled `clerum.io/host-secret: "true"`, referenced by the Host CRD
 
 Some providers also need **non-secret** configuration (a GCP project, an AWS
 region). Those are **not** credentials and never go in the Secret — they are
-per-Host environment variables managed under **Host → Environment**
+per-Host environment variables managed under **Agent → Advanced → Env vars**
 (`host-<ref>-env`, the `HostEnvTable` editor on the Host detail page). The
 secrets form only shows a hint linking there; it does not duplicate the editor.
 
-| Provider                    | Secret slots (in the LLM Secret)              | Non-secret env (Host → Environment)                            |
+| Provider                    | Secret slots (in the LLM Secret)              | Non-secret env (Agent → Advanced → Env vars)                   |
 | --------------------------- | --------------------------------------------- | -------------------------------------------------------------- |
 | OpenAI                      | `openai-api-key`                              | —                                                              |
 | Anthropic (`claude`)        | `claude-api-key`                              | —                                                              |
@@ -58,7 +58,7 @@ returns key names only). To rotate a key, re-enter it.
      write (a malformed or incomplete JSON is rejected with `400`).
    - The driver builds GCP credentials **from the JSON in memory** — it never
      writes a key file and does not use `GOOGLE_APPLICATION_CREDENTIALS`.
-3. On the Host, open **Host → Environment** and set:
+3. Open **Agent → Advanced → Env vars** and set:
    - `VERTEX_PROJECT_ID` — the GCP project id. Set it explicitly: when it is
      unset, the driver silently falls back to the service-account JSON's
      `project_id`, and fails only if both are missing.
@@ -76,7 +76,7 @@ returns key names only). To rotate a key, re-enter it.
    - The pair must be written **together in a single save**. Saving only one of
      the two is rejected (client-side and by control-api with `400`) so a Host is
      never left half-configured — this would otherwise surface only at runtime.
-3. On the Host, open **Host → Environment** and set `AWS_REGION` (required), e.g.
+3. Open **Agent → Advanced → Env vars** and set `AWS_REGION` (required), e.g.
    `us-east-1`.
 4. Set the Host `spec.model.provider: bedrock` and pick a Bedrock model from the
    allowlist. Bedrock model ids are runtime-qualified, e.g.
@@ -86,7 +86,7 @@ returns key names only). To rotate a key, re-enter it.
 
 1. In Control UI, open **Secrets → LLM**, expand the **Azure OpenAI** group,
    and enter `azure-openai-api-key`.
-2. On the Host, open **Host → Environment** and set `AZURE_OPENAI_ENDPOINT`
+2. Open **Agent → Advanced → Env vars** and set `AZURE_OPENAI_ENDPOINT`
    (required, must be `https://`; the driver fails closed otherwise) and optionally
    `AZURE_OPENAI_API_VERSION`.
 3. Set the Host `spec.model.provider: azure`. The model name is your **Azure
@@ -328,7 +328,7 @@ restricted to the provider's allowlist:
 2. Create an LLM Secret: paste a Vertex service-account JSON (confirm a malformed
    JSON is rejected) and enter a Bedrock key pair (confirm a single key is
    rejected).
-3. Set `VERTEX_PROJECT_ID` / `AWS_REGION` under **Host → Environment**.
+3. Set `VERTEX_PROJECT_ID` / `AWS_REGION` under **Agent → Advanced → Env vars**.
 4. Create a Host with `provider: vertex` (or `bedrock`), run a chat with a
    tool-call, and confirm the calls appear in `usage_events`.
 5. Disable a model in **LLM Models** and confirm the wizard and the runtime

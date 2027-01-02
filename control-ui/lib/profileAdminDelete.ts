@@ -20,7 +20,7 @@ const DELETE_TEAM_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   team_not_empty:
     'This team still has active members. Remove every member from the team, then delete it.',
   team_has_audit_history:
-    'This team cannot be deleted because workflow audit history references it, and audit history is retained.',
+    'This team cannot be deleted because plugin audit history references it, and audit history is retained.',
 }
 
 /** Maps the delete-team route's 409 codes to actionable copy; falls back to the error message. */

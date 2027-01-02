@@ -57,14 +57,14 @@ test.describe('optional QA recorder: Control UI SharedFileSystem folders', () =>
         await expect(page).toHaveURL(`${CONTROL_UI_URL}/agent-files/new`)
         await expect(
           page.getByRole('heading', {
-            name: 'Create SharedFileSystem',
+            name: 'Create Agent Files',
             exact: true,
           })
         ).toBeVisible()
         await expect(page.getByRole('region', { name: 'Storage request' })).toBeVisible()
         await page.getByLabel('Name *', { exact: true }).fill(name)
-        await page.getByLabel('Shared filesystem size', { exact: true }).fill('5')
-        await page.getByLabel('Shared filesystem size unit').selectOption('Gi')
+        await page.getByLabel('Agent Files size', { exact: true }).fill('5')
+        await page.getByLabel('Agent Files size unit').selectOption('Gi')
         await page.getByRole('button', { name: 'Continue', exact: true }).click()
         await expect(page.getByRole('region', { name: 'Access and retention' })).toBeVisible()
         await page.getByLabel('Access mode').selectOption('ReadWriteOnce')
@@ -74,8 +74,8 @@ test.describe('optional QA recorder: Control UI SharedFileSystem folders', () =>
         await page.getByRole('button', { name: 'Back', exact: true }).click()
         await expect(page.getByRole('region', { name: 'Storage request' })).toBeVisible()
         await expect(page.getByLabel('Name *', { exact: true })).toHaveValue(name)
-        await expect(page.getByLabel('Shared filesystem size', { exact: true })).toHaveValue('5')
-        await expect(page.getByLabel('Shared filesystem size unit')).toHaveValue('Gi')
+        await expect(page.getByLabel('Agent Files size', { exact: true })).toHaveValue('5')
+        await expect(page.getByLabel('Agent Files size unit')).toHaveValue('Gi')
         await page.getByRole('button', { name: 'Continue', exact: true }).click()
         await expect(page.getByRole('region', { name: 'Access and retention' })).toBeVisible()
         await expect(page.getByLabel('Keep storage after deletion')).not.toBeChecked()
@@ -112,7 +112,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem folders', () =>
         await expect(page).toHaveURL(`${CONTROL_UI_URL}/agent-files`)
         await expect(page.getByRole('heading', { name: /^Agent Files/ })).toBeVisible()
         const row = page.getByRole('link', {
-          name: `Open shared filesystem ${name}`,
+          name: `Open Agent Files ${name}`,
           exact: true,
         })
         await expect(row).toBeVisible()
@@ -120,7 +120,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem folders', () =>
       })
       await test.step('refresh until Ready and open the recorded row', async () => {
         const row = page.getByRole('link', {
-          name: `Open shared filesystem ${name}`,
+          name: `Open Agent Files ${name}`,
           exact: true,
         })
         // The list has no auto-poll: exercise its visible Refresh action.
@@ -176,7 +176,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem folders', () =>
         await page.getByRole('button', { name: 'Back to Agent Files', exact: true }).click()
         await expect(page).toHaveURL(`${CONTROL_UI_URL}/agent-files`)
         const row = page.getByRole('link', {
-          name: `Open shared filesystem ${name}`,
+          name: `Open Agent Files ${name}`,
           exact: true,
         })
         await expect(row).toBeVisible()
@@ -227,7 +227,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem folders', () =>
     await expect(page.getByLabel('Username or email')).toBeVisible()
     await expect(
       page.getByRole('heading', {
-        name: 'Create SharedFileSystem',
+        name: 'Create Agent Files',
         exact: true,
       })
     ).toBeHidden()

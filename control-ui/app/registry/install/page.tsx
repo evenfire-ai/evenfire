@@ -32,6 +32,7 @@ import {
 } from '@lib/oauthInstall'
 import type { RemoteOAuthCatalogView } from '@lib/oauthInstall.types'
 import { validateRecipe } from '@lib/recipeValidator'
+import { SHARED_ACCOUNT_EXPLANATION } from '@lib/remoteOAuthSlots'
 
 type TransportWorkloadEditorTarget = {
   index: number
@@ -43,9 +44,9 @@ const RECIPE_INSTALL_STEPS = ['Package', 'Security', 'Install'] as const
 
 const RECIPE_INSTALL_STEP_DETAILS = [
   {
-    description: 'Review recipe package',
-    title: 'Marketplace recipe',
-    subtitle: 'Review the recipe package and manifest before installation.',
+    description: 'Review plugin package',
+    title: 'Marketplace plugin',
+    subtitle: 'Review the plugin package and manifest before installation.',
   },
   {
     description: 'Validate and edit egress',
@@ -55,7 +56,7 @@ const RECIPE_INSTALL_STEP_DETAILS = [
   {
     description: 'Confirm install',
     title: 'Install plugin',
-    subtitle: 'Check the final manifest and install the WorkflowRecipe.',
+    subtitle: 'Check the final manifest and install the plugin.',
   },
 ] as const
 
@@ -67,20 +68,20 @@ function parseRegistryRecipeText(recipeText: string): {
   parsed: Record<string, unknown> | null
   error: string
 } {
-  if (!recipeText.trim()) return { parsed: null, error: 'Marketplace recipe content is empty' }
+  if (!recipeText.trim()) return { parsed: null, error: 'Marketplace plugin content is empty' }
   try {
     const parsed = JSON.parse(recipeText) as unknown
-    if (!isPlainObject(parsed)) return { parsed: null, error: 'Recipe content must be an object' }
+    if (!isPlainObject(parsed)) return { parsed: null, error: 'Plugin content must be an object' }
     return { parsed, error: '' }
   } catch {
     try {
       const parsed = parseYaml(recipeText) as unknown
-      if (!isPlainObject(parsed)) return { parsed: null, error: 'Recipe content must be an object' }
+      if (!isPlainObject(parsed)) return { parsed: null, error: 'Plugin content must be an object' }
       return { parsed, error: '' }
     } catch (error) {
       return {
         parsed: null,
-        error: `Failed to parse Marketplace recipe as YAML or JSON: ${
+        error: `Failed to parse Marketplace plugin as YAML or JSON: ${
           error instanceof Error ? error.message : String(error)
         }`,
       }
@@ -111,11 +112,11 @@ function applyWorkflowWorkloadEgress(
   bindings: EgressBinding[] | undefined
 ): string {
   const next = JSON.parse(JSON.stringify(parsed)) as Record<string, unknown>
-  if (!isPlainObject(next.spec)) throw new Error('Recipe spec must be an object')
+  if (!isPlainObject(next.spec)) throw new Error('Plugin spec must be an object')
   const spec = next.spec
-  if (!Array.isArray(spec.workloads)) throw new Error('Recipe spec.workloads must be an array')
+  if (!Array.isArray(spec.workloads)) throw new Error('Plugin spec.workloads must be an array')
   const workload = spec.workloads[workloadIndex]
-  if (!isPlainObject(workload)) throw new Error(`Workflow workload ${workloadIndex} is invalid`)
+  if (!isPlainObject(workload)) throw new Error(`Plugin workload ${workloadIndex} is invalid`)
   if (bindings && bindings.length > 0) {
     workload.egressBindings = bindings
   } else {
@@ -189,7 +190,7 @@ function applyRecipeAgent(
   model: string
 ): string {
   const next = JSON.parse(JSON.stringify(parsed)) as Record<string, unknown>
-  if (!isPlainObject(next.spec)) throw new Error('Recipe spec must be an object')
+  if (!isPlainObject(next.spec)) throw new Error('Plugin spec must be an object')
   next.spec.agent = { provider, model }
   return JSON.stringify(next, null, 2)
 }
@@ -320,7 +321,7 @@ function RegistryRecipeInstallPreview({
       showToast(`Installed ${entry.name} v${entry.version}.`, { tone: 'success' })
       onInstalled(result.recipeName)
     } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : 'Failed to install recipe')
+      setSubmitError(error instanceof Error ? error.message : 'Failed to install plugin')
     } finally {
       setSubmitting(false)
     }
@@ -343,9 +344,9 @@ function RegistryRecipeInstallPreview({
           <div className="cu-form-stack cu-agent-form-stack cu-agent-form-stack--wide">
             <div className="cu-form-section">
               <div className="cu-form-section__header">
-                <h3 className="cu-form-section__title">Marketplace recipe</h3>
+                <h3 className="cu-form-section__title">Marketplace plugin</h3>
                 <p className="cu-form-section__description">
-                  Review the recipe package and manifest before installation.
+                  Review the plugin package and manifest before installation.
                 </p>
               </div>
 
@@ -428,7 +429,7 @@ function RegistryRecipeInstallPreview({
           <div className="cu-form-stack cu-agent-form-stack cu-agent-form-stack--wide">
             {validationErrors.length > 0 ? (
               <div className="cu-banner cu-banner--error" role="alert">
-                This Marketplace recipe cannot be installed until its manifest validates.
+                This Marketplace plugin cannot be installed until its manifest validates.
                 <ul className="cu-registry-install-validation-list">
                   {validationErrors.slice(0, 5).map(issue => (
                     <li key={`${issue.path}-${issue.message}`}>
@@ -450,7 +451,7 @@ function RegistryRecipeInstallPreview({
                 <div className="cu-form-section__header">
                   <h3 className="cu-form-section__title">External Egress Editor</h3>
                   <p className="cu-form-section__description">
-                    Adjust transport workload egress before the recipe CRD is created.
+                    Adjust transport workload egress before the plugin is created.
                   </p>
                 </div>
                 {transportEgressTargets.map(target => (
@@ -522,7 +523,7 @@ function RegistryRecipeInstallPreview({
               </div>
             ) : !parseResult.error ? (
               <div className="cu-banner cu-banner--info" role="status">
-                No external egress declarations were found. The installed recipe remains closed to
+                No external egress declarations were found. The installed plugin remains closed to
                 public internet by default unless its runtime paths declare egress elsewhere.
               </div>
             ) : null}
@@ -532,7 +533,7 @@ function RegistryRecipeInstallPreview({
         {step === 2 ? (
           <div className="cu-form-stack cu-agent-form-stack">
             <div className="cu-agent-review">
-              Recipe <b>{entry.name}</b> v{entry.version} will be installed from the reviewed
+              Plugin <b>{entry.name}</b> v{entry.version} will be installed from the reviewed
               Marketplace manifest.
             </div>
           </div>
@@ -640,6 +641,9 @@ function RemoteOAuthInstallRedirect({
         {getConnectorPresentation(entry.name).name} can be installed once per grant scope. Choose
         the slot to install; each slot is a separate connector.
       </p>
+      {view.block.allowedGrantScopes.includes('context') ? (
+        <p className="cu-field__hint">{SHARED_ACCOUNT_EXPLANATION}</p>
+      ) : null}
       <div className="cu-create-actions">
         <Button onClick={onCancel} size="sm" variant="ghost">
           Cancel
@@ -659,7 +663,7 @@ function RemoteOAuthInstallRedirect({
             size="sm"
             variant="primary"
           >
-            {scope === 'user' ? 'Install per user' : 'Install per context'}
+            {scope === 'user' ? 'Install per user' : 'Install with a shared account'}
           </Button>
         ))}
       </div>

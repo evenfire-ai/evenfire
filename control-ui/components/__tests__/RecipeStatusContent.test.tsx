@@ -95,7 +95,10 @@ describe('RecipeStatusContent — workload recipe', () => {
   it('shows empty state when status has no keys', async () => {
     mockGetStatus.mockResolvedValue({})
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText(/No status reported yet/)).toBeInTheDocument())
+    // Names the Deployment, so the operator knows which service to check.
+    expect(
+      await screen.findByText(/No status reported yet — the plugin controller \(workflow-recipes\)/)
+    ).toBeInTheDocument()
   })
 
   it('shows workload phase badge', async () => {
@@ -157,10 +160,10 @@ describe('RecipeStatusContent — agentic workflow recipe', () => {
     ],
   } satisfies WorkflowRecipeStatus
 
-  it('shows Workflow Execution section', async () => {
+  it('shows Run Details section', async () => {
     mockGetStatus.mockResolvedValue(WF_STATUS)
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Workflow Execution')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Run Details')).toBeInTheDocument())
   })
 
   it('shows workflow execution phase badge', async () => {
@@ -233,7 +236,7 @@ describe('RecipeStatusContent — agentic workflow recipe', () => {
       ],
     })
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Workflow Execution')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Run Details')).toBeInTheDocument())
     expect(screen.queryByText('● Live')).not.toBeInTheDocument()
   })
 
@@ -251,7 +254,7 @@ describe('RecipeStatusContent — agentic workflow recipe', () => {
       expect(screen.getByTestId('wf-execution-phase')).toHaveTextContent('inconsistent')
     )
     expect(
-      screen.getByText('Workflow completion is inconsistent: declared steps are still open.')
+      screen.getByText('Run completion is inconsistent: declared steps are still open.')
     ).toBeInTheDocument()
     expect(screen.getByText('● Live')).toBeInTheDocument()
   })
@@ -400,20 +403,20 @@ describe('RecipeStatusContent — failure analysis', () => {
     })
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
 
-    expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
+    expect(await screen.findByText('Run Failed')).toBeInTheDocument()
     expect(screen.getByText(message)).toBeInTheDocument()
     expect(
       screen.getByText(
-        'Start with the error above and the recipe spec. If the run started, check the coordinator and mcp-host logs.'
+        'Start with the error above and the plugin spec. If the run started, check the coordinator and agent runtime (mcp-host) logs.'
       )
     ).toBeInTheDocument()
     expect(debugCommands()).toEqual([
       'kubectl --context=<context> -n sandbox-recipes get workflowrecipe -l clerum.io/parent-recipe=test-recipe --sort-by=.metadata.creationTimestamp',
-      'kubectl --context=<context> -n sandbox-recipes get workflowrecipe <run-recipe> -o yaml',
-      'kubectl --context=<context> -n sandbox-recipes logs -l clerum.io/recipe=<run-recipe> --tail=100',
-      'kubectl --context=<context> -n sandbox-recipes describe pod -l clerum.io/recipe=<run-recipe>',
+      'kubectl --context=<context> -n sandbox-recipes get workflowrecipe <run-name> -o yaml',
+      'kubectl --context=<context> -n sandbox-recipes logs -l clerum.io/recipe=<run-name> --tail=100',
+      'kubectl --context=<context> -n sandbox-recipes describe pod -l clerum.io/recipe=<run-name>',
     ])
-    expect(screen.getByText(/^Replace <run-recipe> with the last recipe/)).toBeInTheDocument()
+    expect(screen.getByText(/^Replace <run-name> with the last name/)).toBeInTheDocument()
   })
 
   it('names the recipe of the run in the debug commands of a run', async () => {
@@ -423,13 +426,13 @@ describe('RecipeStatusContent — failure analysis', () => {
     })
     render(<RecipeStatusContent {...DEFAULT_PROPS} runId="ABCD1234-aaaa-bbbb-cccc-dddddddddddd" />)
 
-    expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
+    expect(await screen.findByText('Run Failed')).toBeInTheDocument()
     expect(debugCommands()).toEqual([
       'kubectl --context=<context> -n sandbox-recipes get workflowrecipe test-recipe-abcd1234 -o yaml',
       'kubectl --context=<context> -n sandbox-recipes logs -l clerum.io/recipe=test-recipe-abcd1234 --tail=100',
       'kubectl --context=<context> -n sandbox-recipes describe pod -l clerum.io/recipe=test-recipe-abcd1234',
     ])
-    expect(screen.queryByText(/Replace <run-recipe>/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Replace <run-name>/)).not.toBeInTheDocument()
   })
 
   it('shows failure analysis with copy button for debug commands', async () => {
@@ -453,7 +456,7 @@ describe('RecipeStatusContent — failure analysis', () => {
         steps: [{ id: 's1', phase: 'failed', [field]: 'boom' }],
       })
       render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-      expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
+      expect(await screen.findByText('Run Failed')).toBeInTheDocument()
     }
   )
 
@@ -465,7 +468,7 @@ describe('RecipeStatusContent — failure analysis', () => {
     })
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
     expect(await screen.findByTestId('wf-execution-phase')).toHaveTextContent('failed')
-    expect(screen.queryByText('Workflow Execution Failed')).not.toBeInTheDocument()
+    expect(screen.queryByText('Run Failed')).not.toBeInTheDocument()
     expect(screen.queryByText('Debug commands:')).not.toBeInTheDocument()
   })
 
@@ -476,7 +479,7 @@ describe('RecipeStatusContent — failure analysis', () => {
       steps: [{ id: 's1', phase: 'completed' }],
     })
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Workflow Execution')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Run Details')).toBeInTheDocument())
     expect(screen.queryByText('Debug commands:')).not.toBeInTheDocument()
   })
 })
@@ -505,7 +508,7 @@ describe('RecipeStatusContent — GrantsReadonlyPanel', () => {
     mockListGrants.mockResolvedValueOnce({ items: [] })
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
     await waitFor(() => expect(screen.getByText('Trigger users (0)')).toBeInTheDocument())
-    expect(screen.getByText(/No users authorized to trigger this recipe yet/i)).toBeInTheDocument()
+    expect(screen.getByText(/No users authorized to trigger this plugin yet/i)).toBeInTheDocument()
   })
 
   it('renders trigger teams and approval target teams independently', async () => {
@@ -703,6 +706,9 @@ describe('RecipeStatusContent — runId child resolution', () => {
     await waitFor(() =>
       expect(screen.getByText(/This run isn.t in the cluster/i)).toBeInTheDocument()
     )
+    expect(
+      screen.getByText(/The Kubernetes WorkflowRecipe resource for this run/)
+    ).toBeInTheDocument()
     expect(screen.queryByText('Reworded')).not.toBeInTheDocument()
   })
 

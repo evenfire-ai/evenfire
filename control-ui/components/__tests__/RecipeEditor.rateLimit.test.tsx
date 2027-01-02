@@ -24,7 +24,7 @@ vi.mock('@lib/grokSubscription', async importOriginal => {
   return { ...actual, listGrokSubscriptionConnections: vi.fn() }
 })
 vi.mock('@components/WorkflowAccessPanel', () => ({
-  WorkflowAccessPanel: () => <section aria-label="Workflow access">Loaded access</section>,
+  WorkflowAccessPanel: () => <section aria-label="Plugin access">Loaded access</section>,
 }))
 
 const recipe = {

@@ -39,7 +39,7 @@ export async function reloadApprovalDms(
   medium: 'telegram' | 'slack',
   expectedId: string
 ) {
-  await page.getByRole('button', { name: 'Reload linked accounts' }).click()
+  await page.getByRole('button', { name: 'Reload social channels' }).click()
   const row = page.getByRole('row').filter({ hasText: expectedId })
   await expect(row).toBeVisible({ timeout: 10_000 })
   await expect(row).toContainText(medium)

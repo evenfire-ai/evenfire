@@ -348,7 +348,7 @@ describe('GovernedTraceSurface', () => {
     expect(summary).toHaveTextContent('Observed duration0.0s')
   })
 
-  it('shows the human user, MCP host, session, and approval decision actor separately', async () => {
+  it('shows the human user, agent, session, and approval decision actor separately', async () => {
     mockGetEvents.mockResolvedValue({
       events: [
         {
@@ -366,7 +366,7 @@ describe('GovernedTraceSurface', () => {
 
     await waitFor(() => expect(screen.getByText('Decision actor')).toBeInTheDocument())
     expect(screen.getByText('Human user')).toBeInTheDocument()
-    expect(screen.getByText('MCP host')).toBeInTheDocument()
+    expect(screen.getByText('Agent')).toBeInTheDocument()
     expect(screen.getByText('Session ID')).toBeInTheDocument()
     expect(screen.getByText('requester-1')).toBeInTheDocument()
     expect(screen.getByText('approver-1')).toBeInTheDocument()
@@ -489,6 +489,47 @@ describe('GovernedTraceSurface', () => {
       screen.getByText(/GCP billed data requires Billing Export activation/)
     ).toBeInTheDocument()
     expect(mockGetCosts).not.toHaveBeenCalled()
+  })
+
+  it('names the workload kind of a cost scope and of the snapshot as the filter does', async () => {
+    mockGetEvents.mockResolvedValue({
+      events: [
+        {
+          ...EVENT,
+          eventFamily: 'infrastructure_telemetry',
+          eventId: 'telemetry-1',
+          eventType: 'usage_sample',
+          outcome: 'succeeded',
+          targetRef: 'mcp-host/chatllm',
+          payload: { namespace: 'mcp-host', workload_kind: 'Host', desired_replicas: 1 },
+        },
+      ],
+      nextCursor: null,
+      capturedHighWatermark: '1',
+    })
+    const [scope] = COST_SCOPE_CATALOG.scopes
+    renderInfrastructureSurface({
+      ...COST_SCOPE_CATALOG,
+      scopes: [
+        {
+          ...scope,
+          dimensions: {
+            ...scope.dimensions,
+            namespace: 'sandbox-recipes',
+            workloadKind: 'WorkflowRecipe',
+            workloadRef: 'daily-report',
+          },
+        },
+      ],
+    })
+
+    expect(
+      await screen.findByRole('option', { name: /^sandbox-recipes\/daily-report · Plugin · / })
+    ).toBeInTheDocument()
+    const snapshot = await screen.findByRole('region', {
+      name: 'Infrastructure operational snapshot',
+    })
+    await waitFor(() => expect(snapshot).toHaveTextContent('mcp-host · Agent'))
   })
 
   it('turns released infrastructure evidence into an operator workload snapshot', async () => {

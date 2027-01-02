@@ -10,7 +10,7 @@ export const REMOTE_WIZARD_STEP_DETAILS = [
   {
     description: 'URL and name',
     title: 'Identify the remote server',
-    subtitle: 'Enter the remote MCP server URL and name it.',
+    subtitle: 'Enter the URL of the remote MCP server and name the connector.',
   },
   {
     description: 'Detected OAuth configuration',
@@ -32,8 +32,9 @@ export const GRANT_SCOPE_OPTIONS: readonly GrantScopeOption[] = [
   },
   {
     value: 'context',
-    label: 'Per context',
-    description: 'One shared token for everyone using this context.',
+    label: 'Shared account',
+    description:
+      'One account per agent, shared by everyone who uses it. Agents that share one connector set also share the account.',
   },
 ]
 

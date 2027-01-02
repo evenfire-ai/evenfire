@@ -504,12 +504,12 @@ describe('McpServerTable — header actions', () => {
 
     expect(marketplace).toHaveClass('cu-btn--primary')
     expect(screen.queryByRole('button', { name: 'Create connector' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Add remote server' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Add remote connector' })).not.toBeInTheDocument()
 
     fireEvent.click(trigger)
     fireEvent.click(screen.getByRole('menuitem', { name: 'Create connector' }))
     fireEvent.click(trigger)
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Add remote server' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Add remote connector' }))
     fireEvent.click(marketplace)
 
     expect(onCreate).toHaveBeenCalledTimes(1)
@@ -528,7 +528,7 @@ describe('McpServerTable — header actions', () => {
     render(<McpServerTable items={[makeItem({})]} onAddRemote={vi.fn()} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'Connector actions' }))
-    expect(screen.getByRole('menuitem', { name: 'Add remote server' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Add remote connector' })).toBeInTheDocument()
     expect(screen.queryByRole('menuitem', { name: 'Create connector' })).not.toBeInTheDocument()
   })
 })

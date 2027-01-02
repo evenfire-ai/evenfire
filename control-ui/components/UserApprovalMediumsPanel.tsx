@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react'
 import { DataTable, RowActionMenu, TableStateRow, TableViewport } from '@clerum/frontend-components'
+import { communicationChannelProviderLabel } from '../lib/communicationChannelProviders'
 import {
   type EndedExternalChannelIdentity,
   type ExternalChannelIdentityWithoutConversation,
@@ -22,6 +23,31 @@ const END_REASON_LABELS: Record<ExternalChannelLinkEndReason, string> = {
   admin_removal: 'Removed by an administrator',
   retire: 'Member retired',
   email_revalidation: 'Ended by the email recheck',
+}
+
+/**
+ * What revoking an account or removing an identity ends.
+ *
+ * control-api excludes the member from the account's whole workspace, tenant or Telegram, not
+ * only from one conversation. An account stored without a workspace has no such scope, so only
+ * its own link ends. Several members can link one Telegram account, and control-api ends all of
+ * those links. It finds the accounts by the member's stored records, so an account whose record
+ * was deleted keeps the links of the others.
+ */
+function removalEffect({
+  medium,
+  providerWorkspaceId,
+}: Pick<WorkflowApprovalMediumAccount, 'medium' | 'providerWorkspaceId'>): string {
+  if (medium !== 'telegram' && !providerWorkspaceId) return 'This ends only this link.'
+  const scope = {
+    telegram: 'Telegram',
+    slack: `Slack workspace ${providerWorkspaceId}`,
+    teams: `Microsoft Teams tenant ${providerWorkspaceId}`,
+  }[medium]
+  const effect = `This ends every link this member has in ${scope} and excludes them from it until an administrator reverts the exclusion through the API.`
+  return medium === 'telegram'
+    ? `${effect} It can also end other members' links to a Telegram account this member has linked.`
+    : effect
 }
 
 type Props = {
@@ -69,7 +95,7 @@ export function UserApprovalMediumsPanel({
       return true
     } catch (e) {
       setLoadFailed(true)
-      setError(e instanceof Error ? e.message : 'Failed to load linked accounts')
+      setError(e instanceof Error ? e.message : 'Failed to load social channels')
       return false
     } finally {
       setLoading(false)
@@ -104,11 +130,11 @@ export function UserApprovalMediumsPanel({
     try {
       await preferAdminUserWorkflowApprovalMedium(userId, accountId)
       await reloadAfterApplied(
-        'Preferred linked account updated.',
-        'The preferred linked account was updated.'
+        'Preferred social channel updated.',
+        'The preferred social channel was updated.'
       )
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to update the preferred linked account')
+      setError(e instanceof Error ? e.message : 'Failed to update the preferred social channel')
     } finally {
       setBusy(false)
     }
@@ -116,11 +142,11 @@ export function UserApprovalMediumsPanel({
 
   async function revoke(accountId: string) {
     const account = items.find(item => item.id === accountId)
+    if (!account) return
+    const provider = communicationChannelProviderLabel(account.medium)
     const shouldRevoke = await confirm({
-      title: 'Revoke Linked Account',
-      message: account
-        ? `Revoke the ${account.medium} linked account of ${approvalMediumAccountName(account, memberName)} (${account.providerUserId})?`
-        : 'Revoke this linked account?',
+      title: `Revoke ${provider} Account`,
+      message: `Revoke the ${provider} account of ${approvalMediumAccountName(account, memberName)} (${account.providerUserId})? ${removalEffect(account)}`,
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -130,9 +156,12 @@ export function UserApprovalMediumsPanel({
     setError('')
     try {
       await revokeAdminUserWorkflowApprovalMedium(userId, accountId)
-      await reloadAfterApplied('Linked account revoked.', 'The linked account was revoked.')
+      await reloadAfterApplied(
+        `${provider} account revoked.`,
+        `The ${provider} account was revoked.`
+      )
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to revoke linked account')
+      setError(e instanceof Error ? e.message : `Failed to revoke the ${provider} account`)
     } finally {
       setBusy(false)
     }
@@ -141,7 +170,7 @@ export function UserApprovalMediumsPanel({
   async function removeIdentity(identity: ExternalChannelIdentityWithoutConversation) {
     const shouldRemove = await confirm({
       title: 'Remove Identity',
-      message: `Remove the ${identity.medium} identity in workspace ${identity.providerWorkspaceId}?`,
+      message: `Remove this ${communicationChannelProviderLabel(identity.medium)} identity? ${removalEffect(identity)}`,
       confirmLabel: 'Remove',
       tone: 'danger',
     })

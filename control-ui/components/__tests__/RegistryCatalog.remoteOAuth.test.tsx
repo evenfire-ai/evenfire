@@ -98,7 +98,7 @@ describe('Marketplace remote-OAuth slots', () => {
     expect(
       within(linear).getByText(`Installed · v1.0.0 · ${LINEAR_USER_SERVER}`)
     ).toBeInTheDocument()
-    expect(within(linear).getByText('Per context')).toBeInTheDocument()
+    expect(within(linear).getByText('Shared account')).toBeInTheDocument()
     expect(within(linear).getByText('Not installed')).toBeInTheDocument()
 
     const linearPre = await rowFor('@acme/linear-pre')
@@ -125,7 +125,7 @@ describe('Marketplace remote-OAuth slots', () => {
       'View details',
       'Agents… (per user)',
       'Uninstall (per user)',
-      'Install (per context)',
+      'Install (shared account)',
     ])
   })
 
@@ -158,7 +158,7 @@ describe('Marketplace remote-OAuth slots', () => {
   it('opens the wizard in catalog mode for the chosen slot', async () => {
     render(<RegistryCatalog />)
     await openMenu('@evenfire/linear-remote')
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Install (per context)' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Install (shared account)' }))
     expect(navigation.push).toHaveBeenCalledWith(
       CONTROL_ROUTES.connectors.remoteNew({
         entry: '@evenfire/linear-remote',
@@ -183,7 +183,7 @@ describe('Marketplace remote-OAuth badges', () => {
       'Consent needs a tenant admin.'
     )
 
-    expect(await openMenu('@evenfire/linear-remote')).toContain('Install (per context)')
+    expect(await openMenu('@evenfire/linear-remote')).toContain('Install (shared account)')
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
     cleanup()
     render(<RegistryCatalog />)

@@ -145,6 +145,29 @@ describe('OAuthInstallForm — scopes reach the submit (Fam A(3)/E-19.3)', () =>
   })
 })
 
+describe('OAuthInstallForm — reach of a shared account', () => {
+  it('says a shared account covers every agent that shares one connector set', async () => {
+    renderForm({ provider: 'google', grantScope: 'user', scopes: ['a.read'] })
+    await waitForLoaded()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    fireEvent.change(screen.getByLabelText('Client ID', { exact: false }), {
+      target: { value: 'cid' },
+    })
+    fireEvent.change(screen.getByLabelText('Client Secret', { exact: false }), {
+      target: { value: 'csecret' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(screen.getByLabelText('Grant type')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /authorized once per agent, or once for all agents that share one connector set/i
+      )
+    ).toBeInTheDocument()
+  })
+})
+
 describe('OAuthInstallForm — empty scope prefill forces scopes (GAP-6)', () => {
   it('blocks Install until at least one scope is entered', async () => {
     renderForm({ provider: 'google', grantScope: 'user', scopes: [] })

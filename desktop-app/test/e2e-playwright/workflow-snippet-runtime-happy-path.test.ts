@@ -389,15 +389,15 @@ async function provisionSnippetSecretsThroughControlUi(
   const secretName = `${recipeName}-coingecko-api`
   await page.getByRole('tab', { name: 'Secrets', exact: true }).click()
   await expect(page).toHaveURL(/\/secrets$/, { timeout: 30_000 })
-  const addSecret = page.getByRole('button', { name: `Add recipe secret ${secretName}` })
+  const addSecret = page.getByRole('button', { name: `Add plugin secret ${secretName}` })
   await expect(addSecret).toBeVisible({ timeout: 30_000 })
   await addSecret.click()
   await expect(page).toHaveURL(/\/secrets\/new\?/, { timeout: 30_000 })
-  await expect(page.getByRole('heading', { name: 'Create recipe secret' })).toBeVisible({
+  await expect(page.getByRole('heading', { name: 'Create plugin secret' })).toBeVisible({
     timeout: 30_000,
   })
   await expect(page.locator('#recipe-secret-name')).toHaveValue(secretName)
-  await expect(page.getByLabel('Owner recipe')).toHaveValue(recipeName)
+  await expect(page.getByLabel('Owner plugin', { exact: true })).toHaveValue(recipeName)
   await page.getByRole('button', { name: 'Continue', exact: true }).click()
 
   const keyInputs = page.getByPlaceholder('API_KEY')
@@ -489,7 +489,7 @@ async function installRecipeFromControlUi(
   await page.getByRole('button', { name: 'Continue', exact: true }).click()
   await expect(
     page.getByText(
-      `Recipe ${publishedRegistryEntryName} v${REGISTRY_ENTRY_VERSION} will be installed`
+      `Plugin ${publishedRegistryEntryName} v${REGISTRY_ENTRY_VERSION} will be installed`
     )
   ).toBeVisible({ timeout: 30_000 })
   await page.getByRole('button', { name: 'Install plugin', exact: true }).click()

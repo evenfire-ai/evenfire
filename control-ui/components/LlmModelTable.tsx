@@ -521,7 +521,7 @@ export function LlmModelTable({
                         {catalogPrunedAt(model) ? (
                           <span
                             className="cu-llm-model-row__auto-off"
-                            title={`Turned off by catalog sync on ${formatLocalTimestamp(catalogPrunedAt(model))}: no Host, grant or recipe used it after the catalog stopped listing it.`}
+                            title={`Turned off by catalog sync on ${formatLocalTimestamp(catalogPrunedAt(model))}: no agent, grant or plugin used it after the catalog stopped listing it.`}
                           >
                             Turned off by catalog sync
                           </span>

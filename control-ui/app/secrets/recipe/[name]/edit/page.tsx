@@ -121,7 +121,7 @@ function EditRecipeSecretContent() {
         setLoading(false)
       } catch (e) {
         if (cancelled) return
-        setLoadError(e instanceof Error ? e.message : 'Failed to load recipe secret')
+        setLoadError(e instanceof Error ? e.message : 'Failed to load plugin secret')
         setLoading(false)
       }
     })()
@@ -167,7 +167,7 @@ function EditRecipeSecretContent() {
       showToast(`Secret ${secretName} updated.`, { tone: 'success' })
       backToList()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to save recipe secret')
+      setError(e instanceof Error ? e.message : 'Failed to save plugin secret')
     } finally {
       setSaving(false)
     }
@@ -178,7 +178,7 @@ function EditRecipeSecretContent() {
       <DashboardLayout isDetailPage>
         <CreatePageHeader
           icon={<IconKey />}
-          title={`Edit recipe secret${secretName ? `: ${secretName}` : ''}`}
+          title={`Edit plugin secret${secretName ? `: ${secretName}` : ''}`}
           subtitle={`Stored values are never returned by the API. This Secret is in ${targetNamespace}. Leave a value blank to keep it, type a new value to overwrite, or remove a row to delete that key.`}
           backLabel="Back to secrets"
           onBack={backToList}
@@ -189,7 +189,7 @@ function EditRecipeSecretContent() {
           <div className="cu-create-content">
             {loading ? (
               <FormSectionsSkeleton
-                label="Recipe secret"
+                label="Plugin secret"
                 primaryActionLabel="Save secret"
                 sections={2}
               />
@@ -197,7 +197,7 @@ function EditRecipeSecretContent() {
               <div className="cu-banner cu-banner--error">{loadError}</div>
             ) : notFound ? (
               <div className="cu-banner cu-banner--error">
-                Recipe secret <code>{secretName}</code> was not found in{' '}
+                Plugin secret <code>{secretName}</code> was not found in{' '}
                 <code>{targetNamespace}</code>.
               </div>
             ) : (
@@ -215,7 +215,7 @@ function EditRecipeSecretContent() {
                       Ownership:
                     </span>
                     {ownership.kind === 'shared' ? (
-                      <span className="cu-chip" title="Any recipe can reference this secret">
+                      <span className="cu-chip" title="Any plugin can reference this secret">
                         Shared
                       </span>
                     ) : ownership.kind === 'owner-recipe' ? (
@@ -232,9 +232,9 @@ function EditRecipeSecretContent() {
                           color: 'var(--cu-warn-text, var(--cu-text-soft))',
                           borderColor: 'var(--cu-warn-border, var(--cu-border-subtle))',
                         }}
-                        title="Secret has no ownership label — WRC will refuse to project it into any recipe"
+                        title="Secret has no ownership label — the plugin controller will refuse to project it into any plugin"
                       >
-                        Unlabeled — WRC will refuse projection
+                        Unlabeled — the plugin controller will refuse to project it
                       </span>
                     )}
                   </div>
@@ -243,7 +243,7 @@ function EditRecipeSecretContent() {
                 <div className="cu-banner cu-banner--info" style={{ marginBottom: '0.75rem' }}>
                   Rows marked <strong>saved</strong> already have a value stored — leave the value
                   blank to keep it, or type a new value to overwrite. Rows marked{' '}
-                  <strong>unset</strong> are keys a recipe references but no value is stored yet;
+                  <strong>unset</strong> are keys a plugin references but no value is stored yet;
                   fill in the ones your workloads need. Removing a row deletes that key on save.
                 </div>
 
@@ -264,7 +264,7 @@ function EditRecipeSecretContent() {
                           row.saved
                             ? `Existing key ${row.secretKey}`
                             : unset
-                              ? `Unset recipe key ${row.secretKey}`
+                              ? `Unset plugin key ${row.secretKey}`
                               : 'New key name'
                         }
                       />
@@ -275,7 +275,7 @@ function EditRecipeSecretContent() {
                           row.saved
                             ? '•••••••• (saved — type to overwrite)'
                             : unset
-                              ? 'referenced by recipe — enter value'
+                              ? 'referenced by plugin — enter value'
                               : 'secret value'
                         }
                         type="password"
@@ -307,7 +307,7 @@ function EditRecipeSecretContent() {
                             borderColor: 'var(--cu-warn-border, var(--cu-border-subtle))',
                             whiteSpace: 'nowrap',
                           }}
-                          title="This recipe references this key but no value is stored yet"
+                          title="This plugin references this key but no value is stored yet"
                         >
                           unset
                         </span>
@@ -375,7 +375,7 @@ export default function EditRecipeSecretPage() {
           primaryActionLabel="Save changes"
           sections={2}
           subtitle="Load the saved key metadata before editing stored values."
-          title="Edit recipe secret"
+          title="Edit plugin secret"
         />
       }
     >

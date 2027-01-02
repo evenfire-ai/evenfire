@@ -15,6 +15,7 @@ import type {
   InfrastructureCostScope,
   InfrastructureCostScopeCatalog,
 } from '@lib/governedTrace'
+import { formatTraceWorkloadKind } from '../formatters'
 import { InfrastructureCostResults } from './InfrastructureCostResults'
 import type { CostQueryControls } from './types'
 import {
@@ -48,7 +49,7 @@ function defaultValuation(scope: InfrastructureCostScope): CostQueryControls['va
 
 function scopeLabel(scope: InfrastructureCostScope): string {
   const { dimensions } = scope
-  return `${dimensions.namespace}/${dimensions.workloadRef} · ${dimensions.workloadKind} · ${dimensions.environment}/${dimensions.clusterName} · ${dimensions.cloudProjectId} · ${dimensions.currency}`
+  return `${dimensions.namespace}/${dimensions.workloadRef} · ${formatTraceWorkloadKind(dimensions.workloadKind)} · ${dimensions.environment}/${dimensions.clusterName} · ${dimensions.cloudProjectId} · ${dimensions.currency}`
 }
 
 function scopeKey(scope: InfrastructureCostScope): string {
@@ -161,7 +162,7 @@ function GcpBillingHelp() {
           for promoted estimates and does not require that API key in this integration.
         </li>
       </ol>
-      <p>Do not upload or store a service-account JSON key in Clerum.</p>
+      <p>Do not upload or store a service-account JSON key in Evenfire.</p>
     </details>
   )
 }

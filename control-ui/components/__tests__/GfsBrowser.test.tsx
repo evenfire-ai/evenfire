@@ -236,7 +236,7 @@ function renderBrowser() {
 
 async function openSubjectPicker() {
   const subjectInput = await screen.findByRole('combobox', {
-    name: 'Add people, teams, agents, or workflows',
+    name: 'Add people, teams, agents, or plugins',
   })
   fireEvent.focus(subjectInput)
 }
@@ -457,7 +457,7 @@ describe('GfsBrowser', () => {
     window.localStorage.clear()
     mockUploadGfsFile.mockImplementation(async ({ file }: { file: File }) => {
       if (file.size > GFS_FILE_UPLOAD_PROTOCOL_MAX_BYTES) {
-        throw new Error('GFS uploads cannot exceed the 1 GiB Upload v2 protocol maximum.')
+        throw new Error('EvenDrive uploads cannot exceed the 1 GiB Upload v2 protocol maximum.')
       }
       return { state: 'completed' }
     })
@@ -2461,7 +2461,9 @@ describe('GfsBrowser', () => {
     })
 
     expect(
-      await screen.findByText('GFS uploads cannot exceed the 1 GiB Upload v2 protocol maximum.')
+      await screen.findByText(
+        'EvenDrive uploads cannot exceed the 1 GiB Upload v2 protocol maximum.'
+      )
     ).toBeTruthy()
     expect(arrayBuffer).not.toHaveBeenCalled()
     expect(mockApiSend).not.toHaveBeenCalled()
@@ -3940,7 +3942,7 @@ describe('GfsBrowser', () => {
     renderBrowser()
 
     await openManage('report.md')
-    await screen.findByText('Some grant subjects could not be loaded: agents, workflows')
+    await screen.findByText('Some grant subjects could not be loaded: agents, plugins')
     await openSubjectPicker()
     fireEvent.click(await screen.findByRole('option', { name: 'Ada Lovelace' }))
     selectPermission('Read')

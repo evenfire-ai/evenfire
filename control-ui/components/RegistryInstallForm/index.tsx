@@ -215,7 +215,7 @@ export function RegistryInstallForm({
                 <summary>Configuration</summary>
                 <div className="cu-registry-install-configuration__body">
                   <div className="cu-field cu-field--compact">
-                    <label htmlFor="ri-name">Server name</label>
+                    <label htmlFor="ri-name">Connector name</label>
                     <input
                       id="ri-name"
                       className="cu-input"
@@ -223,7 +223,7 @@ export function RegistryInstallForm({
                       onChange={event =>
                         setServerName(event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))
                       }
-                      placeholder="my-mcp-server"
+                      placeholder="my-connector"
                     />
                     {serverName && !nameValid ? (
                       <p className="cu-field__error">
@@ -234,7 +234,7 @@ export function RegistryInstallForm({
 
                   <EgressEditor
                     allowCidr
-                    description="Review and adjust the egress contract that will be installed from this Marketplace entry. The final CRD is created from this selection, not from the Marketplace warning alone."
+                    description="Review and adjust the egress contract that will be installed from this Marketplace entry. The connector is created from this selection, not from the Marketplace warning alone."
                     initialBindings={registryInitialEgressBindings}
                     key={`${entry.name}-${entry.version}-${JSON.stringify(registryInitialEgressBindings ?? [])}`}
                     onChange={(nextBindings, status) => {

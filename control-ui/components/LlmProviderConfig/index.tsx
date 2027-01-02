@@ -543,12 +543,12 @@ function AllowedModelsField({
       {unrestricted ? (
         <span className="cu-field__hint">
           {selected.length === 0
-            ? `All models — this host offers every enabled ${providerLabel} model. End users pick one per chat. Leave as-is to keep today's behavior.`
-            : `All models — every enabled ${providerLabel} model is selected, so this host stays unrestricted (no subset is saved).`}
+            ? `All models — this agent offers every enabled ${providerLabel} model. End users pick one per chat. Leave as-is to keep today's behavior.`
+            : `All models — every enabled ${providerLabel} model is selected, so this agent stays unrestricted (no subset is saved).`}
         </span>
       ) : (
         <span className="cu-field__hint">
-          Restricted — this host offers only the {selected.length} selected {providerLabel} model
+          Restricted — this agent offers only the {selected.length} selected {providerLabel} model
           {selected.length === 1 ? '' : 's'}; end users can pick only from these.
         </span>
       )}
@@ -567,7 +567,7 @@ type ProviderCredentialBlockProps = {
 }
 
 // One provider's credential block: the usable/partial/absent chip, its slot
-// field(s), the non-secret env note (Azure/Vertex/Bedrock → Host → Environment),
+// field(s), the non-secret env note (Azure/Vertex/Bedrock → Agent → Advanced → Env vars),
 // cross-slot validation (Bedrock-both, Vertex-JSON), and a usable warning. The
 // PRIMARY block's warning is a hard requirement (the parent gate blocks); a
 // FALLBACK block's warning is advisory (never blocks).
@@ -713,7 +713,7 @@ function ProviderCredentialBlock({
         <p className="cu-field__hint cu-llm-cred-group__env-hint">
           {group.nonSecretEnv.join(', ')} {group.nonSecretEnv.length > 1 ? 'are' : 'is'} not a
           secret — configure {group.nonSecretEnv.length > 1 ? 'them' : 'it'} in{' '}
-          <Link href={HOST_ENV_HREF}>Host → Environment</Link>.
+          <Link href={HOST_ENV_HREF}>Agent → Advanced → Env vars</Link>.
         </p>
       ) : null}
 

@@ -46,6 +46,7 @@ import type {
   RemoteTenantRequiredDetail,
   RemoteTransportProbe,
 } from '@lib/remoteMcp.types'
+import { SHARED_ACCOUNT_EXPLANATION } from '@lib/remoteOAuthSlots'
 import {
   CATALOG_EXPECTED_REGISTRATION_LABEL,
   GRANT_SCOPE_OPTIONS,
@@ -359,8 +360,8 @@ export function AddRemoteServerWizard({
       const res = await installRemoteServer(body)
       showToast(
         catalog
-          ? `Remote server ${res.serverName} installed. Give agents access from its Marketplace card whenever you’re ready.`
-          : `Remote server ${res.serverName} installed. Give agents access from the Installed Connectors list whenever you’re ready.`,
+          ? `Remote connector ${res.serverName} installed. Give agents access from its Marketplace card whenever you’re ready.`
+          : `Remote connector ${res.serverName} installed. Give agents access from the Installed Connectors list whenever you’re ready.`,
         { tone: 'success' }
       )
       if (res.registrationMode === 'pre-registered' && res.redirectUri) {
@@ -405,7 +406,7 @@ export function AddRemoteServerWizard({
         }}
       >
         <CreateStepFlow
-          ariaLabel="Add remote server steps"
+          ariaLabel="Add remote connector steps"
           className="cu-create-step-flow--3"
           currentStep={step}
           onStepChange={target => {
@@ -443,8 +444,8 @@ export function AddRemoteServerWizard({
                   </Field>
 
                   <Field
-                    description="Assigned by the Marketplace to this slot, so the slot holds a single server."
-                    label="Server name"
+                    description="Assigned by the Marketplace to this slot, so the slot holds a single connector."
+                    label="Connector name"
                     htmlFor="remote-server-name"
                   >
                     <TextInput
@@ -518,7 +519,7 @@ export function AddRemoteServerWizard({
                 <Field
                   description="Kubernetes resource name: lowercase alphanumeric and hyphens, max 63 chars."
                   error={serverNameError || undefined}
-                  label="Server name"
+                  label="Connector name"
                   htmlFor="remote-server-name"
                   required
                 >
@@ -722,7 +723,7 @@ export function AddRemoteServerWizard({
               {needsCredentials ? (
                 <div className="cu-form-grid">
                   <Field
-                    description="The client_id of the pre-registered OAuth client for this server."
+                    description="The client_id of the pre-registered OAuth client for this connector."
                     label="Client ID"
                     htmlFor="remote-client-id"
                     required
@@ -755,7 +756,11 @@ export function AddRemoteServerWizard({
 
               {catalog ? (
                 <Field
-                  description="Fixed by the Marketplace slot you are installing."
+                  description={
+                    grantScope === 'context'
+                      ? `Fixed by the Marketplace slot you are installing. ${SHARED_ACCOUNT_EXPLANATION}`
+                      : 'Fixed by the Marketplace slot you are installing.'
+                  }
                   label="Grant scope"
                   htmlFor="remote-grant-scope"
                 >
@@ -763,7 +768,7 @@ export function AddRemoteServerWizard({
                 </Field>
               ) : (
                 <Field
-                  description="Whether each user authorizes their own token or the context shares one."
+                  description={`Whether each user authorizes their own account or shares one. ${SHARED_ACCOUNT_EXPLANATION}`}
                   label="Grant scope"
                   htmlFor="remote-grant-scope"
                 >
@@ -814,7 +819,7 @@ export function AddRemoteServerWizard({
                   </div>
                 ) : null}
                 <div className="cu-summary-list__row">
-                  <span>Server name</span>
+                  <span>Connector name</span>
                   <strong>{serverName}</strong>
                 </div>
                 <div className="cu-summary-list__row">
@@ -955,7 +960,7 @@ export function AddRemoteServerWizard({
                 type="submit"
                 variant="primary"
               >
-                {installing ? 'Installing…' : 'Install remote server'}
+                {installing ? 'Installing…' : 'Install remote connector'}
               </Button>
             ) : null}
           </div>
@@ -1014,7 +1019,7 @@ function AsEndpointHostsSummary({ hosts, withExplanation = false }: AsEndpointHo
 }
 
 function grantScopeLabel(scope: RemoteGrantScope): string {
-  return scope === 'user' ? 'Per user' : 'Per context'
+  return scope === 'user' ? 'Per user' : 'Shared account'
 }
 
 function CatalogDriftNotice({ drift }: CatalogDriftNoticeProps) {

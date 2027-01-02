@@ -222,7 +222,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       ['added_tool', `Set to Skip. ${unknownDefault}`],
       [
         'cron_manage',
-        'Back to Default, which does not always ask. By default it runs without a card on a stateless Host that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless Host that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too, except in a Telegram, Slack or Teams session at Allow all, which refuses it.',
+        'Back to Default, which does not always ask. By default it runs without a card on a stateless agent that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless agent that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too, except in a Telegram, Slack or Teams session at Allow all, which refuses it.',
       ],
       ['custom_lookup', `Required removed. ${unknownDefault}`],
       ['file_write', 'Back to Default, which never asks: calls can run without an approval card.'],
@@ -248,7 +248,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     fireEvent.click(within(section()).getByRole('button', { name: 'Add a tool by name' }))
     expect(
       within(section()).getByText(
-        'For a tool with no row above. A row here has no effect on MCP server tools (names with __).'
+        'For a tool with no row above. A row here has no effect on connector tools (names with __).'
       )
     ).toBeInTheDocument()
     fireEvent.change(within(section()).getByLabelText('Tool name'), {
@@ -261,7 +261,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     await clickSave()
 
     const mcpName =
-      'A row has no effect on an MCP server tool (names with __). If this names another tool, its default is not known here, as for every custom row: calls may run without an approval card.'
+      'A row has no effect on a connector tool (names with __). If this names another tool, its default is not known here, as for every custom row: calls may run without an approval card.'
     expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual([
       ['my-server__lookup', `Required removed. ${mcpName}`],
       ['other_server__search', `Set to Skip. ${mcpName}`],
@@ -284,7 +284,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     ).toBeInTheDocument()
     expect(
       within(dialog).getByText(
-        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and workflow cards through the configured approval channel.'
+        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and plugin cards through the configured approval channel.'
       )
     ).toBeInTheDocument()
     const options = Array.from(policySelect().options)
@@ -368,7 +368,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       [
         'This agent has no approval settings of its own. This save gives it its own, with the policy you choose here.',
         'The cluster rules stop applying for this agent and may have been stricter than the values shown.',
-        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and workflow cards through the configured approval channel.',
+        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and plugin cards through the configured approval channel.',
       ].join(' ')
     )
   })

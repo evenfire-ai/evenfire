@@ -235,7 +235,7 @@ test.describe('Profile UI Telegram approval medium verification', () => {
       })
 
       await watchdogStep(
-        'create Telegram communication channel through Control UI',
+        'create Telegram external channel through Control UI',
         75_000,
         async () => {
           controlPage = await browser.newPage()

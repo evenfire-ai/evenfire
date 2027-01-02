@@ -13,7 +13,7 @@ test.describe('Control UI — Users and Teams Agents column', () => {
   }) => {
     await authedPage.goto('/users-and-teams/teams')
 
-    const agentsHeader = authedPage.getByRole('button', { name: /^Sort by agents/ })
+    const agentsHeader = authedPage.getByRole('button', { name: /^Sort by Agents/ })
     await expect(agentsHeader).toBeVisible({ timeout: 15_000 })
     // Let the skeleton table swap for real data before counting rows.
     await expect(authedPage.locator('.cu-skeleton')).toHaveCount(0, { timeout: 15_000 })
@@ -26,13 +26,13 @@ test.describe('Control UI — Users and Teams Agents column', () => {
 
     // First click: inactive → descending (aria-label announces the next direction)
     await agentsHeader.click()
-    await expect(agentsHeader).toHaveAttribute('aria-label', 'Sort by agents ascending')
+    await expect(agentsHeader).toHaveAttribute('aria-label', 'Sort by Agents ascending')
     const rowCountAfterFirst = await rows.count()
     expect(rowCountAfterFirst).toBe(rowCountBefore)
 
     // Second click: descending → ascending
     await agentsHeader.click()
-    await expect(agentsHeader).toHaveAttribute('aria-label', 'Sort by agents descending')
+    await expect(agentsHeader).toHaveAttribute('aria-label', 'Sort by Agents descending')
     const rowCountAfterSecond = await rows.count()
     expect(rowCountAfterSecond).toBe(rowCountBefore)
   })

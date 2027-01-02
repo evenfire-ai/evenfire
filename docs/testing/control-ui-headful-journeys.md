@@ -59,11 +59,11 @@ credential). Run with `npm run qa:recorder:<journey>`.
 | Installed Connectors Agent access | `qa-recorder-connectors-agent-access.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
 | Connector edit egress | `qa-recorder-connector-edit.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
 | LLM model add → disable → remove | `qa-recorder-llm-model-lifecycle.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
-| Recipe secret (shared, dummy) | `qa-recorder-secret-recipe.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
+| Plugin secret (shared, dummy) | `qa-recorder-secret-recipe.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
 | Connector secret (dummy) | `qa-recorder-secret-connector.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
-| SharedFileSystem provision + upload + delete | `qa-recorder-shared-fs-upload.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
-| SharedFileSystem folder create + rename | `qa-recorder-shared-fs-folders.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
-| Global file system folder + upload + rename | `qa-recorder-global-fs.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
+| Agent Files provision + upload + delete | `qa-recorder-shared-fs-upload.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
+| Agent Files folder create + rename | `qa-recorder-shared-fs-folders.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
+| EvenDrive folder + upload + rename | `qa-recorder-global-fs.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
 | Team create + detail tour | `qa-recorder-team-create.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
 | Create member + cancel invite (sends email) | `qa-recorder-member-invite.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |
 | Admin invite (no Desktop) + cancel (sends email) | `qa-recorder-admin-invite.spec.ts` | 1 | `CONFIRM_MUTATIONS` | ✳️ |

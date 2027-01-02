@@ -4,10 +4,10 @@
  * The recipe editor's context-removal vocabulary:
  *  - L1 policy banner (step "confirm") for agentic recipes that set
  *    spec.contextRef without security.allowContextRef: must say "shared
- *    connector scope" and "WRC will auto-create a private connector scope",
+ *    connector scope" and "the plugin controller will auto-create a private connector scope",
  *    and must NOT say "private Context".
  *  - INFO note for recipes with a transport workload and no spec.contextRef:
- *    "Omitted — WRC will auto-create a private connector scope for this recipe."
+ *    "Omitted — the plugin controller will auto-create a private connector scope for this plugin."
  *
  * Recipes are created through the admin API and opened on their edit page
  * (/plugins/<ns>/<name>?edit=1 — rewritten by next.config.js to
@@ -33,6 +33,7 @@ function agenticManifestWithoutOptIn(): string {
       metadata: { name: AGENTIC_RECIPE_NAME },
       spec: {
         contextRef: CONTEXT_NAME,
+        triggers: { onDemand: { allowedActors: ['user'] } },
         workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
         steps: [
           {
@@ -87,7 +88,11 @@ test.describe('Control UI — Recipe editor — connector scope copy', () => {
     await controlApi.ensureContextDeleted(CONTEXT_NAME)
     await controlApi.createContext({
       metadata: { name: CONTEXT_NAME },
-      spec: { contextId: CONTEXT_NAME, description: 'recipe-scope-copy e2e fixture' },
+      spec: {
+        contextId: CONTEXT_NAME,
+        description: 'recipe-scope-copy e2e fixture',
+        mcpServers: [],
+      },
     })
   })
 
@@ -113,6 +118,7 @@ test.describe('Control UI — Recipe editor — connector scope copy', () => {
         spec: {
           contextRef: CONTEXT_NAME,
           security: { allowContextRef: true },
+          triggers: { onDemand: { allowedActors: ['user'] } },
           workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
           steps: [
             {
@@ -145,7 +151,9 @@ test.describe('Control UI — Recipe editor — connector scope copy', () => {
     await expect(banner).toBeVisible()
     await expect(banner).toContainText('Cannot deploy: policy violation')
     await expect(banner).toContainText('shared connector scope')
-    await expect(banner).toContainText('WRC will auto-create a private connector scope')
+    await expect(banner).toContainText(
+      'The plugin controller will auto-create a private connector scope'
+    )
     await expect(banner).not.toContainText('private Context')
   })
 
@@ -172,7 +180,7 @@ test.describe('Control UI — Recipe editor — connector scope copy', () => {
     await expect(infoGroup).toContainText('Informational notes')
     await expect(
       authedPage.getByText(
-        /Omitted — WRC will auto-create a private connector scope for this recipe\./u
+        /Omitted — the plugin controller will auto-create a private connector scope for this plugin\./u
       )
     ).toBeVisible()
     await expect(infoGroup).not.toContainText('private Context')

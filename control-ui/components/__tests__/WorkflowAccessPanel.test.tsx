@@ -115,7 +115,7 @@ describe('WorkflowAccessPanel', () => {
   it('does not render workflow access save-mode badges in the editor flow', async () => {
     render(<EditHarness />)
 
-    await waitFor(() => expect(screen.getByText('Workflow access')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Plugin access')).toBeInTheDocument())
     expect(screen.queryByText('Live save')).not.toBeInTheDocument()
     expect(screen.queryByText('Saved on deploy')).not.toBeInTheDocument()
   })
@@ -247,7 +247,7 @@ describe('WorkflowAccessPanel', () => {
 
     render(<EditHarness />)
 
-    await waitFor(() => expect(screen.getByText('Loading workflow access...')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Loading plugin access...')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('tab', { name: /Teams/ }))
     const teamSection = screen.getByTestId('workflow-access-trigger-teams')
